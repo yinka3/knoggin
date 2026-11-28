@@ -7,6 +7,7 @@ import pytest
 
 from common.schema.settings import ContainerRuntimeSettings, WorkspaceCommandSettings
 from core.sandbox.manager import SandboxManager
+from core.sandbox.profiles import profile_image
 from infrastructure.container_runtime import ContainerRuntime
 
 
@@ -136,7 +137,8 @@ async def test_docker_project_config_volume_and_reuse(monkeypatch, tmp_path):
             f"{tmp_path}/project-1/.sandbox/tmp:/tmp:rw",
         ]
         assert str(tmp_path / "project-1") not in [bind.split(":")[0] for bind in host["Binds"]]
-        assert config["Image"] == manager.command_settings.default_image
+        # The default "full" profile's locally built image.
+        assert config["Image"] == profile_image("full", manager.command_settings.default_image)[0]
         assert config["User"]
         assert config["Cmd"] == ["sleep", "infinity"]
         assert config["WorkingDir"] == "/workspaces"
@@ -189,9 +191,14 @@ async def test_config_changes_recreate_but_keep_home(monkeypatch, tmp_path):
         projects.workspaces["extra"] = {"read_only": False}
         third = await manager.ensure_running("project-1")
         assert third != second
-        manager.command_settings.default_image = "ubuntu:other"
+        # A different profile is a different image, so a new container.
+        manager.command_settings.default_profile = "minimal"
         fourth = await manager.ensure_running("project-1")
         assert fourth != third
+        # Under minimal, the configured image is the one used.
+        manager.command_settings.default_image = "ubuntu:other"
+        fifth = await manager.ensure_running("project-1")
+        assert fifth != fourth
         assert (tmp_path / "project-1" / ".sandbox" / "home").is_dir()
         assert not any(event[0] == "DELETE" and event[1].startswith("/volumes/") for event in engine.events)
     finally:

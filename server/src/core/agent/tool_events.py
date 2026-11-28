@@ -7,7 +7,19 @@ from contextvars import ContextVar, Token
 from typing import Any, AsyncIterator, Awaitable, Callable
 from uuid import uuid4
 
-_sink: ContextVar[tuple[asyncio.Queue, str, str] | None] = ContextVar("tool_event_sink", default=None)
+
+class _Sink:
+    """Where one tool call's events go. Mutable and shared by every context
+    copied from the call, so closing it also silences work the call handed
+    to the background."""
+
+    __slots__ = ("queue", "call_id", "tool", "open")
+
+    def __init__(self, queue: asyncio.Queue, call_id: str, tool: str) -> None:
+        self.queue, self.call_id, self.tool, self.open = queue, call_id, tool, True
+
+
+_sink: ContextVar[_Sink | None] = ContextVar("tool_event_sink", default=None)
 
 RESULTS = "__tool_results__"
 
@@ -17,10 +29,11 @@ def emit_tool_event(event: str, data: dict[str, Any]) -> None:
     for example in a unit test calling the tool directly, it does nothing."""
 
     sink = _sink.get()
-    if sink is None:
-        return
-    queue, call_id, tool = sink
-    queue.put_nowait({"event": event, "data": {**data, "call_id": call_id, "tool": tool}})
+    if sink is None or not sink.open:
+        return  # outside a run, or the work moved to the background
+    sink.queue.put_nowait(
+        {"event": event, "data": {**data, "call_id": sink.call_id, "tool": sink.tool}}
+    )
 
 
 async def stream_tool_calls(
@@ -33,7 +46,7 @@ async def stream_tool_calls(
     queue: asyncio.Queue = asyncio.Queue()
 
     async def run(call_id: str, tool: str, invoke):
-        _sink.set((queue, call_id, tool))
+        _sink.set(_Sink(queue, call_id, tool))
         try:
             return await invoke()
         except asyncio.CancelledError:
@@ -182,6 +195,12 @@ def hand_off(work: asyncio.Task, *, tool: str, label: str, describe=str) -> dict
         raise RuntimeError(str(exc)) from exc
 
 
+class HandedOff(asyncio.CancelledError):
+    """The run stopped but the tool's work moved to the background. A
+    CancelledError, so the run still unwinds; callers that keep records (the
+    tool audit) can tell it from work that was stopped."""
+
+
 async def finish_or_hand_off(work, *, tool: str, label: str, describe=str):
     """Await long tool work. If the run stops before it finishes because
     nobody was watching, the work keeps going in the background and reports
@@ -196,9 +215,15 @@ async def finish_or_hand_off(work, *, tool: str, label: str, describe=str):
         if not task.done() and context is not None and context[3]():
             try:
                 hand_off(task, tool=tool, label=label, describe=describe)
-                raise
             except RuntimeError:
                 pass
+            else:
+                # Nobody reads the finished run's events; its report says
+                # how the work ended.
+                sink = _sink.get()
+                if sink is not None:
+                    sink.open = False
+                raise HandedOff from None
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         raise

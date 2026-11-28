@@ -298,7 +298,7 @@ class SessionManager:
                 await self._deactivate_runtime_session_locked(session_id)
             except Exception as exc:  # pragma: no cover
                 raise RuntimeError("Session cleanup is pending") from exc  # pragma: no cover
-        if session_id in self._bootstrap_cleanup:  # pragma: no cover
+        if session_id in self._bootstrap_cleanup:
             raise RuntimeError("Session cleanup is pending")
         active_session = self._active_sessions.get(session_id)
         if active_session is not None:

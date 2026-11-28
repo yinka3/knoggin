@@ -346,7 +346,7 @@ class SessionRuntime:
         for old_id, old in list(self._follow_ups.items()):
             if len(self._follow_ups) < _MAX_TRACKED_FOLLOW_UPS:
                 return
-            if old["state"] in {"completed", "clarification", "failed", "cancelled"}:  # pragma: no cover
+            if old["state"] in {"completed", "clarification", "failed", "cancelled"}:
                 del self._follow_ups[old_id]
 
     @staticmethod
@@ -398,8 +398,8 @@ class SessionRuntime:
                 await run
             except asyncio.CancelledError:
                 current = asyncio.current_task()
-                if current is not None and current.cancelling():  # pragma: no cover
-                    raise  # pragma: no cover
+                if current is not None and current.cancelling():
+                    raise
 
     async def _run_follow_up(self, item: dict[str, Any]) -> None:
         stream = None
@@ -419,31 +419,31 @@ class SessionRuntime:
                 elif event["event"] == "clarification":
                     item["assistant_message_id"] = event["data"].get("assistant_message_id")
                     item["state"] = "clarification"
-                elif event["event"] == "error":  # pragma: no cover
-                    item["state"] = "failed"  # pragma: no cover
-                    code = event["data"].get("code")  # pragma: no cover
-                    item["error_code"] = (  # pragma: no cover
+                elif event["event"] == "error":
+                    item["state"] = "failed"
+                    code = event["data"].get("code")
+                    item["error_code"] = (
                         code if code in {"llm_budget_exhausted", "workspace_conflict"}
                         else "run_failed"
                     )
-            if item["state"] == "running":  # pragma: no cover
+            if item["state"] == "running":
                 item["state"] = "failed"  # pragma: no cover
                 item["error_code"] = "run_failed"  # pragma: no cover
-        except asyncio.CancelledError:  # pragma: no cover
-            item["state"] = "cancelled"  # pragma: no cover
-            raise  # pragma: no cover
+        except asyncio.CancelledError:
+            item["state"] = "cancelled"
+            raise
         except Exception:  # pragma: no cover
             logger.exception("Queued follow-up failed for session {}", self.session_id)  # pragma: no cover
             item["state"] = "failed"  # pragma: no cover
             item["error_code"] = "run_failed"  # pragma: no cover
         finally:
             item.pop("query", None)
-            if stream is not None:  # pragma: no cover
-                await stream.aclose()  # pragma: no cover
+            if stream is not None:
+                await stream.aclose()
             async with self._agent_run_lock:
                 self._follow_up_starting = False
-                if not self._agent_run_reserved:  # pragma: no cover
-                    self._run_idle.set()  # pragma: no cover
+                if not self._agent_run_reserved:
+                    self._run_idle.set()
 
     async def submit_steer(
         self, run_id: str, instruction: str, *, annotations: list[dict] | None = None
@@ -845,7 +845,7 @@ class SessionRuntime:
                             readable_project_ids=captured_readable_project_ids,
                             outcome="clarification",
                         ))
-                        if cancelled:  # pragma: no cover
+                        if cancelled:
                             exchange_outcome = "clarification"  # pragma: no cover
                             raise asyncio.CancelledError  # pragma: no cover
                         clarification["assistant_message_id"] = commit["message_id"]

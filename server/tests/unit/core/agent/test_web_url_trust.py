@@ -99,3 +99,15 @@ async def test_ordinary_search_queries_pass_the_secret_check(query):
     from core.agent.tools.search import _refuse_secret_like_query
 
     _refuse_secret_like_query("search_web", query)  # does not raise
+
+
+@pytest.mark.no_network
+async def test_an_unparseable_url_is_never_known():
+    # A bad URL in a search result or a saved link must not vouch for
+    # every other bad URL (they all normalized to the same empty string).
+    tools = Tools(saved=["not a url at all"])
+    tools._remember_result_urls([{"url": "::::"}])
+
+    assert "" not in tools._search_result_urls
+    assert await tools.web_url_is_known("%%%") is False
+    assert await tools.web_url_is_known("::::") is False

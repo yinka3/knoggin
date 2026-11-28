@@ -1094,7 +1094,9 @@ class WebTools:
         known = self.__dict__.setdefault("_search_result_urls", set())
         for result in results:
             if isinstance(result, dict) and result.get("url"):
-                known.add(_comparable_url(result["url"]))
+                comparable = _comparable_url(result["url"])
+                if comparable:  # an unparseable URL must not become "known"
+                    known.add(comparable)
         return results
 
     async def web_url_is_known(self, url: str) -> bool:
@@ -1104,6 +1106,10 @@ class WebTools:
         https://attacker.example/?data=<secret> and leak it in the request."""
 
         wanted = _comparable_url(url)
+        if not wanted:
+            # Unparseable: it would otherwise equal every other unparseable
+            # URL in a search result, message or saved link.
+            return False
         if wanted in self.__dict__.get("_search_result_urls", ()):
             return True
         run = getattr(self, "agent_run", None)

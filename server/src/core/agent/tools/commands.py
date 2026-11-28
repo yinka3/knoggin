@@ -54,11 +54,25 @@ class WorkspaceCommandTools:
             self.sandbox.run_command(
                 self.project_id, workspace, command, cwd=cwd,
                 timeout_seconds=timeout_seconds, on_event=emit_tool_event,
+                visible_paths=self._focus_visible_paths(),
             ),
             tool="run_workspace_command",
             label=" ".join(command.split())[:80],
             describe=describe_command_result,
         )
+
+    def _focus_visible_paths(self) -> list[str] | None:
+        """Under a restrictive document focus, the only path a command may
+        see; None (every workspace) otherwise."""
+        is_restrictive = getattr(self, "_focus_is_restrictive", None)
+        if is_restrictive is None or not is_restrictive():
+            return None
+        focus = self.document_focus
+        path = (
+            focus.get("relative_path") if focus.get("target_type") == "document"
+            else focus.get("path_prefix")
+        )
+        return [str(path or "").strip("/")]
 
     async def run_approved_command(
         self, name: str, args: dict | None = None, timeout_seconds: int = 300,
@@ -103,7 +117,8 @@ class WorkspaceCommandTools:
         result = {**result, "command": name, "approved": True}
         if template.needs and result.get("exit_code") == 127:
             result["note"] = (
-                f"{template.needs} is not installed in the sandbox image "
-                "(developer_settings.workspace_commands.default_image)."
+                f"{template.needs} is not installed in this project's sandbox image. "
+                "The full, cpp and go sandbox profiles include it; the user can set "
+                "the project's sandbox_profile."
             )
         return result

@@ -1,7 +1,9 @@
 """Small async client for the Docker-compatible container API."""
 
+import io
 import json
 import os
+import tarfile
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
@@ -76,6 +78,29 @@ class ContainerRuntime:
         # The image endpoint can report a pull failure inside a 200 NDJSON body.
         for line in response.text.splitlines():
             if line:
+                event = json.loads(line)
+                if "error" in event:
+                    raise ContainerRuntimeError(str(event["error"]))
+
+    async def build_image(self, tag: str, dockerfile: str) -> None:
+        """Build ``tag`` from one Dockerfile and no other context files."""
+
+        context = io.BytesIO()
+        with tarfile.open(fileobj=context, mode="w") as archive:
+            data = dockerfile.encode("utf-8")
+            entry = tarfile.TarInfo("Dockerfile")
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+        response = await self._request(
+            "POST", "/build",
+            params={"t": tag, "rm": "1", "forcerm": "1"},
+            content=context.getvalue(),
+            headers={"Content-Type": "application/x-tar"},
+            timeout=None,
+        )
+        # Like pull, a failed step is reported inside a 200 NDJSON body.
+        for line in response.text.splitlines():
+            if line.strip():
                 event = json.loads(line)
                 if "error" in event:
                     raise ContainerRuntimeError(str(event["error"]))

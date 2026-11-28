@@ -68,6 +68,7 @@ async def create_project(request):
         row = await request.app.state.runtime.projects.create_project(
             name=body.name, description=body.description,
             domain_config=DEFAULT_DOMAIN, connections=body.connections,
+            sandbox_profile=body.sandbox_profile,
         )
     except ValueError:
         return _error("invalid_project", "Invalid project", 422)
@@ -87,9 +88,11 @@ async def update_project(request):
     if not body.model_fields_set:
         return _error("invalid_project", "Invalid project", 422)
     try:
-        row = await request.app.state.runtime.projects.update_project(
-            project_id, **body.model_dump(exclude_unset=True)
-        )
+        changes = body.model_dump(exclude_unset=True)
+        if "sandbox_profile" in changes and changes["sandbox_profile"] is None:
+            del changes["sandbox_profile"]
+            changes["clear_sandbox_profile"] = True
+        row = await request.app.state.runtime.projects.update_project(project_id, **changes)
     except ValueError:
         return _error("invalid_project", "Invalid project", 422)
     return JSONResponse(_public(row))

@@ -33,6 +33,14 @@ This README covers the rules the route list cannot show.
   one. A saved OpenRouter key takes effect immediately. Hugging Face, Kaggle
   and GitHub logins reach sandbox commands only in projects that list them in
   `connections` (set on create or `PATCH /v1/projects/{id}`).
+- **Sandbox profiles:** a project's `sandbox_profile` (set on create or
+  `PATCH /v1/projects/{id}`; `null` returns it to the default) picks the image
+  its commands run in: `minimal` (Python only), `full` (adds git, Node/npm,
+  the SQLite CLI and DuckDB), `cpp` (full plus GCC, Make and CMake, C++20 by
+  default) or `go` (full plus Go). The default is
+  `developer_settings.workspace_commands.default_profile` (`full`). Images
+  other than `minimal` are built on the host on first use, which takes a few
+  minutes once.
 - **Sandbox reset:** `POST /v1/projects/{id}/sandbox/reset` discards the
   project's command container; the next command starts a fresh one. Installed
   packages and downloads under `/home/sandbox` are kept.

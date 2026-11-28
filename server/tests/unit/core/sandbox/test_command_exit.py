@@ -158,3 +158,66 @@ async def test_a_login_reaches_a_command_only_when_the_project_allows_it(
             await manager.connection_env("p1", "huggingface", required=required)
     else:
         assert await manager.connection_env("p1", "huggingface", required=required) == expected
+
+
+async def test_a_network_command_runs_in_a_helper_without_workspaces(tmp_path):
+    from types import SimpleNamespace
+
+    from core.sandbox.profiles import profile_image
+
+    class Runtime:
+        is_podman = True  # no host uid needed on any OS
+
+        def __init__(self):
+            self.configs, self.removed, self.envs = [], [], []
+
+        async def image_exists(self, ref):
+            return True
+
+        async def inspect_volume(self, name):
+            return None
+
+        async def create_container(self, name, config):
+            self.configs.append(config)
+            return "helper-1"
+
+        async def start(self, container_id):
+            pass
+
+        async def exec_create(self, container_id, command, workdir, env=None):
+            self.envs.append(env)
+            return "exec-1"
+
+        async def exec_stream(self, exec_id):
+            yield "stdout", b"installed\n"
+
+        async def exec_inspect(self, exec_id):
+            return {"Running": False, "ExitCode": 0}
+
+        async def stop(self, container_id, timeout=None):
+            pass
+
+        async def remove(self, container_id, force=False):
+            self.removed.append(container_id)
+
+    async def get_project(project_id):
+        return {"id": project_id, "status": "active", "workspaces": {"api": {"read_only": False}},
+                "sandbox_profile": "full"}
+
+    runtime = Runtime()
+    manager = SandboxManager(
+        user_name="alice", runtime_settings=ContainerRuntimeSettings(),
+        command_settings=WorkspaceCommandSettings(min_free_disk_mb=0),
+        project_manager=SimpleNamespace(get_project=get_project), library_root=tmp_path,
+    )
+    manager._runtime = runtime
+    manager._status = {**manager._status, "available": True}
+
+    result = await manager.run_approved("p1", ["true"], env={"HF_TOKEN": "t"})
+
+    [config] = runtime.configs
+    assert config["Image"] == profile_image("full", manager.command_settings.default_image)[0]
+    assert not any("/workspaces/" in bind for bind in config["HostConfig"]["Binds"])
+    assert "NetworkMode" not in config["HostConfig"]
+    assert runtime.envs == [{"HF_TOKEN": "t"}] and runtime.removed == ["helper-1"]
+    assert result["exit_code"] == 0 and result["stdout"] == "installed\n"

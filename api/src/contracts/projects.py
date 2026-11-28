@@ -6,6 +6,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
+SandboxProfileName = Literal["minimal", "full", "cpp", "go"]
+
+
 class WorkspaceView(BaseModel):
     name: str
     read_only: bool = False
@@ -36,6 +39,8 @@ class ProjectView(BaseModel):
     workspaces: list[WorkspaceView] = Field(default_factory=list)
     # Saved logins this project's approved sandbox commands may use.
     connections: list[str] = Field(default_factory=list)
+    # Sandbox image for commands; None uses the app's default profile.
+    sandbox_profile: SandboxProfileName | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -46,6 +51,7 @@ class CreateProject(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=10_000)
     connections: list[str] = Field(default_factory=list, max_length=20)
+    sandbox_profile: SandboxProfileName | None = None
 
     @field_validator("name")
     @classmethod
@@ -63,6 +69,8 @@ class UpdateProject(BaseModel):
     description: str | None = Field(default=None, max_length=10_000)
     allowed_projects: list[str] | None = None
     connections: list[str] | None = Field(default=None, max_length=20)
+    # null returns the project to the app's default profile.
+    sandbox_profile: SandboxProfileName | None = None
 
     @field_validator("name")
     @classmethod

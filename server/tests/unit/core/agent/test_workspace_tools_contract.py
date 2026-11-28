@@ -361,3 +361,45 @@ async def test_a_restrictive_document_focus_allows_only_that_file():
     assert ("grep", "docs/notes.md") in service.calls
     with pytest.raises(ValueError, match="selected document"):
         await tools.read_project_file("docs/other.md")
+
+
+@pytest.mark.no_network
+@pytest.mark.parametrize(
+    ("raised", "status"),
+    [("handed_off", "handed_off"), ("cancelled", "failed")],
+)
+async def test_work_moved_to_the_background_is_audited_as_handed_off(monkeypatch, raised, status):
+    import asyncio
+
+    from core.agent.tool_events import HandedOff
+
+    class FakePostgres:
+        def __init__(self):
+            self.calls = []
+
+        async def execute(self, query, params):
+            self.calls.append((query, params))
+
+    service = FakeDocumentService()
+
+    async def stopped(path, content, *, derived_from_web=False):
+        raise HandedOff() if raised == "handed_off" else asyncio.CancelledError()
+
+    service.create_project_file = stopped
+    tools = ProjectFileHarness(service)
+    tools.postgres = FakePostgres()
+    tools.active_tool_schemas = {
+        "create_project_file": TOOL_SCHEMAS_BY_NAME["create_project_file"]
+    }
+    tools.tool_authorization = ToolPermissions(
+        user_name="user", agent_id="agent", project_id="project",
+        audit_project_id="project", session_id="session", run_id="run",
+        allowed_tools=frozenset({"create_project_file"}),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await execute_tool(tools, "create_project_file", {"path": "notes.md", "content": "hi"})
+
+    finished = tools.postgres.calls[-1][1]
+    assert finished["status"] == status
+    assert (finished["error"] is None) == (status == "handed_off")

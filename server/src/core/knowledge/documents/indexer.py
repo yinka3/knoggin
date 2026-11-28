@@ -528,9 +528,9 @@ class DocumentIndexer:
                             break
                         retry_at = await self._reader.next_index_retry_at()
                         retry_time = parse_iso_time(retry_at) if retry_at is not None else None
-                        if self._document_tasks:  # pragma: no cover
+                        if self._document_tasks:
                             # Each finished task wakes this loop as well.
-                            timeout = _DRAIN_RETRY_SECONDS  # pragma: no cover
+                            timeout = _DRAIN_RETRY_SECONDS
                         else:
                             timeout = (
                                 (retry_time - get_now()).total_seconds()

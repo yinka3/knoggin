@@ -18,6 +18,7 @@ from common.schema.agent.tool_contracts import (
     READ_CAPABILITY,
     validate_tool_arguments,
 )
+from core.agent.tool_events import HandedOff
 from core.agent.tool_references import (
     LocalToolReferenceError,
     resolve_agent_tool_arguments,
@@ -245,16 +246,21 @@ async def execute_tool(tools: Tools, name: str, args: Dict) -> Dict:
                 error="Tool execution was rejected.",
             )
         raise
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancelled:
         # A tool timeout or a stopped run cancels the call. Close the audit
-        # row rather than leaving it "started" forever.
+        # row rather than leaving it "started" forever; work that moved to
+        # the background is not a failure.
         if audit_id:
+            handed_off = isinstance(cancelled, HandedOff)
             try:
                 await asyncio.shield(_safe_finish_tool_audit(
                     tools,
                     audit_id,
-                    status="failed",
-                    error="Tool execution was cancelled or timed out.",
+                    status="handed_off" if handed_off else "failed",
+                    error=(
+                        None if handed_off
+                        else "Tool execution was cancelled or timed out."
+                    ),
                 ))
             except asyncio.CancelledError:  # pragma: no cover
                 pass  # pragma: no cover

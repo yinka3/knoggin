@@ -400,6 +400,7 @@ class ProjectManager:
         description: Optional[str] = None,
         allowed_projects: Optional[List[str]] = None,
         connections: Optional[List[str]] = None,
+        sandbox_profile: Optional[str] = None,
     ) -> dict:
         """Create a project with its first active domain revision."""
         if not name or not name.strip():
@@ -412,15 +413,16 @@ class ProjectManager:
             project_id, allowed_projects or []
         )
         connections = _project_connections(connections or [])
+        sandbox_profile = _sandbox_profile(sandbox_profile)
         if self._filesystem_factory is None:
             raise RuntimeError("Project filesystem is not configured")
         project_query = """
             INSERT INTO public.projects (
                 project_id, user_name, name, description, status,
-                domain_config, connections
+                domain_config, connections, sandbox_profile
             ) VALUES (
                 %(project_id)s, %(user_name)s, %(name)s, %(description)s,
-                %(status)s, %(domain_config)s, %(connections)s
+                %(status)s, %(domain_config)s, %(connections)s, %(sandbox_profile)s
             )
         """
         scope_query = """
@@ -460,6 +462,7 @@ class ProjectManager:
                         "status": ProjectStatus.ACTIVE.value,
                         "domain_config": json.dumps(active_domain.to_dict()),
                         "connections": connections,
+                        "sandbox_profile": sandbox_profile,
                     },
                 )
                 for allowed_id in allowed_projects:
@@ -868,12 +871,16 @@ class ProjectManager:
         description: Optional[str] = None,
         allowed_projects: Optional[List[str]] = None,
         connections: Optional[List[str]] = None,
+        sandbox_profile: Optional[str] = None,
+        clear_sandbox_profile: bool = False,
     ) -> Optional[dict]:
-        """Update project metadata that does not control lifecycle status."""
+        """Update project metadata that does not control lifecycle status.
+        ``clear_sandbox_profile`` returns the project to the app default."""
         return await self._mutate_project(
             self._update_project_locked, project_id,
             name=name, description=description, allowed_projects=allowed_projects,
-            connections=connections,
+            connections=connections, sandbox_profile=sandbox_profile,
+            clear_sandbox_profile=clear_sandbox_profile,
         )
 
     async def add_workspace(
@@ -991,17 +998,19 @@ class ProjectManager:
             task = asyncio.create_task(operation(*args, **kwargs))
             try:
                 return await asyncio.shield(task)
-            except asyncio.CancelledError:  # pragma: no cover
-                try:  # pragma: no cover
-                    await settle_owned_task(task)  # pragma: no cover
+            except asyncio.CancelledError:
+                try:
+                    await settle_owned_task(task)
                 except Exception:  # pragma: no cover
                     logger.error("Cancelled project mutation failed while settling")  # pragma: no cover
-                raise  # pragma: no cover
+                raise
 
     async def _update_project_locked(
         self, project_id: str, name: Optional[str] = None,
         description: Optional[str] = None, allowed_projects: Optional[List[str]] = None,
         connections: Optional[List[str]] = None,
+        sandbox_profile: Optional[str] = None,
+        clear_sandbox_profile: bool = False,
     ) -> Optional[dict]:
         meta = await self.get_project(project_id)
         if not meta:
@@ -1019,6 +1028,10 @@ class ProjectManager:
             col_values["description"] = description
         if connections is not None:
             col_values["connections"] = _project_connections(connections)
+        if clear_sandbox_profile:
+            col_values["sandbox_profile"] = None
+        elif sandbox_profile is not None:
+            col_values["sandbox_profile"] = _sandbox_profile(sandbox_profile)
 
         if allowed_projects is not None:
             active_state = self.active_projects.get(project_id)
@@ -1351,3 +1364,16 @@ def _project_connections(names) -> list[str]:
             + ". Choose from: " + ", ".join(sorted(SANDBOX_SERVICES))
         )
     return sorted(set(names))
+
+
+def _sandbox_profile(profile) -> Optional[str]:
+    """A known sandbox profile, or None for the app default."""
+    from core.sandbox.profiles import SANDBOX_PROFILES
+
+    if profile is None:
+        return None
+    if profile not in SANDBOX_PROFILES:
+        raise ValueError(
+            f"Unknown sandbox profile {profile!r}; choose one of: {', '.join(SANDBOX_PROFILES)}"
+        )
+    return profile

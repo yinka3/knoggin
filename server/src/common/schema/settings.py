@@ -332,7 +332,12 @@ class ContainerRuntimeSettings(ConfigModel):
 
 class WorkspaceCommandSettings(ConfigModel):
     enabled: bool = True
+    # The "minimal" profile's image, and the image of sandbox checks and
+    # helper containers. Other profiles are built from core.sandbox.profiles.
     default_image: str = "docker.io/library/python:3.12-slim@sha256:12316debbfb86890f6b2d825820612741ba527ad5a44e3902759141d572bfe8f"
+    # Used by projects that do not choose their own sandbox profile.
+    default_profile: Literal["minimal", "full", "cpp", "go"] = "full"
+    build_timeout_seconds: float = Field(1_800.0, gt=0, le=7_200, allow_inf_nan=False)
     memory_mb: int = Field(4096, ge=256, le=262_144)
     cpus: float = Field(2.0, gt=0, le=64)
     pids: int = Field(512, ge=32, le=65_536)

@@ -8,7 +8,7 @@ import re
 import shutil
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
@@ -16,6 +16,7 @@ from loguru import logger
 
 from common import credential_store
 from common.schema.settings import ContainerRuntimeSettings, WorkspaceCommandSettings
+from core.sandbox.profiles import profile_image
 from infrastructure.container_runtime import (
     ContainerRuntime,
     ContainerRuntimeError,
@@ -28,6 +29,39 @@ if TYPE_CHECKING:
 ROOT_RUNTIME_WARNING = (
     "The container runtime runs as root; anything that can use its socket has root on this machine."
 )
+
+
+def _checked_visible_paths(paths, workspace: str) -> list[str] | None:
+    """Project-relative focus paths, each inside ``workspace``; None = all."""
+    if paths is None:
+        return None
+    checked = []
+    for path in paths:
+        parts = PurePosixPath(path).parts if isinstance(path, str) else ()
+        if (
+            not parts or PurePosixPath(path).is_absolute() or ".." in parts
+            or any(part.startswith(".") for part in parts) or "\x00" in path
+        ):
+            raise ValueError("visible paths must be plain paths inside the project")
+        if parts[0] != workspace:
+            raise ValueError(
+                f"The focused path {path} is not in the {workspace} workspace; "
+                "commands under this focus can only use that path"
+            )
+        checked.append(PurePosixPath(*parts).as_posix())
+    return checked
+
+
+def _require_plain_path(project_root: Path, path: str) -> None:
+    """The focused path exists and no part of it is a link, so the mount
+    cannot be redirected outside the project."""
+    current = project_root
+    for part in PurePosixPath(path).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"The focused path {path} goes through a link")
+    if not current.exists():
+        raise ValueError(f"The focused path {path} does not exist")
 
 
 def _recover_sandbox_homes(library_root: Path) -> None:
@@ -93,6 +127,9 @@ class SandboxManager:
         self._container_lock = asyncio.Lock()
         self._last_used: dict[str, float] = {}
         self._idle_task: asyncio.Task | None = None
+        # One pull or build per image, shared by every caller and kept
+        # running if the caller that started it is cancelled.
+        self._image_builds: dict[str, asyncio.Task] = {}
         self._status = self._result(False, "not_checked", "Sandbox has not been checked")
 
     def status(self) -> dict:
@@ -340,10 +377,13 @@ class SandboxManager:
     async def ensure_running(self, project_id: str) -> str:
         if not self._status["available"] or self._runtime is None:
             raise RuntimeError(f"Sandbox unavailable: {self._status['message']}")
+        await self._warm_project_image(project_id, None)
         async with self._container_lock:
             return await self._ensure_running_locked(project_id)
 
-    async def _ensure_running_locked(self, project_id: str) -> str:
+    async def _ensure_running_locked(
+        self, project_id: str, *, visible_paths: list[str] | None = None,
+    ) -> str:
         safe_id = self._safe_id(project_id)
         project = await self.project_manager.get_project(project_id)
         if project is None or project.get("status") == "deleted":
@@ -352,7 +392,10 @@ class SandboxManager:
         name = f"knoggin-{safe_id}"
         labels = {"knoggin.owner": self.user_name, "knoggin.project": project_id}
         await self._prepare_project_storage(project_id, labels)
-        config = self._project_config(project_id, project["workspaces"], labels)
+        config = self._project_config(
+            project_id, project["workspaces"], labels, image=await self._project_image(project),
+            visible_paths=visible_paths,
+        )
         config_hash = hashlib.sha256(
             json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
@@ -379,8 +422,13 @@ class SandboxManager:
         self, project_id: str, workspace: str, command: str, *,
         cwd: str = ".", timeout_seconds: int = 300,
         on_event: Callable[[str, dict], None] | None = None,
+        visible_paths: list[str] | None = None,
     ) -> dict:
-        """Run one bounded command while holding the container lifecycle lock."""
+        """Run one bounded command while holding the container lifecycle lock.
+
+        ``visible_paths`` (project-relative) limits what the container mounts
+        to those files and folders, for a restrictive document focus; None
+        mounts every workspace."""
         if not isinstance(command, str) or not command.strip() or len(command) > 20_000:
             raise ValueError("command must be non-empty and at most 20,000 characters")
         if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not 1 <= timeout_seconds <= 900:
@@ -397,6 +445,7 @@ class SandboxManager:
         return await self._run_in_workspace(
             project_id, workspace, ["sh", "-c", command], relative_cwd=relative_cwd,
             timeout_seconds=timeout_seconds, on_event=on_event,
+            visible_paths=_checked_visible_paths(visible_paths, workspace),
         )
 
     async def run_approved(
@@ -439,6 +488,7 @@ class SandboxManager:
     async def _run_in_workspace(
         self, project_id: str, workspace: str, argv: list[str], *, relative_cwd: Path,
         timeout_seconds: int, on_event: Callable[[str, dict], None] | None,
+        visible_paths: list[str] | None = None,
     ) -> dict:
         if not isinstance(workspace, str) or not workspace or workspace.startswith(".") or any(
             char in workspace for char in "/\\\x00"
@@ -446,12 +496,15 @@ class SandboxManager:
             raise ValueError("workspace must name one configured workspace")
         if not self._status["available"] or self._runtime is None:
             raise RuntimeError(f"Sandbox unavailable: {self._status['message']}")
+        await self._warm_project_image(project_id, on_event)
 
         async with self._container_lock:
             project = await self.project_manager.get_project(project_id)
             if project is None or workspace not in project["workspaces"]:
                 raise ValueError(f"Workspace not found: {workspace}")
-            container_id = await self._ensure_running_locked(project_id)
+            container_id = await self._ensure_running_locked(
+                project_id, visible_paths=visible_paths,
+            )
             workspace_root = (self.library_root / project_id / workspace).resolve()
             real_cwd = (workspace_root / relative_cwd).resolve()
             if not real_cwd.is_relative_to(workspace_root) or not real_cwd.is_dir():
@@ -582,6 +635,7 @@ class SandboxManager:
         sandbox home and temp folders, never a workspace."""
         if not self._status["available"] or self._runtime is None:
             raise RuntimeError(f"Sandbox unavailable: {self._status['message']}")
+        await self._warm_project_image(project_id, on_event)
 
         async with self._container_lock:
             project = await self.project_manager.get_project(project_id)
@@ -595,7 +649,10 @@ class SandboxManager:
             await self._prepare_project_storage(
                 project_id, {"knoggin.owner": self.user_name, "knoggin.project": project_id}
             )
-            config = self._project_config(project_id, project["workspaces"], labels)
+            config = self._project_config(
+                project_id, project["workspaces"], labels,
+                image=await self._project_image(project),
+            )
             config["HostConfig"]["Binds"] = [
                 bind for bind in config["HostConfig"]["Binds"]
                 if ":/home/sandbox:" in bind or ":/tmp:" in bind
@@ -616,8 +673,49 @@ class SandboxManager:
                 finally:
                     await self._clear_temporary_storage(project_id)
 
+    async def _warm_project_image(
+        self, project_id: str, on_event: Callable[[str, dict], None] | None,
+    ) -> None:
+        """Pull or build the project's image before taking the container
+        lock, which every project's commands share; a build takes minutes."""
+        project = await self.project_manager.get_project(project_id)
+        if project is None or project.get("status") == "deleted":
+            return  # the locked path reports it
+        await self._project_image(project, on_event=on_event)
+
+    async def _project_image(
+        self, project: dict, *, on_event: Callable[[str, dict], None] | None = None,
+    ) -> str:
+        """The image of the project's sandbox profile, pulled or built first."""
+        profile = project.get("sandbox_profile") or self.command_settings.default_profile
+        ref, dockerfile = profile_image(profile, self.command_settings.default_image)
+        runtime = self._runtime
+        if await runtime.image_exists(ref):
+            return ref
+        task = self._image_builds.get(ref)
+        if task is None or task.done():
+            if on_event is not None:
+                on_event("command_status", {
+                    "message": f"Preparing the {profile} sandbox image. The first "
+                               "time can take a few minutes.",
+                })
+            work = runtime.pull(ref) if dockerfile is None else runtime.build_image(ref, dockerfile)
+            task = asyncio.create_task(asyncio.wait_for(
+                work, timeout=self.command_settings.build_timeout_seconds,
+            ))
+            self._image_builds[ref] = task
+            task.add_done_callback(lambda _done, ref=ref: self._image_builds.pop(ref, None))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise  # the pull or build keeps going for the next command
+        except Exception as exc:
+            raise RuntimeError(f"Could not prepare the {profile} sandbox image: {exc}") from exc
+        return ref
+
     def _project_config(
-        self, project_id: str, workspaces: dict, labels: dict[str, str]
+        self, project_id: str, workspaces: dict, labels: dict[str, str], *, image: str,
+        visible_paths: list[str] | None = None,
     ) -> dict:
         project_root = self.library_root / project_id
         if project_root.is_symlink():
@@ -634,7 +732,16 @@ class SandboxManager:
                 raise ValueError(f"Workspace must not be a symlink: {name}")
             source.mkdir(parents=True, exist_ok=True)
             mode = "ro" if settings["read_only"] else "rw"
-            binds.append(f"{host_root / project_id / name}:/workspaces/{name}:{mode}")
+            if visible_paths is None:
+                binds.append(f"{host_root / project_id / name}:/workspaces/{name}:{mode}")
+                continue
+            # A restrictive focus: mount only the focused paths of this
+            # workspace, keeping its mode, so commands cannot read the rest.
+            for path in visible_paths:
+                if path.split("/", 1)[0] != name:
+                    continue
+                _require_plain_path(project_root, path)
+                binds.append(f"{host_root / project_id / path}:/workspaces/{path}:{mode}")
 
         binds.extend([
             f"{host_root / project_id / '.sandbox' / 'home'}:/home/sandbox:rw",
@@ -654,7 +761,7 @@ class SandboxManager:
             "ReadonlyRootfs": True,
         }
         config = {
-            "Image": commands.default_image,
+            "Image": image,
             "Cmd": ["sleep", "infinity"],
             "WorkingDir": "/workspaces",
             "Env": ["HOME=/home/sandbox", "PYTHONPATH=/home/sandbox/python"],

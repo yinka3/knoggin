@@ -259,3 +259,24 @@ async def test_reactivation_and_shutdown_gate_share_mutation_ownership():
     with pytest.raises(RuntimeError, match="shutting down"):
         await manager.archive_project("p1")
     assert metadata["status"] == "active"
+
+
+async def test_a_sandbox_profile_is_set_validated_and_cleared():
+    manager, _metadata = make_manager()
+    writes = []
+
+    @asynccontextmanager
+    async def transaction():
+        async def write(query, params):
+            writes.append((query, params))
+        yield SimpleNamespace(execute=write)
+
+    manager.pg.transaction = transaction
+
+    await manager.update_project("p1", sandbox_profile="cpp")
+    await manager.update_project("p1", clear_sandbox_profile=True)
+    with pytest.raises(ValueError, match="Unknown sandbox profile"):
+        await manager.update_project("p1", sandbox_profile="rust")
+
+    assert ["sandbox_profile = %s" in query for query, _params in writes] == [True, True]
+    assert [params[0] for _query, params in writes] == ["cpp", None]

@@ -163,3 +163,48 @@ def test_a_failed_folder_always_undoes_the_workspace(monkeypatch, tmp_path):
                 assert removed == ["backend", "notes"]
 
     asyncio.run(exercise())
+
+
+def test_a_sandbox_profile_can_be_set_and_cleared(monkeypatch, tmp_path):
+    calls = []
+
+    class Projects:
+        async def get_project(self, project_id):
+            return {"id": "p1", "name": "Repos", "status": "active", "workspaces": {},
+                    "sandbox_profile": "cpp"}
+
+        async def create_project(self, **kwargs):
+            calls.append(("create", kwargs.get("sandbox_profile")))
+            return {"id": "p2", "name": kwargs["name"], "status": "active",
+                    "sandbox_profile": kwargs.get("sandbox_profile")}
+
+        async def update_project(self, project_id, **changes):
+            calls.append(("update", changes))
+            return {"id": project_id, "name": "Repos", "status": "active"}
+
+    async def start(**_kwargs):
+        async def shutdown():
+            pass
+        return SimpleNamespace(projects=Projects(), shutdown=shutdown)
+
+    monkeypatch.setattr("app.ApplicationRuntime.start", start)
+    app = create_app(user_name="ada", config_dir=tmp_path)
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                created = await client.post("/v1/projects", json={"name": "C", "sandbox_profile": "cpp"})
+                assert created.status_code == 201 and created.json()["sandbox_profile"] == "cpp"
+                bad = await client.post("/v1/projects", json={"name": "C", "sandbox_profile": "rust"})
+                assert bad.status_code == 422
+                await client.patch("/v1/projects/p1", json={"sandbox_profile": "go"})
+                await client.patch("/v1/projects/p1", json={"sandbox_profile": None})
+                assert calls == [
+                    ("create", "cpp"),
+                    ("update", {"sandbox_profile": "go"}),
+                    ("update", {"clear_sandbox_profile": True}),
+                ]
+
+    asyncio.run(exercise())

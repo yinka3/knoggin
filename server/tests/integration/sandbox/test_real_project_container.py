@@ -36,7 +36,7 @@ async def test_real_project_mounts_recreation_and_writable_home(tmp_path):
     manager = SandboxManager(
         user_name=owner,
         runtime_settings=ContainerRuntimeSettings(),
-        command_settings=WorkspaceCommandSettings(),
+        command_settings=WorkspaceCommandSettings(default_profile="minimal"),
         project_manager=project,
         library_root=tmp_path,
     )
@@ -102,7 +102,7 @@ async def test_old_home_volume_migrates_into_project_storage(tmp_path):
     manager = SandboxManager(
         user_name=owner,
         runtime_settings=ContainerRuntimeSettings(),
-        command_settings=WorkspaceCommandSettings(),
+        command_settings=WorkspaceCommandSettings(default_profile="minimal"),
         project_manager=TemporaryProject(),
         library_root=tmp_path,
     )
@@ -167,7 +167,7 @@ async def test_real_workspace_exec_output_timeout_and_cancellation(tmp_path):
     manager = SandboxManager(
         user_name=owner,
         runtime_settings=ContainerRuntimeSettings(),
-        command_settings=WorkspaceCommandSettings(),
+        command_settings=WorkspaceCommandSettings(default_profile="minimal"),
         project_manager=TemporaryProject(),
         library_root=tmp_path,
     )
@@ -271,7 +271,7 @@ async def test_running_command_stops_when_host_disk_is_low(tmp_path, monkeypatch
     manager = SandboxManager(
         user_name=owner,
         runtime_settings=ContainerRuntimeSettings(),
-        command_settings=WorkspaceCommandSettings(),
+        command_settings=WorkspaceCommandSettings(default_profile="minimal"),
         project_manager=TemporaryProject(),
         library_root=tmp_path,
     )
@@ -322,7 +322,7 @@ async def test_real_approved_style_python_install_is_persistent_and_offline(tmp_
     manager = SandboxManager(
         user_name=owner,
         runtime_settings=ContainerRuntimeSettings(),
-        command_settings=WorkspaceCommandSettings(),
+        command_settings=WorkspaceCommandSettings(default_profile="minimal"),
         project_manager=TemporaryProject(),
         library_root=tmp_path,
     )
