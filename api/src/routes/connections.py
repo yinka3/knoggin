@@ -1,4 +1,4 @@
-"""Saved logins (user level) and the project sandbox reset.
+"""Saved logins (user level), the project sandbox reset and its services.
 
 Login values go in and never come back out: responses only say whether each
 service is set and where from (environment or saved).
@@ -69,9 +69,40 @@ async def reset_sandbox(request):
     return JSONResponse({"reset": True})
 
 
+async def list_services(request):
+    """The project's long-running sandbox services (databases, dev servers
+    the agent started), with their status and the end of their output."""
+
+    runtime = request.app.state.runtime
+    project_id = request.path_params["project_id"]
+    if error := await _project_error(runtime, project_id, write=False):
+        return error
+    sandbox = getattr(runtime, "sandbox", None)
+    services = [] if sandbox is None else await sandbox.list_services(project_id)
+    return JSONResponse({"services": services})
+
+
+async def stop_service(request):
+    runtime = request.app.state.runtime
+    project_id = request.path_params["project_id"]
+    if error := await _project_error(runtime, project_id, write=False):
+        return error
+    sandbox = getattr(runtime, "sandbox", None)
+    if sandbox is None:
+        return _error("sandbox_unavailable", "Sandbox is unavailable", 503)
+    try:
+        return JSONResponse(await sandbox.stop_service(project_id, request.path_params["name"]))
+    except ValueError:
+        return _error("service_not_found", "No such service", 404)
+
+
 routes = [
     Route("/v1/connections", list_connections, methods=["GET"]),
     Route("/v1/connections/{service}", save_connection, methods=["PUT"]),
     Route("/v1/connections/{service}", delete_connection, methods=["DELETE"]),
     Route("/v1/projects/{project_id}/sandbox/reset", reset_sandbox, methods=["POST"]),
+    Route("/v1/projects/{project_id}/sandbox/services", list_services, methods=["GET"]),
+    Route(
+        "/v1/projects/{project_id}/sandbox/services/{name}", stop_service, methods=["DELETE"],
+    ),
 ]

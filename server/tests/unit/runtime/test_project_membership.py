@@ -119,15 +119,22 @@ async def test_project_runtime_releases_its_exact_final_lease():
 
     manager.active_projects["project-1"] = SimpleNamespace(shutdown=shutdown)
     manager._project_leases["project-1"] = {"session-1", "session-2"}
+    stopped_services = []
+
+    async def stop_services(project_id):
+        stopped_services.append(project_id)
+
+    manager.attach_sandbox_manager(SimpleNamespace(stop_services=stop_services))
 
     await manager.release_project_for_session("project-1", "session-1")
     assert manager._project_leases == {"project-1": {"session-2"}}
-    assert shutdowns == []
+    assert shutdowns == [] and stopped_services == []
 
     await manager.release_project_for_session("project-1", "session-2")
     assert manager._project_leases == {}
     assert manager.active_projects == {}
     assert shutdowns == ["project-1"]
+    assert stopped_services == ["project-1"]  # the last chat closed
 
 
 @pytest.mark.runtime
@@ -520,6 +527,11 @@ async def test_archive_and_reactivate_project_update_durable_status():
         ]
     )
     manager = make_manager(postgres)
+
+    async def stop_services(project_id):
+        raise RuntimeError("runtime unavailable")  # logged; the archive goes on
+
+    manager.attach_sandbox_manager(SimpleNamespace(stop_services=stop_services))
 
     archived = await manager.archive_project("project-1")
     reactivated = await manager.reactivate_project("project-1")

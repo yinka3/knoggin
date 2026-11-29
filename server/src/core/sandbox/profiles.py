@@ -1,6 +1,6 @@
 """Sandbox images, one per profile, built on the host on first use.
 
-Sandbox containers are created through the host's Docker or Podman, so their
+Sandbox containers are created through the host's Docker, so their
 image must exist there. "minimal" is the pinned upstream Python image
 (``workspace_commands.default_image``) and is pulled. The other profiles are
 small Dockerfiles kept here and built locally: no registry is needed, and the

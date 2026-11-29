@@ -1597,6 +1597,64 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "start_service",
+            "description": (
+                "Start a long-running process in a workspace, such as a database or a "
+                "dev server, in its own container. It keeps running between commands, "
+                "and later run_workspace_command calls reach it on localhost. Like "
+                "commands it has no internet and sees the same files. list_services "
+                "shows its recent output. Services stop when the project sits idle, "
+                "when its last chat closes, or with stop_service. Use "
+                "run_workspace_command for anything that finishes on its own."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                             "description": "Short name to refer to it by, e.g. \"db\"."},
+                    "workspace": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "command": {"type": "string", "minLength": 1, "maxLength": 20000,
+                                "description": "Shell command that runs in the foreground."},
+                    "cwd": {"type": "string", "minLength": 1, "maxLength": 512,
+                            "description": "Existing directory relative to the workspace root (default .)."},
+                },
+                "required": ["name", "workspace", "command"],
+                "additionalProperties": False,
+            },
+            "tags": ["project", "core", "workspace:command"],
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_services",
+            "description": (
+                "List this project's services with their status (running or exited) "
+                "and the end of each one's output."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            "tags": ["project", "core", "workspace:command"],
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stop_service",
+            "description": "Stop one service, or clear an exited one from the list.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+                },
+                "required": ["name"],
+                "additionalProperties": False,
+            },
+            "tags": ["project", "core", "workspace:command"],
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "create_project_file",
             "description": (
                 "Create a non-empty bounded artifact in the current project's "
@@ -1775,6 +1833,8 @@ _TOOL_CAPABILITIES = {
     "create_project_file": REVERSIBLE_WRITE_CAPABILITY,
     "run_workspace_command": REVERSIBLE_WRITE_CAPABILITY,
     "run_approved_command": REVERSIBLE_WRITE_CAPABILITY,
+    "start_service": REVERSIBLE_WRITE_CAPABILITY,
+    "stop_service": REVERSIBLE_WRITE_CAPABILITY,
     "update_project_file": REVERSIBLE_WRITE_CAPABILITY,
     "append_project_file": REVERSIBLE_WRITE_CAPABILITY,
     "move_project_file": REVERSIBLE_WRITE_CAPABILITY,

@@ -111,6 +111,9 @@ jobs:
 
       - name: Run fast server tests with coverage report
         working-directory: server
+        env:
+          # The runner has Docker, so the sandbox container tests must run.
+          KNOGGIN_REQUIRE_DOCKER: "1"
         run: >-
           uv run pytest -q
           --ignore=tests/architecture

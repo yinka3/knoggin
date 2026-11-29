@@ -6,6 +6,6 @@ services:
     environment:
       - KNOGGIN_HOST_LIBRARY_ROOT=${KNOGGIN_HOST_LIBRARY_ROOT:?Set the absolute host path to the project library}
     volumes:
-      - ${CONTAINER_RUNTIME_SOCKET:?Set the host Docker or Podman socket path}:/var/run/docker.sock
+      - ${CONTAINER_RUNTIME_SOCKET:?Set the host Docker socket path}:/var/run/docker.sock
     group_add:
       - "${CONTAINER_RUNTIME_GID:?Set the numeric socket group ID}"

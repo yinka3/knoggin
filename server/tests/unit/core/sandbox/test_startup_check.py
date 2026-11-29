@@ -163,12 +163,11 @@ async def test_rootless_runtime_has_no_warning(monkeypatch):
     runtime = ContainerRuntime(
         "/fake.sock", httpx.MockTransport(respond)
     )
-    runtime.is_podman = True
     runtime.rootless = True
     monkeypatch.setattr("core.sandbox.manager.discover", _discover(runtime))
     manager = make_manager()
     await manager.start()
-    assert manager.status()["runtime"] == "podman"
+    assert manager.status()["runtime"] == "docker"
     assert manager.status()["rootless"] is True
     assert manager.status()["warnings"] == []
     await manager.shutdown()

@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
@@ -16,6 +17,7 @@ from loguru import logger
 
 from common import credential_store
 from common.schema.settings import ContainerRuntimeSettings, WorkspaceCommandSettings
+from core.sandbox import services
 from core.sandbox.profiles import profile_image
 from infrastructure.container_runtime import (
     ContainerRuntime,
@@ -25,6 +27,14 @@ from infrastructure.container_runtime import (
 
 if TYPE_CHECKING:
     from core.project.project_manager import ProjectManager
+
+# Containers that stay up between commands: services and their network holder.
+_SERVICE_ROLES = frozenset({"service", "holder"})
+
+def _host_user() -> str:
+    """Containers run as the host user, so files they write stay the user's."""
+    return f"{os.getuid()}:{os.getgid()}"
+
 
 ROOT_RUNTIME_WARNING = (
     "The container runtime runs as root; anything that can use its socket has root on this machine."
@@ -50,6 +60,22 @@ def _checked_visible_paths(paths, workspace: str) -> list[str] | None:
             )
         checked.append(PurePosixPath(*parts).as_posix())
     return checked
+
+
+def _checked_command(workspace, command, cwd) -> Path:
+    """Check a workspace command's arguments; returns the relative cwd."""
+    if not isinstance(command, str) or not command.strip() or len(command) > 20_000:
+        raise ValueError("command must be non-empty and at most 20,000 characters")
+    if not isinstance(workspace, str) or not workspace or workspace.startswith(".") or any(
+        char in workspace for char in "/\\\x00"
+    ):
+        raise ValueError("workspace must name one configured workspace")
+    if not isinstance(cwd, str) or len(cwd) > 512 or not cwd or "\x00" in cwd:
+        raise ValueError("cwd must be a bounded path inside the workspace")
+    relative_cwd = Path(cwd)
+    if relative_cwd.is_absolute() or ".." in relative_cwd.parts:
+        raise ValueError("cwd must stay inside the workspace")
+    return relative_cwd
 
 
 def _require_plain_path(project_root: Path, path: str) -> None:
@@ -130,6 +156,7 @@ class SandboxManager:
         # One pull or build per image, shared by every caller and kept
         # running if the caller that started it is cancelled.
         self._image_builds: dict[str, asyncio.Task] = {}
+        self.service_start_check_seconds = 1.0
         self._status = self._result(False, "not_checked", "Sandbox has not been checked")
 
     def status(self) -> dict:
@@ -141,7 +168,7 @@ class SandboxManager:
             "available": available,
             "stage": stage,
             "message": message,
-            "runtime": ("podman" if runtime.is_podman else "docker") if runtime else None,
+            "runtime": "docker" if runtime else None,
             "rootless": runtime.rootless if runtime else None,
             "warnings": [ROOT_RUNTIME_WARNING] if runtime and not runtime.rootless else [],
         }
@@ -151,22 +178,10 @@ class SandboxManager:
         if self._runtime is not None:
             try:
                 async with self._container_lock:
-                    for container in await self._runtime.list_containers(
-                        {"knoggin.owner": self.user_name}
-                    ):
-                        if (
-                            container.get("Labels", {}).get("knoggin.owner") == self.user_name
-                            and container.get("State") == "running"
-                        ):
-                            await self._runtime.stop(container["Id"])
-                        if (
-                            container.get("Labels", {}).get("knoggin.owner") == self.user_name
-                            and (
-                                container.get("Labels", {}).get("knoggin.install") == "true"
-                                or container.get("Labels", {}).get("knoggin.migrate") == "true"
-                            )
-                        ):
-                            await self._runtime.remove(container["Id"], force=True)
+                    # Nothing in a container outlives the server: commands,
+                    # services and helpers all start fresh. Sandbox homes are
+                    # host folders and are kept.
+                    await self._remove_containers({"knoggin.owner": self.user_name})
             except Exception as exc:
                 if self._status["available"]:
                     self._status = self._result(False, "container_failed", str(exc))
@@ -212,12 +227,7 @@ class SandboxManager:
                 candidates = [Path(socket)] if socket else [Path("/var/run/docker.sock")]
                 runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
                 if not socket and runtime_dir:
-                    candidates.extend(
-                        [
-                            Path(runtime_dir) / "podman" / "podman.sock",
-                            Path(runtime_dir) / "docker.sock",
-                        ]
-                    )
+                    candidates.append(Path(runtime_dir) / "docker.sock")
                 stage = "runtime_unreachable" if any(path.exists() for path in candidates) else "no_runtime"
                 self._status = self._result(False, stage, "No reachable container runtime")
                 return self.status()
@@ -257,11 +267,8 @@ class SandboxManager:
                     "knoggin.owner": self.user_name,
                     "knoggin.project": name,
                 },
+                "User": _host_user(),
             }
-            if runtime.is_podman:
-                config["HostConfig"]["UsernsMode"] = "keep-id"
-            else:
-                config["User"] = f"{os.getuid()}:{os.getgid()}"
             container_id = None
             try:
                 container_id = await runtime.create_container(name, config)
@@ -298,6 +305,10 @@ class SandboxManager:
             self._idle_task = None
         if self._runtime is not None:
             async with self._container_lock:
+                try:
+                    await self._remove_containers({"knoggin.owner": self.user_name})
+                except Exception:
+                    logger.exception("Could not remove the sandbox containers")
                 await self._runtime.close()
                 self._runtime = None
 
@@ -316,11 +327,30 @@ class SandboxManager:
             for project_id, last_used in list(self._last_used.items()):
                 if self._clock() - last_used < idle_seconds:
                     continue
-                name = self._container_name(project_id)
-                existing = await self._owned_container(name, project_id)
-                if existing and existing.get("State", {}).get("Running", False):
-                    await self._runtime.stop(existing["Id"])
+                await self._remove_containers(self._project_labels(project_id), _SERVICE_ROLES)
                 self._last_used.pop(project_id, None)
+
+    def _project_labels(self, project_id: str) -> dict[str, str]:
+        return {"knoggin.owner": self.user_name, "knoggin.project": project_id}
+
+    async def _remove_containers(
+        self, labels: dict[str, str], roles: frozenset[str] | None = None,
+    ) -> None:
+        """Remove the containers with these labels (and one of these roles).
+        A service is asked to stop first, so a database can shut down cleanly."""
+        for container in await self._runtime.list_containers(labels):
+            found = container.get("Labels") or {}
+            if any(found.get(key) != value for key, value in labels.items()):
+                continue  # never trust the runtime's filter alone
+            role = found.get("knoggin.role")
+            if roles is not None and role not in roles:
+                continue
+            if role == "service" and container.get("State") == "running":
+                try:
+                    await self._runtime.stop(container["Id"], timeout=10)
+                except ContainerRuntimeError:
+                    pass  # removed by force below
+            await self._runtime.remove(container["Id"], force=True)
 
     @staticmethod
     def _safe_id(project_id: str) -> str:
@@ -346,25 +376,18 @@ class SandboxManager:
         return existing
 
     async def reset(self, project_id: str) -> None:
+        """Remove every container of the project, services included."""
         if self._runtime is None:
             return
         async with self._container_lock:
-            existing = await self._owned_container(self._container_name(project_id), project_id)
-            if existing is not None:
-                if existing.get("State", {}).get("Running", False):
-                    await self._runtime.stop(existing["Id"])
-                await self._runtime.remove(existing["Id"])
+            await self._remove_containers(self._project_labels(project_id))
             self._last_used.pop(project_id, None)
 
     async def remove_project(self, project_id: str) -> None:
         if self._runtime is None:
             return
         async with self._container_lock:
-            existing = await self._owned_container(self._container_name(project_id), project_id)
-            if existing is not None:
-                if existing.get("State", {}).get("Running", False):
-                    await self._runtime.stop(existing["Id"])
-                await self._runtime.remove(existing["Id"])
+            await self._remove_containers(self._project_labels(project_id))
             volume_name = f"knoggin-home-{self._safe_id(project_id)}"
             volume = await self._runtime.inspect_volume(volume_name)
             if volume is not None:
@@ -374,49 +397,78 @@ class SandboxManager:
                 await self._runtime.remove_volume(volume_name)
             self._last_used.pop(project_id, None)
 
-    async def ensure_running(self, project_id: str) -> str:
-        if not self._status["available"] or self._runtime is None:
-            raise RuntimeError(f"Sandbox unavailable: {self._status['message']}")
-        await self._warm_project_image(project_id, None)
-        async with self._container_lock:
-            return await self._ensure_running_locked(project_id)
-
-    async def _ensure_running_locked(
-        self, project_id: str, *, visible_paths: list[str] | None = None,
-    ) -> str:
-        safe_id = self._safe_id(project_id)
-        project = await self.project_manager.get_project(project_id)
-        if project is None or project.get("status") == "deleted":
-            raise ValueError(f"Project not found: {project_id}")
-        runtime = self._runtime
-        name = f"knoggin-{safe_id}"
-        labels = {"knoggin.owner": self.user_name, "knoggin.project": project_id}
-        await self._prepare_project_storage(project_id, labels)
-        config = self._project_config(
-            project_id, project["workspaces"], labels, image=await self._project_image(project),
-            visible_paths=visible_paths,
-        )
+    async def _ensure_holder_locked(self, project_id: str) -> str:
+        """The project's network holder: a tiny offline container whose
+        loopback-only network its services and commands join, so commands
+        reach services on localhost. It runs only while services may."""
+        name = self._container_name(project_id)
+        labels = {**self._project_labels(project_id), "knoggin.role": "holder"}
+        config = {
+            "Image": self.command_settings.default_image,
+            "Cmd": ["sleep", "infinity"],
+            "Labels": labels,
+            "HostConfig": {
+                "Init": True,
+                "NetworkMode": "none",
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges"],
+                "Privileged": False,
+                "ReadonlyRootfs": True,
+                "Memory": 64 * 1024 * 1024,
+                "PidsLimit": 16,
+            },
+        }
+        self._run_as_host_user(config)
         config_hash = hashlib.sha256(
             json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         config["Labels"]["knoggin.config"] = config_hash
 
+        runtime = self._runtime
         existing = await self._owned_container(name, project_id)
         if existing is not None:
-            stored_labels = existing.get("Config", {}).get("Labels") or {}
-            if stored_labels.get("knoggin.config") == config_hash:
+            stored = existing.get("Config", {}).get("Labels") or {}
+            if stored.get("knoggin.config") == config_hash:
                 if not existing.get("State", {}).get("Running", False):
                     await runtime.start(existing["Id"])
-                self._last_used[project_id] = self._clock()
                 return existing["Id"]
-            if existing.get("State", {}).get("Running", False):
-                await runtime.stop(existing["Id"])
-            await runtime.remove(existing["Id"])
-
+            # An older holder (or the old single project container). Services
+            # on its network could not be reached from the new one.
+            await self._remove_containers(self._project_labels(project_id), frozenset({"service"}))
+            await runtime.remove(existing["Id"], force=True)
         container_id = await runtime.create_container(name, config)
         await runtime.start(container_id)
-        self._last_used[project_id] = self._clock()
         return container_id
+
+    async def _service_network(self, project_id: str) -> str:
+        """Join the holder's network while it runs, so a command can reach
+        the project's services; otherwise no network at all."""
+        holder = await self._owned_container(self._container_name(project_id), project_id)
+        if (
+            holder is not None
+            and (holder.get("Config", {}).get("Labels") or {}).get("knoggin.role") == "holder"
+            and holder.get("State", {}).get("Running", False)
+        ):
+            return f"container:{holder['Id']}"
+        return "none"
+
+    def _run_as_host_user(self, config: dict) -> None:
+        config["User"] = _host_user()
+
+    async def _workspace_config(
+        self, project_id: str, project: dict, role: str, *,
+        visible_paths: list[str] | None, labels: dict[str, str] | None = None,
+    ) -> dict:
+        """A command or service container: the project's image and the
+        workspaces this chat may see, on the services' network."""
+        base = self._project_labels(project_id)
+        await self._prepare_project_storage(project_id, base)
+        config = self._project_config(
+            project_id, project["workspaces"], {**base, "knoggin.role": role, **(labels or {})},
+            image=await self._project_image(project), visible_paths=visible_paths,
+        )
+        config["HostConfig"]["NetworkMode"] = await self._service_network(project_id)
+        return config
 
     async def run_command(
         self, project_id: str, workspace: str, command: str, *,
@@ -429,19 +481,9 @@ class SandboxManager:
         ``visible_paths`` (project-relative) limits what the container mounts
         to those files and folders, for a restrictive document focus; None
         mounts every workspace."""
-        if not isinstance(command, str) or not command.strip() or len(command) > 20_000:
-            raise ValueError("command must be non-empty and at most 20,000 characters")
         if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not 1 <= timeout_seconds <= 900:
             raise ValueError("timeout_seconds must be between 1 and 900")
-        if not isinstance(workspace, str) or not workspace or workspace.startswith(".") or any(
-            char in workspace for char in "/\\\x00"
-        ):
-            raise ValueError("workspace must name one configured workspace")
-        if not isinstance(cwd, str) or len(cwd) > 512 or not cwd or "\x00" in cwd:
-            raise ValueError("cwd must be a bounded path inside the workspace")
-        relative_cwd = Path(cwd)
-        if relative_cwd.is_absolute() or ".." in relative_cwd.parts:
-            raise ValueError("cwd must stay inside the workspace")
+        relative_cwd = _checked_command(workspace, command, cwd)
         return await self._run_in_workspace(
             project_id, workspace, ["sh", "-c", command], relative_cwd=relative_cwd,
             timeout_seconds=timeout_seconds, on_event=on_event,
@@ -490,6 +532,8 @@ class SandboxManager:
         timeout_seconds: int, on_event: Callable[[str, dict], None] | None,
         visible_paths: list[str] | None = None,
     ) -> dict:
+        """Run in a fresh container that is removed afterwards, so nothing a
+        command leaves behind outlives it."""
         if not isinstance(workspace, str) or not workspace or workspace.startswith(".") or any(
             char in workspace for char in "/\\\x00"
         ):
@@ -499,20 +543,19 @@ class SandboxManager:
         await self._warm_project_image(project_id, on_event)
 
         async with self._container_lock:
-            project = await self.project_manager.get_project(project_id)
-            if project is None or workspace not in project["workspaces"]:
+            project = await self._active_project(project_id)
+            if workspace not in project["workspaces"]:
                 raise ValueError(f"Workspace not found: {workspace}")
-            container_id = await self._ensure_running_locked(
-                project_id, visible_paths=visible_paths,
+            config = await self._workspace_config(
+                project_id, project, "command", visible_paths=visible_paths,
             )
-            workspace_root = (self.library_root / project_id / workspace).resolve()
-            real_cwd = (workspace_root / relative_cwd).resolve()
-            if not real_cwd.is_relative_to(workspace_root) or not real_cwd.is_dir():
-                raise ValueError("cwd must be an existing directory inside the workspace")
-            container_cwd = f"/workspaces/{workspace}"
-            if real_cwd != workspace_root:
-                container_cwd += "/" + real_cwd.relative_to(workspace_root).as_posix()
+            container_cwd = self._container_cwd(project_id, workspace, relative_cwd)
+            runtime = self._runtime
+            container_id = await runtime.create_container(
+                f"knoggin-cmd-{self._safe_id(project_id)}-{uuid4().hex[:12]}", config,
+            )
             try:
+                await runtime.start(container_id)
                 result = await self._exec_locked(
                     container_id,
                     argv,
@@ -521,7 +564,10 @@ class SandboxManager:
                     on_event=on_event,
                 )
             finally:
-                await self._clear_temporary_storage(project_id)
+                try:
+                    await runtime.remove(container_id, force=True)
+                finally:
+                    await self._clear_temporary_storage(project_id)
             self._last_used[project_id] = self._clock()
             return {
                 **result,
@@ -529,6 +575,22 @@ class SandboxManager:
                 "cwd": container_cwd,
                 "read_only": bool(project["workspaces"][workspace]["read_only"]),
             }
+
+    async def _active_project(self, project_id: str) -> dict:
+        project = await self.project_manager.get_project(project_id)
+        if project is None or project.get("status") == "deleted":
+            raise ValueError(f"Project not found: {project_id}")
+        return project
+
+    def _container_cwd(self, project_id: str, workspace: str, relative_cwd: Path) -> str:
+        workspace_root = (self.library_root / project_id / workspace).resolve()
+        real_cwd = (workspace_root / relative_cwd).resolve()
+        if not real_cwd.is_relative_to(workspace_root) or not real_cwd.is_dir():
+            raise ValueError("cwd must be an existing directory inside the workspace")
+        container_cwd = f"/workspaces/{workspace}"
+        if real_cwd != workspace_root:
+            container_cwd += "/" + real_cwd.relative_to(workspace_root).as_posix()
+        return container_cwd
 
     async def _exec_locked(
         self, container_id: str, command: list[str], *, workdir: str,
@@ -626,6 +688,153 @@ class SandboxManager:
             for name, settings in sorted(project["workspaces"].items())
         ]
 
+    async def start_service(
+        self, project_id: str, workspace: str, name: str, command: str, *,
+        cwd: str = ".", visible_paths: list[str] | None = None,
+    ) -> dict:
+        """Start a long-running process (a database, a dev server) in its own
+        container. It keeps running between commands, which reach it on
+        localhost, and has no network beyond that."""
+        services.check_service_name(name)
+        relative_cwd = _checked_command(workspace, command, cwd)
+        visible = _checked_visible_paths(visible_paths, workspace)
+        if not self._status["available"] or self._runtime is None:
+            raise RuntimeError(f"Sandbox unavailable: {self._status['message']}")
+        await self._warm_project_image(project_id, None)
+
+        async with self._container_lock:
+            project = await self._active_project(project_id)
+            if workspace not in project["workspaces"]:
+                raise ValueError(f"Workspace not found: {workspace}")
+            known = {
+                (container.get("Labels") or {}).get("knoggin.service"): container
+                for container in await self._service_containers(project_id)
+            }
+            current = known.get(name)
+            if current is not None and current.get("State") == "running":
+                raise ValueError(f"Service '{name}' is already running; stop it first")
+            if current is None and len(known) >= services.MAX_SERVICES:
+                raise ValueError(
+                    f"A project can keep at most {services.MAX_SERVICES} services; "
+                    "stop one first"
+                )
+            runtime = self._runtime
+            if current is not None:
+                await runtime.remove(current["Id"], force=True)  # it had exited
+            holder_id = await self._ensure_holder_locked(project_id)
+            memory_mb = self.command_settings.service_memory_mb
+            config = await self._workspace_config(
+                project_id, project, "service", visible_paths=visible,
+                labels={
+                    "knoggin.service": name,
+                    "knoggin.workspace": workspace,
+                    "knoggin.command": command[:2_000],
+                    "knoggin.memory_mb": str(memory_mb),
+                },
+            )
+            container_cwd = self._container_cwd(project_id, workspace, relative_cwd)
+            config["Labels"]["knoggin.cwd"] = container_cwd
+            config["Cmd"] = ["sh", "-c", command]
+            config["WorkingDir"] = container_cwd
+            config["HostConfig"]["NetworkMode"] = f"container:{holder_id}"
+            config["HostConfig"]["Memory"] = memory_mb * 1024 * 1024
+            container_id = await runtime.create_container(
+                f"knoggin-svc-{self._safe_id(project_id)}-{name}", config,
+            )
+            try:
+                await runtime.start(container_id)
+            except BaseException:
+                await runtime.remove(container_id, force=True)
+                raise
+            self._last_used[project_id] = self._clock()
+
+        # Give it a moment, so a command that fails at once says so now.
+        await asyncio.sleep(self.service_start_check_seconds)
+        found = [
+            service for service in await self.list_services(project_id)
+            if service["name"] == name
+        ]
+        return found[0] if found else {"name": name, "status": "stopped"}
+
+    async def list_services(self, project_id: str) -> list[dict]:
+        """The project's services, each with its status and the end of its
+        output. An exited one stays listed until it is stopped. This does not
+        wait for a running command."""
+        if self._runtime is None:
+            return []
+        containers = await self._service_containers(project_id)
+        return [
+            await self._describe_service(container)
+            for container in sorted(
+                containers, key=lambda item: (item.get("Labels") or {}).get("knoggin.service", ""),
+            )
+        ]
+
+    async def stop_service(self, project_id: str, name: str) -> dict:
+        """Stop one service (or clear an exited one). This does not wait for
+        a running command."""
+        services.check_service_name(name)
+        found = [
+            container for container in (
+                await self._service_containers(project_id) if self._runtime is not None else []
+            )
+            if (container.get("Labels") or {}).get("knoggin.service") == name
+        ]
+        if not found:
+            raise ValueError(f"No service named '{name}'")
+        report = await self._describe_service(found[0])
+        await self._remove_containers(
+            {**self._project_labels(project_id), "knoggin.service": name}, frozenset({"service"}),
+        )
+        return {**report, "status": "stopped", "stopped": True}
+
+    async def stop_services(self, project_id: str) -> None:
+        """Stop every service of a project, e.g. when its last chat closes."""
+        if self._runtime is None:
+            return
+        await self._remove_containers(self._project_labels(project_id), _SERVICE_ROLES)
+
+    async def _service_containers(self, project_id: str) -> list[dict]:
+        labels = {**self._project_labels(project_id), "knoggin.role": "service"}
+        return [
+            container for container in await self._runtime.list_containers(labels)
+            if all((container.get("Labels") or {}).get(key) == value for key, value in labels.items())
+        ]
+
+    async def _has_running_services(self, project_id: str) -> bool:
+        if self._runtime is None:
+            return False
+        return any(
+            container.get("State") == "running"
+            for container in await self._service_containers(project_id)
+        )
+
+    async def _describe_service(self, container: dict) -> dict:
+        labels = container.get("Labels") or {}
+        running = container.get("State") == "running"
+        try:
+            output = await self._runtime.logs(container["Id"], max_bytes=services.LOG_TAIL_BYTES)
+        except ContainerRuntimeError:
+            output = ""  # e.g. removed meanwhile
+        report = {
+            "name": labels.get("knoggin.service"),
+            "status": "running" if running else "exited",
+            "workspace": labels.get("knoggin.workspace"),
+            "cwd": labels.get("knoggin.cwd"),
+            "command": labels.get("knoggin.command"),
+            "memory_mb": int(labels.get("knoggin.memory_mb") or 0),
+            "started_at": datetime.fromtimestamp(
+                container.get("Created") or 0, timezone.utc,
+            ).isoformat(),
+            "output": output,
+        }
+        if not running:
+            try:
+                report["exit_code"] = (await self._runtime.inspect(container["Id"]))["State"]["ExitCode"]
+            except (ContainerRuntimeError, KeyError):
+                pass
+        return report
+
     async def _run_networked(
         self, project_id: str, argv: list[str], *, timeout_seconds: int,
         on_event: Callable[[str, dict], None] | None,
@@ -644,7 +853,7 @@ class SandboxManager:
             labels = {
                 "knoggin.owner": self.user_name,
                 "knoggin.project": project_id,
-                "knoggin.install": "true",  # start() removes leftovers by this label
+                "knoggin.role": "install",
             }
             await self._prepare_project_storage(
                 project_id, {"knoggin.owner": self.user_name, "knoggin.project": project_id}
@@ -768,10 +977,7 @@ class SandboxManager:
             "HostConfig": host_config,
             "Labels": dict(labels),
         }
-        if self._runtime.is_podman:
-            host_config["UsernsMode"] = "keep-id"
-        else:
-            config["User"] = f"{os.getuid()}:{os.getgid()}"
+        self._run_as_host_user(config)
         return config
 
     def _host_library_root(self) -> Path:
@@ -785,6 +991,9 @@ class SandboxManager:
         return host_root
 
     async def _clear_temporary_storage(self, project_id: str) -> None:
+        if await self._has_running_services(project_id):
+            return  # a service may keep files in /tmp
+
         def clear() -> None:
             temporary = self.library_root / project_id / ".sandbox" / "tmp"
             if temporary.is_symlink():
@@ -847,11 +1056,8 @@ class SandboxManager:
                 "Privileged": False,
             },
             "Labels": {**labels, "knoggin.migrate": "true"},
+            "User": _host_user(),
         }
-        if runtime.is_podman:
-            config["HostConfig"]["UsernsMode"] = "keep-id"
-        else:
-            config["User"] = f"{os.getuid()}:{os.getgid()}"
         try:
             helper_id = await runtime.create_container(f"knoggin-migrate-{uuid4().hex}", config)
             try:

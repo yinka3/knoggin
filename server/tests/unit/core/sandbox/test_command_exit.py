@@ -166,8 +166,6 @@ async def test_a_network_command_runs_in_a_helper_without_workspaces(tmp_path):
     from core.sandbox.profiles import profile_image
 
     class Runtime:
-        is_podman = True  # no host uid needed on any OS
-
         def __init__(self):
             self.configs, self.removed, self.envs = [], [], []
 
@@ -176,6 +174,9 @@ async def test_a_network_command_runs_in_a_helper_without_workspaces(tmp_path):
 
         async def inspect_volume(self, name):
             return None
+
+        async def list_containers(self, labels):
+            return []  # no services running
 
         async def create_container(self, name, config):
             self.configs.append(config)

@@ -363,6 +363,9 @@ TOOL_DEFINITIONS = {
     "run_workspace_command": _definition("run_workspace_command", default_limit=4),
     "run_approved_command": _definition("run_approved_command", default_limit=4),
     "list_command_workspaces": _definition("list_command_workspaces", default_limit=2),
+    "start_service": _definition("start_service", default_limit=3),
+    "list_services": _definition("list_services", default_limit=4),
+    "stop_service": _definition("stop_service", default_limit=3),
     "read_project_file": _definition("read_project_file", default_limit=4),
     "create_project_file": _definition(
         "create_project_file",

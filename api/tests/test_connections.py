@@ -34,6 +34,14 @@ def _app(monkeypatch, tmp_path, *, project_status="active", sandbox=True):
         async def reset(self, project_id):
             state.resets.append(project_id)
 
+        async def list_services(self, project_id):
+            return [{"name": "db", "status": "running", "output": "ready"}]
+
+        async def stop_service(self, project_id, name):
+            if name != "db":
+                raise ValueError(f"No service named '{name}'")
+            return {"name": name, "stopped": True}
+
     async def start(**_kwargs):
         async def shutdown():
             pass
@@ -112,5 +120,29 @@ def test_the_sandbox_can_be_reset_for_an_active_project(monkeypatch, tmp_path, s
 
     async def unavailable(client):
         assert (await client.post("/v1/projects/p1/sandbox/reset")).status_code == 503
+
+    _run(app, unavailable)
+
+
+def test_project_services_can_be_listed_and_stopped(monkeypatch, tmp_path, store):
+    app, _state = _app(monkeypatch, tmp_path)
+
+    async def exercise(client):
+        listed = await client.get("/v1/projects/p1/sandbox/services")
+        assert listed.json() == {"services": [{"name": "db", "status": "running", "output": "ready"}]}
+        stopped = await client.delete("/v1/projects/p1/sandbox/services/db")
+        assert stopped.json() == {"name": "db", "stopped": True}
+        missing = await client.delete("/v1/projects/p1/sandbox/services/web")
+        assert missing.status_code == 404 and missing.json()["error"]["code"] == "service_not_found"
+        assert (await client.get("/v1/projects/missing/sandbox/services")).status_code == 404
+        assert (await client.delete("/v1/projects/missing/sandbox/services/db")).status_code == 404
+
+    _run(app, exercise)
+
+    app, _state = _app(monkeypatch, tmp_path, sandbox=False)
+
+    async def unavailable(client):
+        assert (await client.get("/v1/projects/p1/sandbox/services")).json() == {"services": []}
+        assert (await client.delete("/v1/projects/p1/sandbox/services/db")).status_code == 503
 
     _run(app, unavailable)

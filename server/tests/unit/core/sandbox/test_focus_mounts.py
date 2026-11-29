@@ -17,7 +17,7 @@ def _manager(tmp_path):
         command_settings=WorkspaceCommandSettings(), project_manager=None,
         library_root=tmp_path,
     )
-    manager._runtime = SimpleNamespace(is_podman=True)  # no host uid needed
+    manager._runtime = SimpleNamespace()
     return manager
 
 

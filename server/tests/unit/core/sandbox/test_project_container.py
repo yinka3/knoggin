@@ -19,15 +19,21 @@ class FakeProjects:
         return {"id": project_id, "status": "active", "workspaces": self.workspaces}
 
 
+def _frame(payload: bytes, stream: int = 1) -> bytes:
+    return bytes([stream, 0, 0, 0]) + len(payload).to_bytes(4, "big") + payload
+
+
 class FakeEngine:
-    def __init__(self, *, podman=False):
-        self.podman = podman
+    def __init__(self):
         self.containers = {}
         self.volumes = {}
         self.events = []
         self.next_id = 0
         self.host_library_root = ""
         self.local_library_root = None
+        self.created = {}  # name -> config, kept after removal
+        self.execs = {}
+        self.exit_code = 0
 
     def respond(self, request):
         method, path = request.method, request.url.path
@@ -37,19 +43,27 @@ class FakeEngine:
         if method == "GET" and path == "/containers/json":
             return httpx.Response(200, json=[
                 {"Id": item["Id"], "State": "running" if item["State"]["Running"] else "exited",
-                 "Labels": item["Config"].get("Labels", {})}
+                 "Labels": item["Config"].get("Labels", {}), "Created": 1_700_000_000}
                 for item in self.containers.values()
             ])
         if method == "POST" and path == "/containers/create":
+            name = request.url.params["name"]
+            if name in self.containers:
+                return httpx.Response(409, json={"message": "name in use"})
             self.next_id += 1
             container_id = f"id-{self.next_id}"
-            name = request.url.params["name"]
             self.containers[name] = {
                 "Id": container_id,
                 "Config": json.loads(request.content),
-                "State": {"Running": False},
+                "State": {"Running": False, "ExitCode": 0},
             }
+            self.created[name] = self.containers[name]["Config"]
             return httpx.Response(201, json={"Id": container_id})
+        if path.startswith("/exec/"):
+            exec_id, operation = path.removeprefix("/exec/").split("/", 1)
+            if operation == "start":
+                return httpx.Response(200, content=_frame(b"ok\n"))
+            return httpx.Response(200, json={"Running": False, "ExitCode": self.exit_code})
         if path.startswith("/containers/"):
             target, operation = path.removeprefix("/containers/").split("/", 1) if "/" in path.removeprefix("/containers/") else (path.removeprefix("/containers/"), "")
             container = next(
@@ -60,10 +74,16 @@ class FakeEngine:
                 return httpx.Response(404, json={"message": "not found"})
             if method == "GET" and operation == "json":
                 return httpx.Response(200, json=container)
+            if method == "POST" and operation == "exec":
+                exec_id = f"exec-{len(self.execs)}"
+                self.execs[exec_id] = (container["Id"], json.loads(request.content))
+                return httpx.Response(201, json={"Id": exec_id})
+            if method == "GET" and operation == "logs":
+                return httpx.Response(200, content=_frame(container.get("Logs", b"")))
             if method == "POST" and operation == "start":
                 container["State"]["Running"] = True
                 config = container["Config"]
-                if config["Cmd"][:2] == ["sh", "-c"]:
+                if config["Cmd"][:2] == ["sh", "-c"] and "knoggin.role" not in config["Labels"]:
                     source = Path(config["HostConfig"]["Binds"][0].split(":")[0])
                     if self.host_library_root and source.is_relative_to(self.host_library_root):
                         source = self.local_library_root / source.relative_to(self.host_library_root)
@@ -97,8 +117,6 @@ async def make_manager(monkeypatch, tmp_path, engine, projects, *, host_root="",
     engine.host_library_root = host_root
     engine.local_library_root = tmp_path
     runtime = ContainerRuntime("/fake.sock", httpx.MockTransport(engine.respond))
-    runtime.is_podman = engine.podman
-    runtime.rootless = engine.podman
 
     async def discover(_socket):
         return runtime
@@ -117,7 +135,11 @@ async def make_manager(monkeypatch, tmp_path, engine, projects, *, host_root="",
     return manager
 
 
-async def test_docker_project_config_volume_and_reuse(monkeypatch, tmp_path):
+def _commands(engine):
+    return [name for name in engine.created if name.startswith("knoggin-cmd-project-1-")]
+
+
+async def test_each_command_runs_in_a_fresh_container_that_is_removed(monkeypatch, tmp_path):
     engine = FakeEngine()
     projects = FakeProjects()
     manager = await make_manager(monkeypatch, tmp_path, engine, projects)
@@ -126,9 +148,10 @@ async def test_docker_project_config_volume_and_reuse(monkeypatch, tmp_path):
             {"name": "api", "read_only": False},
             {"name": "docs", "read_only": True},
         ]
-        first = await manager.ensure_running("project-1")
-        container = engine.containers["knoggin-project-1"]
-        config = container["Config"]
+        result = await manager.run_command("project-1", "api", "true")
+        assert result["exit_code"] == 0 and result["stdout"] == "ok\n"
+        [name] = _commands(engine)
+        config = engine.created[name]
         host = config["HostConfig"]
         assert host["Binds"] == [
             f"{tmp_path}/project-1/api:/workspaces/api:rw",
@@ -136,14 +159,12 @@ async def test_docker_project_config_volume_and_reuse(monkeypatch, tmp_path):
             f"{tmp_path}/project-1/.sandbox/home:/home/sandbox:rw",
             f"{tmp_path}/project-1/.sandbox/tmp:/tmp:rw",
         ]
-        assert str(tmp_path / "project-1") not in [bind.split(":")[0] for bind in host["Binds"]]
         # The default "full" profile's locally built image.
         assert config["Image"] == profile_image("full", manager.command_settings.default_image)[0]
         assert config["User"]
         assert config["Cmd"] == ["sleep", "infinity"]
-        assert config["WorkingDir"] == "/workspaces"
         assert config["Env"] == ["HOME=/home/sandbox", "PYTHONPATH=/home/sandbox/python"]
-        assert host["NetworkMode"] == "none"
+        assert host["NetworkMode"] == "none"  # no services, so nothing to join
         assert host["CapDrop"] == ["ALL"]
         assert host["SecurityOpt"] == ["no-new-privileges"]
         assert host["Privileged"] is False
@@ -151,13 +172,14 @@ async def test_docker_project_config_volume_and_reuse(monkeypatch, tmp_path):
         assert host["NanoCpus"] == 2_000_000_000
         assert host["PidsLimit"] == 512
         assert host["ReadonlyRootfs"] is True
-        assert config["Labels"]["knoggin.owner"] == "alice"
-        assert config["Labels"]["knoggin.project"] == "project-1"
-        assert len(config["Labels"]["knoggin.config"]) == 64
+        assert config["Labels"] == {
+            "knoggin.owner": "alice", "knoggin.project": "project-1", "knoggin.role": "command",
+        }
         assert (tmp_path / "project-1" / ".sandbox" / "home").is_dir()
-        assert (tmp_path / "project-1" / ".sandbox" / "tmp").is_dir()
-        assert first == await manager.ensure_running("project-1")
-        assert len([event for event in engine.events if event == ("POST", "/containers/create")]) == 2
+        assert engine.containers == {}  # removed when it ended
+
+        await manager.run_command("project-1", "api", "true")
+        assert len(_commands(engine)) == 2 and engine.containers == {}
         assert not any(event[0] == "DELETE" and event[1].startswith("/volumes/") for event in engine.events)
     finally:
         await manager.shutdown()
@@ -175,75 +197,103 @@ async def test_workspace_command_refuses_low_host_disk(monkeypatch, tmp_path):
         with pytest.raises(RuntimeError, match="less than 4096 MiB"):
             await manager.run_command("project-1", "api", "true")
         assert not any(path.endswith("/exec") for _, path in engine.events)
+        assert engine.containers == {}
     finally:
         await manager.shutdown()
 
 
-async def test_config_changes_recreate_but_keep_home(monkeypatch, tmp_path):
+async def test_services_share_a_holder_network_with_commands(monkeypatch, tmp_path):
     engine = FakeEngine()
-    projects = FakeProjects()
-    manager = await make_manager(monkeypatch, tmp_path, engine, projects)
+    manager = await make_manager(monkeypatch, tmp_path, engine, FakeProjects())
+    manager.service_start_check_seconds = 0
     try:
-        first = await manager.ensure_running("project-1")
-        projects.workspaces["docs"]["read_only"] = False
-        second = await manager.ensure_running("project-1")
-        assert second != first
-        projects.workspaces["extra"] = {"read_only": False}
-        third = await manager.ensure_running("project-1")
-        assert third != second
-        # A different profile is a different image, so a new container.
-        manager.command_settings.default_profile = "minimal"
-        fourth = await manager.ensure_running("project-1")
-        assert fourth != third
-        # Under minimal, the configured image is the one used.
-        manager.command_settings.default_image = "ubuntu:other"
-        fifth = await manager.ensure_running("project-1")
-        assert fifth != fourth
-        assert (tmp_path / "project-1" / ".sandbox" / "home").is_dir()
-        assert not any(event[0] == "DELETE" and event[1].startswith("/volumes/") for event in engine.events)
+        started = await manager.start_service("project-1", "api", "db", "redis-server")
+        holder = engine.containers["knoggin-project-1"]
+        service = engine.containers["knoggin-svc-project-1-db"]
+        assert holder["Config"]["Labels"]["knoggin.role"] == "holder"
+        assert holder["Config"]["HostConfig"]["NetworkMode"] == "none"
+        assert holder["Config"]["HostConfig"]["Memory"] == 64 * 1024 * 1024
+        assert "Binds" not in holder["Config"]["HostConfig"]  # it sees no files
+        assert service["Config"]["Cmd"] == ["sh", "-c", "redis-server"]
+        assert service["Config"]["WorkingDir"] == "/workspaces/api"
+        assert service["Config"]["HostConfig"]["NetworkMode"] == f"container:{holder['Id']}"
+        assert service["Config"]["HostConfig"]["Memory"] == 1024 * 1024 * 1024
+        assert started["status"] == "running" and started["memory_mb"] == 1024
+        assert started["started_at"].startswith("2023-")
+
+        await manager.run_command("project-1", "api", "redis-cli ping")
+        [name] = _commands(engine)
+        assert engine.created[name]["HostConfig"]["NetworkMode"] == f"container:{holder['Id']}"
+        assert "knoggin-svc-project-1-db" in engine.containers  # untouched by the command
+        assert (tmp_path / "project-1" / ".sandbox" / "tmp").is_dir()
+    finally:
+        await manager.shutdown()
+    assert engine.containers == {}  # shutdown removes services and holder
+
+
+async def test_a_changed_holder_is_replaced_with_the_services_on_its_network(monkeypatch, tmp_path):
+    engine = FakeEngine()
+    manager = await make_manager(monkeypatch, tmp_path, engine, FakeProjects())
+    manager.service_start_check_seconds = 0
+    try:
+        await manager.start_service("project-1", "api", "db", "redis-server")
+        first = engine.containers["knoggin-project-1"]["Id"]
+        engine.containers["knoggin-project-1"]["State"]["Running"] = False
+        await manager.start_service("project-1", "api", "web", "npm run dev")
+        assert engine.containers["knoggin-project-1"]["Id"] == first  # restarted, not replaced
+
+        manager.command_settings.default_image = "python:other"
+        await manager.start_service("project-1", "api", "cache", "memcached")
+        assert engine.containers["knoggin-project-1"]["Id"] != first
+        assert sorted(engine.containers) == ["knoggin-project-1", "knoggin-svc-project-1-cache"]
     finally:
         await manager.shutdown()
 
 
-async def test_host_root_and_podman_user_mapping(monkeypatch, tmp_path):
-    engine = FakeEngine(podman=True)
+async def test_host_root_maps_the_mounts_and_commands_run_as_the_host_user(
+    monkeypatch, tmp_path,
+):
+    engine = FakeEngine()
     projects = FakeProjects()
     manager = await make_manager(
         monkeypatch, tmp_path, engine, projects, host_root="/host/library"
     )
     try:
-        await manager.ensure_running("project-1")
-        config = engine.containers["knoggin-project-1"]["Config"]
+        await manager.run_command("project-1", "api", "true")
+        [name] = _commands(engine)
+        config = engine.created[name]
         assert config["HostConfig"]["Binds"] == [
             "/host/library/project-1/api:/workspaces/api:rw",
             "/host/library/project-1/docs:/workspaces/docs:ro",
             "/host/library/project-1/.sandbox/home:/home/sandbox:rw",
             "/host/library/project-1/.sandbox/tmp:/tmp:rw",
         ]
-        assert config["HostConfig"]["UsernsMode"] == "keep-id"
-        assert "User" not in config
-        assert not any(name.startswith("knoggin-chown-") for name in engine.containers)
-        assert len([event for event in engine.events if event == ("POST", "/containers/create")]) == 2
+        assert config["User"] == "1000:1000"
+        assert "UsernsMode" not in config["HostConfig"]
+        assert not any(name.startswith("knoggin-chown-") for name in engine.created)
     finally:
         await manager.shutdown()
 
 
 async def test_foreign_named_container_is_not_changed(monkeypatch, tmp_path):
     engine = FakeEngine()
+    manager = await make_manager(monkeypatch, tmp_path, engine, FakeProjects())
     engine.containers["knoggin-project-1"] = {
         "Id": "foreign-id",
         "Config": {"Labels": {"knoggin.owner": "someone-else"}},
         "State": {"Running": True},
     }
-    manager = await make_manager(monkeypatch, tmp_path, engine, FakeProjects())
     try:
         with pytest.raises(RuntimeError, match="another owner"):
-            await manager.ensure_running("project-1")
+            await manager.run_command("project-1", "api", "true")
+        with pytest.raises(RuntimeError, match="another owner"):
+            await manager.start_service("project-1", "api", "db", "true")
         assert engine.containers["knoggin-project-1"]["Id"] == "foreign-id"
         assert ("POST", "/containers/foreign-id/stop") not in engine.events
         assert ("DELETE", "/containers/foreign-id") not in engine.events
     finally:
         await manager.shutdown()
+    assert engine.containers["knoggin-project-1"]["Id"] == "foreign-id"
 
 
 async def test_symlinked_sandbox_storage_is_rejected(monkeypatch, tmp_path):
@@ -254,13 +304,13 @@ async def test_symlinked_sandbox_storage_is_rejected(monkeypatch, tmp_path):
         project_root.mkdir()
         (project_root / ".sandbox").symlink_to(tmp_path, target_is_directory=True)
         with pytest.raises(ValueError, match="must not be a symlink"):
-            await manager.ensure_running("project-1")
-        assert "knoggin-project-1" not in engine.containers
+            await manager.run_command("project-1", "api", "true")
+        assert _commands(engine) == []
     finally:
         await manager.shutdown()
 
 
-async def test_start_stops_only_owned_running_leftovers(monkeypatch, tmp_path):
+async def test_start_removes_only_owned_leftovers(monkeypatch, tmp_path):
     engine = FakeEngine()
     engine.containers["knoggin-owned"] = {
         "Id": "owned-id",
@@ -282,36 +332,43 @@ async def test_start_stops_only_owned_running_leftovers(monkeypatch, tmp_path):
     }
     manager = await make_manager(monkeypatch, tmp_path, engine, FakeProjects())
     try:
-        assert engine.containers["knoggin-owned"]["State"]["Running"] is False
+        assert sorted(engine.containers) == ["knoggin-foreign"]
         assert engine.containers["knoggin-foreign"]["State"]["Running"] is True
-        assert ("POST", "/containers/owned-id/stop") in engine.events
-        assert ("POST", "/containers/foreign-id/stop") not in engine.events
-        assert "knoggin-migrate-leftover" not in engine.containers
     finally:
         await manager.shutdown()
 
 
-async def test_idle_stop_reset_and_project_removal(monkeypatch, tmp_path):
+async def test_idle_close_reset_and_project_removal(monkeypatch, tmp_path):
     now = [100.0]
     engine = FakeEngine()
     manager = await make_manager(
         monkeypatch, tmp_path, engine, FakeProjects(), clock=lambda: now[0]
     )
+    manager.service_start_check_seconds = 0
+    running = ["knoggin-project-1", "knoggin-svc-project-1-db"]
     try:
-        first = await manager.ensure_running("project-1")
+        await manager.start_service("project-1", "api", "db", "redis-server")
         now[0] = 100.0 + 29 * 60
         await manager._stop_idle()
-        assert engine.containers["knoggin-project-1"]["State"]["Running"] is True
+        assert sorted(engine.containers) == running
         now[0] = 100.0 + 30 * 60
         await manager._stop_idle()
-        assert engine.containers["knoggin-project-1"]["State"]["Running"] is False
-        assert await manager.ensure_running("project-1") == first
+        assert engine.containers == {}
+        # The service was asked to stop before it was removed.
+        assert any(event[0] == "POST" and event[1].endswith("/stop") for event in engine.events)
+
+        await manager.start_service("project-1", "api", "db", "redis-server")
+        await manager.stop_services("project-1")  # the last chat closed
+        assert engine.containers == {}
+
+        await manager.start_service("project-1", "api", "db", "redis-server")
         await manager.reset("project-1")
-        assert "knoggin-project-1" not in engine.containers
+        assert engine.containers == {}
         assert (tmp_path / "project-1" / ".sandbox" / "home").is_dir()
-        await manager.ensure_running("project-1")
+
+        await manager.start_service("project-1", "api", "db", "redis-server")
         await manager.remove_project("project-1")
-        assert "knoggin-project-1" not in engine.containers
+        assert engine.containers == {}
         assert "knoggin-home-project-1" not in engine.volumes
     finally:
         await manager.shutdown()

@@ -21,10 +21,10 @@ class TemporaryProject:
         return {"id": project_id, "status": "active", "workspaces": self.workspaces}
 
 
-async def test_real_project_mounts_recreation_and_writable_home(tmp_path):
+async def test_real_command_containers_mount_workspaces_and_keep_the_home(tmp_path):
     runtime = await discover()
     if runtime is None:
-        pytest.skip("No reachable Podman or Docker socket")
+        pytest.skip("No reachable Docker socket")
     await runtime.close()
 
     owner = f"knoggin-project-test-{uuid4().hex}"
@@ -32,47 +32,101 @@ async def test_real_project_mounts_recreation_and_writable_home(tmp_path):
     project_root = tmp_path / project_id
     (project_root / "api").mkdir(parents=True)
     (project_root / "docs").mkdir()
-    project = TemporaryProject()
     manager = SandboxManager(
         user_name=owner,
         runtime_settings=ContainerRuntimeSettings(),
         command_settings=WorkspaceCommandSettings(default_profile="minimal"),
-        project_manager=project,
+        project_manager=TemporaryProject(),
         library_root=tmp_path,
     )
     try:
         await manager.start()
         assert manager.status()["stage"] == "ok", manager.status()
-        first = await manager.ensure_running(project_id)
-        probe = await discover()
-        assert probe is not None
-        try:
-            inspect = await probe.inspect(first)
-            assert inspect["State"]["Running"]
-            assert inspect["HostConfig"]["NetworkMode"] == "none"
-            mounts = {mount["Destination"]: mount for mount in inspect["Mounts"]}
-            assert mounts["/workspaces/api"]["Source"] == str(project_root / "api")
-            assert mounts["/workspaces/api"]["RW"] is True
-            assert mounts["/workspaces/docs"]["Source"] == str(project_root / "docs")
-            assert mounts["/workspaces/docs"]["RW"] is False
-            assert mounts["/home/sandbox"]["Source"] == str(project_root / ".sandbox" / "home")
-            assert mounts["/tmp"]["Source"] == str(project_root / ".sandbox" / "tmp")
-            assert inspect["HostConfig"]["ReadonlyRootfs"] is True
-            written = await manager.run_command(
-                project_id, "api", f"printf {uuid4().hex} > /home/sandbox/probe"
-            )
-            assert written["exit_code"] == 0
-            marker = (project_root / ".sandbox" / "home" / "probe").read_text()
-            assert await manager.ensure_running(project_id) == first
-            project.workspaces["docs"]["read_only"] = False
-            second = await manager.ensure_running(project_id)
-            assert second != first
-            assert (await probe.inspect(second))["State"]["Running"]
+        mounts = await manager.run_command(
+            project_id, "api",
+            "touch /workspaces/api/ok && ! touch /workspaces/docs/no 2>/dev/null "
+            "&& ! touch /etc/no 2>/dev/null && printf %s \"$HOME\"",
+        )
+        assert mounts["exit_code"] == 0, mounts["stderr"]
+        assert mounts["stdout"] == "/home/sandbox"
+        assert (project_root / "api" / "ok").exists()
 
-            verified = await manager.run_command(
-                project_id, "api", f"test \"$(cat /home/sandbox/probe)\" = {marker}"
-            )
-            assert verified["exit_code"] == 0
+        marker = uuid4().hex
+        written = await manager.run_command(project_id, "api", f"printf {marker} > /home/sandbox/probe")
+        assert written["exit_code"] == 0
+        verified = await manager.run_command(
+            project_id, "api", f"test \"$(cat /home/sandbox/probe)\" = {marker}"
+        )
+        assert verified["exit_code"] == 0
+        offline = await manager.run_command(
+            project_id, "api",
+            "python -c \"import socket; socket.create_connection(('1.1.1.1', 53), 3)\"",
+        )
+        assert offline["exit_code"] != 0
+        probe = await discover()
+        try:
+            assert await probe.list_containers({"knoggin.owner": owner}) == []
+        finally:
+            await probe.close()
+    finally:
+        cleanup = await discover()
+        if cleanup is not None:
+            try:
+                for container in await cleanup.list_containers({"knoggin.owner": owner}):
+                    await cleanup.remove(container["Id"], force=True)
+            finally:
+                await cleanup.close()
+        await manager.shutdown()
+
+
+async def test_real_service_is_reachable_from_commands_and_stops(tmp_path):
+    runtime = await discover()
+    if runtime is None:
+        pytest.skip("No reachable Docker socket")
+    await runtime.close()
+
+    owner = f"knoggin-service-test-{uuid4().hex}"
+    project_id = f"test-{uuid4().hex}"
+    (tmp_path / project_id / "api").mkdir(parents=True)
+    (tmp_path / project_id / "api" / "index.html").write_text("hello from the service")
+    manager = SandboxManager(
+        user_name=owner,
+        runtime_settings=ContainerRuntimeSettings(),
+        command_settings=WorkspaceCommandSettings(default_profile="minimal"),
+        project_manager=TemporaryProject(),
+        library_root=tmp_path,
+    )
+    manager.service_start_check_seconds = 2
+    try:
+        await manager.start()
+        assert manager.status()["stage"] == "ok", manager.status()
+        started = await manager.start_service(
+            project_id, "api", "web", "python -u -m http.server 8000 --bind 127.0.0.1",
+        )
+        assert started["status"] == "running", started
+        assert started["memory_mb"] == manager.command_settings.service_memory_mb
+
+        fetched = await manager.run_command(
+            project_id, "api",
+            "python -c \"import urllib.request; "
+            "print(urllib.request.urlopen('http://127.0.0.1:8000/index.html').read().decode())\"",
+        )
+        assert fetched["exit_code"] == 0, fetched["stderr"]
+        assert fetched["stdout"].strip() == "hello from the service"
+        listed = await manager.list_services(project_id)
+        assert [service["name"] for service in listed] == ["web"]
+        assert "GET /index.html" in listed[0]["output"]
+
+        crashed = await manager.start_service(project_id, "api", "broken", "echo nope; exit 3")
+        assert crashed["status"] == "exited" and crashed["exit_code"] == 3
+        assert "nope" in crashed["output"]
+
+        stopped = await manager.stop_service(project_id, "web")
+        assert stopped["stopped"] is True
+        await manager.stop_services(project_id)
+        probe = await discover()
+        try:
+            assert await probe.list_containers({"knoggin.owner": owner}) == []
         finally:
             await probe.close()
     finally:
@@ -89,10 +143,7 @@ async def test_real_project_mounts_recreation_and_writable_home(tmp_path):
 async def test_old_home_volume_migrates_into_project_storage(tmp_path):
     runtime = await discover()
     if runtime is None:
-        pytest.skip("No reachable Podman or Docker socket")
-    if runtime.is_podman:
-        await runtime.close()
-        pytest.skip("Old-volume migration requires a separate Podman host check")
+        pytest.skip("No reachable Docker socket")
 
     owner = f"knoggin-migration-test-{uuid4().hex}"
     project_id = f"test-{uuid4().hex}"
@@ -141,7 +192,9 @@ async def test_old_home_volume_migrates_into_project_storage(tmp_path):
         assert result["exit_code"] == 0
         assert (tmp_path / project_id / ".sandbox" / "home" / "probe").read_text() == project_id
         assert await runtime.inspect_volume(volume) is None
-        assert (await runtime.inspect(f"knoggin-{project_id}"))["Id"] != old_container
+        assert old_container not in {
+            item["Id"] for item in await runtime.list_containers({"knoggin.owner": owner})
+        }
         await manager.reset(project_id)
         repeated = await manager.run_command(project_id, "api", "test -f /home/sandbox/probe")
         assert repeated["exit_code"] == 0
@@ -157,7 +210,7 @@ async def test_old_home_volume_migrates_into_project_storage(tmp_path):
 async def test_real_workspace_exec_output_timeout_and_cancellation(tmp_path):
     runtime = await discover()
     if runtime is None:
-        pytest.skip("No reachable Podman or Docker socket")
+        pytest.skip("No reachable Docker socket")
     await runtime.close()
 
     owner = f"knoggin-exec-test-{uuid4().hex}"
@@ -195,8 +248,7 @@ async def test_real_workspace_exec_output_timeout_and_cancellation(tmp_path):
         runtime = await discover()
         try:
             assert runtime is not None
-            container = await runtime.inspect(f"knoggin-{project_id}")
-            assert not container["State"]["Running"]
+            assert await runtime.list_containers({"knoggin.owner": owner}) == []
         finally:
             if runtime is not None:
                 await runtime.close()
@@ -212,8 +264,7 @@ async def test_real_workspace_exec_output_timeout_and_cancellation(tmp_path):
         runtime = await discover()
         try:
             assert runtime is not None
-            container = await runtime.inspect(f"knoggin-{project_id}")
-            assert not container["State"]["Running"]
+            assert await runtime.list_containers({"knoggin.owner": owner}) == []
         finally:
             if runtime is not None:
                 await runtime.close()
@@ -226,8 +277,7 @@ async def test_real_workspace_exec_output_timeout_and_cancellation(tmp_path):
         runtime = await discover()
         try:
             assert runtime is not None
-            container = await runtime.inspect(f"knoggin-{project_id}")
-            assert not container["State"]["Running"]
+            assert await runtime.list_containers({"knoggin.owner": owner}) == []
         finally:
             if runtime is not None:
                 await runtime.close()
@@ -240,8 +290,7 @@ async def test_real_workspace_exec_output_timeout_and_cancellation(tmp_path):
         runtime = await discover()
         try:
             assert runtime is not None
-            container = await runtime.inspect(f"knoggin-{project_id}")
-            assert not container["State"]["Running"]
+            assert await runtime.list_containers({"knoggin.owner": owner}) == []
         finally:
             if runtime is not None:
                 await runtime.close()
@@ -262,7 +311,7 @@ async def test_real_workspace_exec_output_timeout_and_cancellation(tmp_path):
 async def test_running_command_stops_when_host_disk_is_low(tmp_path, monkeypatch):
     runtime = await discover()
     if runtime is None:
-        pytest.skip("No reachable Podman or Docker socket")
+        pytest.skip("No reachable Docker socket")
     await runtime.close()
 
     owner = f"knoggin-disk-test-{uuid4().hex}"
@@ -291,8 +340,7 @@ async def test_running_command_stops_when_host_disk_is_low(tmp_path, monkeypatch
         probe = await discover()
         try:
             assert probe is not None
-            container = await probe.inspect(f"knoggin-{project_id}")
-            assert not container["State"]["Running"]
+            assert await probe.list_containers({"knoggin.owner": owner}) == []
         finally:
             if probe is not None:
                 await probe.close()
@@ -313,7 +361,7 @@ async def test_running_command_stops_when_host_disk_is_low(tmp_path, monkeypatch
 async def test_real_approved_style_python_install_is_persistent_and_offline(tmp_path):
     runtime = await discover()
     if runtime is None:
-        pytest.skip("No reachable Podman or Docker socket")
+        pytest.skip("No reachable Docker socket")
     await runtime.close()
 
     owner = f"knoggin-install-test-{uuid4().hex}"
@@ -369,12 +417,7 @@ async def test_real_approved_style_python_install_is_persistent_and_offline(tmp_
         runtime = await discover()
         try:
             assert runtime is not None
-            container = await runtime.inspect(f"knoggin-{project_id}")
-            assert container["HostConfig"]["NetworkMode"] == "none"
-            assert not any(
-                item.get("Labels", {}).get("knoggin.install") == "true"
-                for item in await runtime.list_containers({"knoggin.owner": owner})
-            )
+            assert await runtime.list_containers({"knoggin.owner": owner}) == []
         finally:
             if runtime is not None:
                 await runtime.close()

@@ -61,6 +61,26 @@ class WorkspaceCommandTools:
             describe=describe_command_result,
         )
 
+    async def start_service(
+        self, name: str, workspace: str, command: str, cwd: str = ".",
+    ) -> dict:
+        if self.sandbox is None:
+            raise ToolExecutionError("start_service", "Workspace commands are unavailable")
+        return await self.sandbox.start_service(
+            self.project_id, workspace, name, command, cwd=cwd,
+            visible_paths=self._focus_visible_paths(),
+        )
+
+    async def list_services(self) -> dict:
+        if self.sandbox is None:
+            raise ToolExecutionError("list_services", "Workspace commands are unavailable")
+        return {"services": await self.sandbox.list_services(self.project_id)}
+
+    async def stop_service(self, name: str) -> dict:
+        if self.sandbox is None:
+            raise ToolExecutionError("stop_service", "Workspace commands are unavailable")
+        return await self.sandbox.stop_service(self.project_id, name)
+
     def _focus_visible_paths(self) -> list[str] | None:
         """Under a restrictive document focus, the only path a command may
         see; None (every workspace) otherwise."""

@@ -339,6 +339,8 @@ class WorkspaceCommandSettings(ConfigModel):
     default_profile: Literal["minimal", "full", "cpp", "go"] = "full"
     build_timeout_seconds: float = Field(1_800.0, gt=0, le=7_200, allow_inf_nan=False)
     memory_mb: int = Field(4096, ge=256, le=262_144)
+    # Each long-running service (a database, a dev server) has its own cap.
+    service_memory_mb: int = Field(1024, ge=128, le=262_144)
     cpus: float = Field(2.0, gt=0, le=64)
     pids: int = Field(512, ge=32, le=65_536)
     idle_minutes: int = Field(30, ge=1, le=1_440)

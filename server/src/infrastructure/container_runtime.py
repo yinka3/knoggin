@@ -17,10 +17,30 @@ class ContainerRuntimeError(RuntimeError):
         super().__init__(message)
 
 
+async def _frames(response: httpx.Response):
+    """Split Docker's multiplexed output into (stream, payload) frames."""
+    pending = bytearray()
+    async for chunk in response.aiter_bytes():
+        pending.extend(chunk)
+        while len(pending) >= 8:
+            size = int.from_bytes(pending[4:8], "big")
+            if size > 1024 * 1024:
+                raise ContainerRuntimeError("Exec output frame exceeds 1 MiB")
+            if len(pending) < 8 + size:
+                break
+            stream = pending[0]
+            payload = bytes(pending[8:8 + size])
+            del pending[:8 + size]
+            if stream not in (1, 2):
+                raise ContainerRuntimeError("Invalid exec output stream")
+            yield ("stdout" if stream == 1 else "stderr"), payload
+    if pending:
+        raise ContainerRuntimeError("Incomplete exec output frame")
+
+
 class ContainerRuntime:
     def __init__(self, socket_path: str, transport: httpx.AsyncBaseTransport | None = None):
         self.socket_path = socket_path
-        self.is_podman = False
         self.rootless = False
         self._client = httpx.AsyncClient(
             base_url="http://container-runtime",
@@ -46,21 +66,8 @@ class ContainerRuntime:
         return response.text.strip() == "OK"
 
     async def identify(self) -> None:
-        version = (await self._request("GET", "/version")).json()
         info = (await self._request("GET", "/info")).json()
-        components = version.get("Components", [])
-        names = [str(component.get("Name", "")) for component in components]
-        names.append(str(version.get("Platform", {}).get("Name", "")))
-        self.is_podman = any("podman" in name.lower() for name in names)
-        if self.is_podman:
-            host = info.get("host", info.get("Host", {}))
-            security = host.get("security", host.get("Security", {}))
-            self.rootless = bool(
-                security.get("rootless", security.get("Rootless", False))
-                or "name=rootless" in info.get("SecurityOptions", [])
-            )
-        else:
-            self.rootless = "name=rootless" in info.get("SecurityOptions", [])
+        self.rootless = "name=rootless" in info.get("SecurityOptions", [])
 
     async def image_exists(self, ref: str) -> bool:
         try:
@@ -161,25 +168,29 @@ class ContainerRuntime:
                 if response.is_error:
                     await response.aread()
                     raise ContainerRuntimeError(response.text, response.status_code)
-                pending = bytearray()
-                async for chunk in response.aiter_raw():
-                    pending.extend(chunk)
-                    while len(pending) >= 8:
-                        size = int.from_bytes(pending[4:8], "big")
-                        if size > 1024 * 1024:
-                            raise ContainerRuntimeError("Exec output frame exceeds 1 MiB")
-                        if len(pending) < 8 + size:
-                            break
-                        stream = pending[0]
-                        payload = bytes(pending[8:8 + size])
-                        del pending[:8 + size]
-                        if stream not in (1, 2):
-                            raise ContainerRuntimeError("Invalid exec output stream")
-                        yield ("stdout" if stream == 1 else "stderr"), payload
-                if pending:
-                    raise ContainerRuntimeError("Incomplete exec output frame")
+                async for frame in _frames(response):
+                    yield frame
         except httpx.HTTPError as exc:
             raise ContainerRuntimeError(str(exc)) from exc
+
+    async def logs(self, container_id: str, *, max_bytes: int) -> str:
+        """The end of a container's output (stdout and stderr interleaved),
+        at most ``max_bytes`` of it."""
+        try:
+            async with self._client.stream(
+                "GET", f"/containers/{quote(container_id, safe='')}/logs",
+                params={"stdout": True, "stderr": True, "tail": 200},
+            ) as response:
+                if response.is_error:
+                    await response.aread()
+                    raise ContainerRuntimeError(response.text, response.status_code)
+                output = bytearray()
+                async for _stream, payload in _frames(response):
+                    output.extend(payload)
+                    del output[:-max_bytes]
+        except httpx.HTTPError as exc:
+            raise ContainerRuntimeError(str(exc)) from exc
+        return output.decode("utf-8", errors="replace")
 
     async def exec_inspect(self, exec_id: str) -> dict[str, Any]:
         response = await self._request("GET", f"/exec/{quote(exec_id, safe='')}/json")
@@ -220,13 +231,8 @@ async def discover(configured_socket: str | None = None) -> ContainerRuntime | N
     else:
         candidates = []
         runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-        if runtime_dir:
-            candidates.extend(
-                [
-                    os.path.join(runtime_dir, "podman", "podman.sock"),
-                    os.path.join(runtime_dir, "docker.sock"),
-                ]
-            )
+        if runtime_dir:  # rootless Docker
+            candidates.append(os.path.join(runtime_dir, "docker.sock"))
         candidates.append("/var/run/docker.sock")
     for socket_path in candidates:
         runtime = ContainerRuntime(socket_path)

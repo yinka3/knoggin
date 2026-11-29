@@ -82,7 +82,7 @@ def _run_postgres(
         inner.update({"PGHOST": "127.0.0.1", "PGPORT": "5432"})
         inner.pop("PGHOSTADDR", None)
         command = [
-            os.environ.get("KNOGGIN_CONTAINER_CLI", "docker"), "exec", "-i",
+            "docker", "exec", "-i",
             *(f"--env={key}={value}" for key, value in inner.items()),
             container, *command,
         ]

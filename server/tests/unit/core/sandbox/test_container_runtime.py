@@ -11,34 +11,19 @@ from infrastructure.container_runtime import (
 
 
 @pytest.mark.parametrize(
-    ("version", "info", "podman", "rootless"),
-    [
-        ({"Components": [{"Name": "Engine"}]}, {"SecurityOptions": []}, False, False),
-        (
-            {"Components": [{"Name": "Engine"}]},
-            {"SecurityOptions": ["name=rootless"]},
-            False,
-            True,
-        ),
-        (
-            {"Components": [{"Name": "Podman Engine"}]},
-            {"host": {"security": {"rootless": True}}},
-            True,
-            True,
-        ),
-    ],
+    ("info", "rootless"),
+    [({"SecurityOptions": []}, False), ({"SecurityOptions": ["name=rootless"]}, True)],
 )
-async def test_identifies_runtime(version, info, podman, rootless):
+async def test_identifies_rootless_docker(info, rootless):
     def respond(request):
         if request.url.path == "/_ping":
             return httpx.Response(200, text="OK")
-        return httpx.Response(200, json=version if request.url.path == "/version" else info)
+        return httpx.Response(200, json=info)
 
     runtime = ContainerRuntime("/fake.sock", httpx.MockTransport(respond))
     try:
         assert await runtime.ping()
         await runtime.identify()
-        assert runtime.is_podman is podman
         assert runtime.rootless is rootless
     finally:
         await runtime.close()
@@ -142,12 +127,10 @@ async def test_discovery_tries_sockets_in_order(monkeypatch):
         attempted.append(uds)
 
         def respond(request):
-            if uds.endswith("podman.sock"):
+            if uds == "/run/user/123/docker.sock":
                 raise httpx.ConnectError("unavailable", request=request)
             if request.url.path == "/_ping":
                 return httpx.Response(200, text="OK")
-            if request.url.path == "/version":
-                return httpx.Response(200, json={"Components": [{"Name": "Engine"}]})
             return httpx.Response(200, json={"SecurityOptions": []})
 
         return httpx.MockTransport(respond)
@@ -157,10 +140,44 @@ async def test_discovery_tries_sockets_in_order(monkeypatch):
     runtime = await discover()
     assert runtime is not None
     try:
-        assert runtime.socket_path == "/run/user/123/docker.sock"
-        assert attempted == [
-            "/run/user/123/podman/podman.sock",
-            "/run/user/123/docker.sock",
-        ]
+        assert runtime.socket_path == "/var/run/docker.sock"
+        assert attempted == ["/run/user/123/docker.sock", "/var/run/docker.sock"]
+    finally:
+        await runtime.close()
+
+
+def _frame(payload: bytes, stream: int = 1) -> bytes:
+    return bytes([stream, 0, 0, 0]) + len(payload).to_bytes(4, "big") + payload
+
+
+async def test_logs_keep_the_end_of_both_streams_and_report_errors():
+    bodies = {
+        "/containers/web/logs": _frame(b"starting\n") + _frame(b"warn: slow\n", 2) + _frame(b"ready\n"),
+        "/containers/bad-stream/logs": _frame(b"x", 3),
+        "/containers/huge/logs": bytes([1, 0, 0, 0]) + (2 * 1024 * 1024).to_bytes(4, "big"),
+        "/containers/cut/logs": _frame(b"whole") + b"\x01\x00",
+    }
+
+    def respond(request):
+        if request.url.path == "/containers/gone/logs":
+            return httpx.Response(404, json={"message": "no such container"})
+        if request.url.path == "/containers/broken/logs":
+            raise httpx.ConnectError("socket closed")
+        assert request.url.params["tail"] == "200"
+        return httpx.Response(200, content=bodies[request.url.path])
+
+    runtime = ContainerRuntime("/fake.sock", httpx.MockTransport(respond))
+    try:
+        assert await runtime.logs("web", max_bytes=1_000) == "starting\nwarn: slow\nready\n"
+        assert await runtime.logs("web", max_bytes=6) == "ready\n"
+        for name, message in [
+            ("gone", "no such container"),
+            ("broken", "socket closed"),
+            ("bad-stream", "Invalid exec output stream"),
+            ("huge", "exceeds 1 MiB"),
+            ("cut", "Incomplete"),
+        ]:
+            with pytest.raises(ContainerRuntimeError, match=message):
+                await runtime.logs(name, max_bytes=100)
     finally:
         await runtime.close()

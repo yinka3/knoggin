@@ -44,6 +44,16 @@ This README covers the rules the route list cannot show.
 - **Sandbox reset:** `POST /v1/projects/{id}/sandbox/reset` discards the
   project's command container; the next command starts a fresh one. Installed
   packages and downloads under `/home/sandbox` are kept.
+- **Sandbox services:** each command runs in a fresh container that is
+  removed when it ends. The agent can also start long-running services (a
+  database, a dev server), each in its own container capped at
+  `service_memory_mb` (1024), which commands reach on localhost; nothing has
+  internet. `GET /v1/projects/{id}/sandbox/services` lists them with status,
+  memory cap and recent output; `DELETE
+  /v1/projects/{id}/sandbox/services/{name}` stops one, and the sandbox reset
+  removes them all. They also stop after `idle_minutes` without commands, when
+  the project's last chat closes, and when it is archived or deleted. Neither
+  call waits for a running command.
 - **Settings** are edited with `PATCH /v1/settings/{section}`. Check
   `fully_applied` and `restart_required_fields` in the response. Every limit
   mentioned below lives under `developer_settings`.

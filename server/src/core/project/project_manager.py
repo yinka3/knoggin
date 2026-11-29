@@ -171,6 +171,15 @@ class ProjectManager:
         except Exception:
             logger.exception("Sandbox cleanup failed for deleted project {}", project_id)
 
+    async def _stop_project_services(self, project_id: str) -> None:
+        """Stop the long-running sandbox services of a project that closed."""
+        if self._sandbox_manager is None:
+            return
+        try:
+            await self._sandbox_manager.stop_services(project_id)
+        except Exception:
+            logger.exception("Could not stop the sandbox services of project {}", project_id)
+
     def _invalidate_reading_entity_caches(
         self, source_project_id: str, entity_ids: tuple[int, ...],
     ) -> None:
@@ -1115,6 +1124,7 @@ class ProjectManager:
                 "project_id": project_id,
             },
         )
+        await self._stop_project_services(project_id)
         logger.info(f"Archived project {project_id} with knowledge retained")
         return await self.get_project(project_id)
 
@@ -1313,6 +1323,9 @@ class ProjectManager:
                     self._project_leases.pop(project_id, None)
                     logger.info(f"Released ProjectRuntime for project_id: {project_id}")
                 self._project_shutdown_tasks.pop(project_id, None)
+        if completed:
+            # The last chat closed: nothing is left to use its services.
+            await self._stop_project_services(project_id)
 
     async def shutdown(self) -> None:
         """Stop every remaining project runtime before shared resources close."""

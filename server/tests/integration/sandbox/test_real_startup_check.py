@@ -12,7 +12,7 @@ pytestmark = pytest.mark.requires_container
 async def test_real_startup_check_cleans_up_its_container(tmp_path):
     runtime = await discover()
     if runtime is None:
-        pytest.skip("No reachable Podman or Docker socket")
+        pytest.skip("No reachable Docker socket")
     await runtime.close()
 
     owner = f"knoggin-check-test-{uuid4().hex}"
