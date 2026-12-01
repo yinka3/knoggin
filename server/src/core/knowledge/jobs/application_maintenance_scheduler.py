@@ -31,6 +31,7 @@ class ApplicationMaintenanceScheduler:
         user_name: str,
         artifact_retention_writer: ArtifactRetentionWriter | None = None,
         project_file_cleanup: Callable[[], Awaitable[None]] | None = None,
+        web_cache_cleanup: Callable[[], Awaitable[int]] | None = None,
         background_work: BackgroundWorkCoordinator | None = None,
         config_manager: ConfigManager | None = None,
         interval_seconds: float = 300.0,
@@ -41,6 +42,7 @@ class ApplicationMaintenanceScheduler:
         self.user_name = user_name
         self.artifact_retention_writer = artifact_retention_writer
         self.project_file_cleanup = project_file_cleanup
+        self.web_cache_cleanup = web_cache_cleanup
         self.background_work = background_work
         self._config_manager = config_manager
         self.interval_seconds = float(interval_seconds)
@@ -146,6 +148,13 @@ class ApplicationMaintenanceScheduler:
                         raise
                     except Exception:
                         logger.exception("Pending project file cleanup failed")
+                if self.web_cache_cleanup is not None:
+                    try:
+                        await self.web_cache_cleanup()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Web page cache cleanup failed")
                 try:
                     await self.run_once()
                 except asyncio.CancelledError:

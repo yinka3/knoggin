@@ -169,6 +169,56 @@ async def test_pending_project_file_cleanup_retries_without_a_restart():
 
 @pytest.mark.unit
 @pytest.mark.no_network
+async def test_web_cache_cleanup_runs_every_interval_and_survives_a_failure():
+    attempts = 0
+    recovered = asyncio.Event()
+
+    async def cleanup():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("database busy")
+        recovered.set()
+        return 0
+
+    scheduler = ApplicationMaintenanceScheduler(
+        maintenance_service=FakeMaintenanceService(),
+        user_name="ada",
+        web_cache_cleanup=cleanup,
+        interval_seconds=0.01,
+    )
+    try:
+        await scheduler.start()
+        await asyncio.wait_for(recovered.wait(), timeout=2)
+        assert attempts >= 2
+    finally:
+        await scheduler.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_project_manager_purges_the_web_cache_with_its_settings(monkeypatch):
+    from common.schema.settings import RootConfig
+
+    calls = []
+
+    async def purge(client, *, user_name, max_total_bytes):
+        calls.append((client, user_name, max_total_bytes))
+        return 2
+
+    monkeypatch.setattr("core.project.project_manager.purge_web_page_cache", purge)
+    config = RootConfig()
+    config.developer_settings.web_cache.max_total_mb = 3
+    manager = ProjectManager.__new__(ProjectManager)
+    manager.pg, manager.user_name = object(), "ada"
+    manager._config_manager = SimpleNamespace(config=config)
+
+    assert await manager.purge_web_page_cache() == 2
+    assert calls == [(manager.pg, "ada", 3 * 1024 * 1024)]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
 async def test_stop_cancels_artifact_owner_but_not_unrelated_background_work():
     coordinator = BackgroundWorkCoordinator(max_concurrency=2)
     sweep_started, sweep_closed = asyncio.Event(), asyncio.Event()

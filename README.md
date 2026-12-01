@@ -136,6 +136,8 @@ Each workspace command stops its project container when it finishes, so backgrou
 
 Knoggin stores your memory locally: the database, your project files, search indexes, embeddings, reranking, and document parsing all run on your machine.
 
+Web pages the assistant reads are kept in the database for 7 days, per project, so it can re-read them without fetching them again. Only the page text is kept. Set `developer_settings.web_cache.ttl_days` to change how long (`0` turns this off), and `DELETE /v1/projects/{project_id}/web-cache` clears a project's copies.
+
 The language model is the exception. By default Knoggin uses OpenRouter, so this text is sent to the model provider you configure:
 
 - each agent step: the system prompt, Project Context, retrieved results, and recent conversation;

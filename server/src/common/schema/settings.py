@@ -307,6 +307,15 @@ class IngestionNoticeSettings(ConfigModel):
     max_wait_minutes: int = Field(24 * 60, ge=1, le=7 * 24 * 60)
 
 
+class WebCacheSettings(ConfigModel):
+    """Web pages the agent read, kept so a later run can re-read them."""
+
+    # Days a read page is kept; 0 turns the cache off.
+    ttl_days: int = Field(7, ge=0, le=30)
+    # Past this total across all projects, the oldest pages go first.
+    max_total_mb: int = Field(200, ge=1, le=10_000)
+
+
 class ToolSettings(ConfigModel):
     # Groups a chat gets when neither it nor its agent picks tools. Web stays
     # opt-in (research mode adds it); maintenance belongs to the Maintenance agent.
@@ -356,6 +365,7 @@ class DeveloperSettings(ConfigModel):
     prompt_memory: PromptMemorySettings = Field(default_factory=PromptMemorySettings)
     background_tasks: BackgroundTaskSettings = Field(default_factory=BackgroundTaskSettings)
     tools: ToolSettings = Field(default_factory=ToolSettings)
+    web_cache: WebCacheSettings = Field(default_factory=WebCacheSettings)
     chat_compaction: ChatCompactionSettings = Field(default_factory=ChatCompactionSettings)
     ingestion_notices: IngestionNoticeSettings = Field(default_factory=IngestionNoticeSettings)
     run_events: RunEventSettings = Field(default_factory=RunEventSettings)

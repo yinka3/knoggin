@@ -971,8 +971,10 @@ TOOL_SCHEMAS = [
                 "Read a bounded range of canonical text from one public web page "
                 "or one page of an external PDF. "
                 "Only URLs from the user's messages, a web search or a page read in "
-                "this run, or the project's saved links can be read, exactly as given; "
-                "for any other link, ask the user to send it. "
+                "this run, the project's saved links, or pages this project read in "
+                "the last few days can be read, exactly as given; for any other link, "
+                "ask the user to send it. A page read recently comes from the "
+                "project's copy, with its fetch time; pass refresh for the live page. "
                 "For a large page, provide query to locate one relevant bounded "
                 "section instead of choosing start_line; for a PDF, provide "
                 "page_number instead. "
@@ -1019,6 +1021,15 @@ TOOL_SCHEMAS = [
                             "One-based PDF page to read. Only valid when the URL "
                             "responds with application/pdf; query is not supported "
                             "for PDFs."
+                        ),
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Fetch the live page even if this project has a recent "
+                            "copy. Use when the page may have changed, such as news "
+                            "or prices."
                         ),
                     },
                 },

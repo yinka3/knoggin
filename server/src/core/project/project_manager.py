@@ -22,6 +22,7 @@ from core.knowledge.entity.maintenance_service import EntityMaintenanceService
 from core.knowledge.jobs.application_maintenance_scheduler import (
     ApplicationMaintenanceScheduler,
 )
+from core.knowledge.web_page_cache import purge_web_page_cache
 from core.project.domain_config_operations import (
     DomainCandidate,
     DomainPreview,
@@ -155,6 +156,7 @@ class ProjectManager:
                 if filesystem_factory is not None
                 else None
             ),
+            web_cache_cleanup=self.purge_web_page_cache,
             background_work=getattr(resources, "background_work", None),
             config_manager=config_manager,
         )
@@ -300,6 +302,17 @@ class ProjectManager:
         )
         for project_id in project_ids:
             await self._finish_project_file_cleanup(project_id)
+
+    async def purge_web_page_cache(self) -> int:
+        """Drop expired cached web pages, then the oldest past the size cap."""
+        settings = (
+            self._config_manager or ConfigManager.get()
+        ).config.developer_settings.web_cache
+        return await purge_web_page_cache(
+            self.pg,
+            user_name=self.user_name,
+            max_total_bytes=settings.max_total_mb * 1024 * 1024,
+        )
 
     async def retry_pending_project_file_cleanup(self) -> None:
         async with self.maintenance_service.lock:

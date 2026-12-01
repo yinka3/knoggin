@@ -16,6 +16,7 @@ from common.document_limits import MAX_DOCUMENT_UPLOAD_BODY_BYTES
 from common.exceptions import DocumentNotReadyError, SavedWebLinkAlreadyExistsError
 from common.schema.document import FolderUploadEntry
 from core.knowledge.documents.scanning import normalize_relative_path
+from core.knowledge.web_page_cache import WebPageCache
 
 from contracts.documents import (
     BatchDocument, BatchSources, FolderIntake, OcrPreflight, PromoteSource, SaveWebLink, StagedFolderCreate, UpdateWebLink,
@@ -683,6 +684,19 @@ async def delete_link(request):
     return JSONResponse(_public(row, {"link_id", "deleted"}))
 
 
+async def clear_web_cache(request):
+    """Forget the web pages this project's agent read and kept for re-reading."""
+    if error := await _project(request):
+        return error
+    runtime = request.app.state.runtime
+    cache = WebPageCache(
+        runtime.resources.postgres,
+        user_name=runtime.sessions.user_name,
+        project_id=request.path_params["project_id"],
+    )
+    return JSONResponse({"deleted": await cache.clear()})
+
+
 async def promote_source(request):
     if error := await _project(request):
         return error
@@ -733,4 +747,5 @@ routes = [
     Route("/v1/projects/{project_id}/links/{link_id}", update_link, methods=["PATCH"]),
     Route("/v1/projects/{project_id}/links/{link_id}", delete_link, methods=["DELETE"]),
     Route("/v1/projects/{project_id}/sources/promote", promote_source, methods=["POST"]),
+    Route("/v1/projects/{project_id}/web-cache", clear_web_cache, methods=["DELETE"]),
 ]
