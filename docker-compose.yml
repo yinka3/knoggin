@@ -39,10 +39,6 @@ services:
     volumes:
       # The same settings folder a local run uses: knoggin.yml and project files.
       - ${SETTINGS_DIR:-./config}:/app/config
-    extra_hosts:
-      # Reach a local model server on the host, e.g. Ollama at
-      # http://host.docker.internal:11434.
-      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/health')"]
       interval: 15s
@@ -51,5 +47,30 @@ services:
       start_period: 120s
     restart: unless-stopped
 
+  # Optional local model server: docker compose --profile ollama up -d
+  # The API reaches it at http://ollama:11434/v1. Rootless Docker keeps
+  # containers off the host's 127.0.0.1, so a model server installed on the
+  # host itself is out of the API container's reach.
+  ollama:
+    image: ollama/ollama:0.40.19@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
+    container_name: knoggin-ollama
+    profiles: ["ollama"]
+    ports:
+      # Also usable by a Knoggin run outside Docker, at http://localhost:11434/v1.
+      - "127.0.0.1:11434:11434"
+    environment:
+      # Ollama's default context is about 2K tokens and silently cuts longer prompts.
+      - OLLAMA_CONTEXT_LENGTH=${OLLAMA_CONTEXT_LENGTH:-65536}
+    volumes:
+      - knoggin_ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
 volumes:
   knoggin_pg_data:
+  knoggin_ollama_models:

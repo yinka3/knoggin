@@ -107,7 +107,7 @@ Stop Postgres with `docker compose down`. This keeps the database volume; `docke
 
 - The API reads `.env` for `RUNTIME_USER_NAME` and provider keys. Compose points it at the `postgres` service and mounts the host folder named by `SETTINGS_DIR` (default `./config`), so `knoggin.yml` and project files are shared with a local run.
 - The API runs as root inside its container. Rootless Docker maps that to your own user, so files it writes to the settings folder stay yours.
-- To use a model server on your machine, such as Ollama, set its URL to `http://host.docker.internal:11434`.
+- For a local model server, run Ollama in Compose too (see [Using a local model](#using-a-local-model)). Rootless Docker keeps containers off your machine's `127.0.0.1`, so the API container can't reach a model server installed directly on the host.
 - Start only the database with `docker compose up -d postgres`.
 
 #### Workspace commands in Compose
@@ -149,7 +149,14 @@ To keep everything on your machine, point Knoggin at a local model server (see b
 
 Knoggin works with any OpenAI-compatible server, such as Ollama, LM Studio, or vLLM. With Ollama:
 
-1. Start Ollama with a context window large enough for Knoggin's prompts. Ollama's default is about 2K tokens and it silently drops anything longer, so set it explicitly:
+1. Start Ollama with a context window large enough for Knoggin's prompts. Ollama's default is about 2K tokens and it silently drops anything longer, so set it explicitly. Either run it in Compose, which sets `OLLAMA_CONTEXT_LENGTH` (default 65536) for you:
+
+   ```bash
+   docker compose --profile ollama up -d
+   docker compose exec ollama ollama pull qwen3:8b
+   ```
+
+   or install Ollama directly, if Knoggin also runs outside Docker:
 
    ```bash
    OLLAMA_CONTEXT_LENGTH=65536 ollama serve
@@ -174,11 +181,31 @@ Knoggin works with any OpenAI-compatible server, such as Ollama, LM Studio, or v
      request_timeout_seconds: 900
    ```
 
-   All three models are served by the same `base_url`. No API key is needed for a local server. Large models on limited hardware can take minutes per call, so raise `request_timeout_seconds` if requests time out.
+   When the API itself runs in Compose, use `base_url: http://ollama:11434/v1`; `localhost` inside the API container is the container itself. A Knoggin run outside Docker reaches the Compose Ollama at `http://localhost:11434/v1`. All three models are served by the same `base_url`. No API key is needed for a local server. Large models on limited hardware can take minutes per call, so raise `request_timeout_seconds` if requests time out.
 
 3. Thinking is limited by default. Local servers can only turn a model's thinking on or off, so Knoggin uses `thinking: planning_only`: the model thinks on the agent's planning step and final answer, and not on tool steps or memory building. On a 27B Qwen this was several times faster with the same results. Set `thinking: off` to disable it everywhere, or `thinking: provider_default` to let the model think on every step; Knoggin then warns that responses will be several times slower.
 
 Repeated agent steps reuse the model's work on the unchanged start of the prompt, so steps after the first in a run are much faster.
+
+### NVIDIA GPU for the Compose Ollama
+
+Without a GPU, the Compose Ollama runs models on the CPU. To give it an NVIDIA GPU under rootless Docker:
+
+1. Install the GPU driver on the host. On WSL, that is the Windows NVIDIA driver; don't install a Linux driver inside WSL.
+2. Install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), then set it up for rootless Docker. Rootless Docker can't manage device access the way root can, so `no-cgroups` is required:
+
+   ```bash
+   nvidia-ctk runtime configure --runtime=docker --config=$HOME/.config/docker/daemon.json
+   sudo nvidia-ctk config --set nvidia-container-cli.no-cgroups --in-place
+   systemctl --user restart docker
+   docker run --rm --gpus all ubuntu nvidia-smi   # should list your GPU
+   ```
+
+3. Start Ollama with the GPU override:
+
+   ```bash
+   docker compose --profile ollama -f docker-compose.yml -f docker-compose.gpu.yml up -d
+   ```
 
 ## Configuration
 

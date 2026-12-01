@@ -1,0 +1,12 @@
+# Give the Compose Ollama service an NVIDIA GPU:
+# docker compose --profile ollama -f docker-compose.yml -f docker-compose.gpu.yml up -d
+# Needs the NVIDIA Container Toolkit set up for rootless Docker; see README.md.
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
