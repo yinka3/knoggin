@@ -138,6 +138,17 @@ class WorkspaceConflictError(EngineError, ValueError):
         )
 
 
+class AgentBrainConflictError(WorkspaceConflictError):
+    """A Brain write lost a revision race.
+
+    Unlike other workspace conflicts, its message is written for the model:
+    it says what changed and how to redo the write.
+    """
+
+    def __init__(self, message: str, *, current_revision: Optional[int]):
+        super().__init__(message, details={"current_revision": current_revision})
+
+
 class MaintenanceConflictError(EngineError, ValueError):
     """A reviewed correction no longer matches current project knowledge."""
 

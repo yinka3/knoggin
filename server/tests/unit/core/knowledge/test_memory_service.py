@@ -1,6 +1,9 @@
 import pytest
 
-from common.exceptions import ToolExecutionError, WorkspaceConflictError
+from common.exceptions import (
+    AgentBrainConflictError,
+    ToolExecutionError,
+)
 from common.utils.agent_identity import MAX_BRAIN_CHARS, MAX_BRAIN_SECTION_CHARS
 from core.agent.tools.memory import MemoryTools
 
@@ -199,11 +202,13 @@ async def test_brain_tools_require_active_durable_agent_identity():
 async def test_edit_agent_brain_rejects_stale_revision_without_writing():
     postgres = RecordingPostgres([[brain_row(revision=4)]])
 
-    with pytest.raises(WorkspaceConflictError, match="Brain changed since it was read") as failure:
+    with pytest.raises(AgentBrainConflictError, match="Brain changed since it was read") as failure:
         await BrainHarness(postgres).edit_agent_brain(
             "Project Context", "New context", expected_revision=3,
         )
     assert failure.value.code == "workspace_conflict"
+    assert "read_agent_brain" in failure.value.message
+    assert "as expected_revision" in failure.value.message
     assert failure.value.details == {"current_revision": 4}
     assert [call[0] for call in postgres.calls] == ["fetch_all"]
 
@@ -378,13 +383,43 @@ async def test_restore_agent_brain_section_restores_one_section_and_snapshots():
 async def test_restore_agent_brain_section_rejects_stale_current_revision():
     postgres = RecordingPostgres([[brain_row(revision=8)]])
 
-    with pytest.raises(WorkspaceConflictError, match="Brain changed since it was read") as failure:
+    with pytest.raises(AgentBrainConflictError, match="Brain changed since it was read") as failure:
         await BrainHarness(postgres).restore_agent_brain_section(
             "Project Context", from_snapshot_revision=5, expected_current_revision=7,
         )
     assert failure.value.code == "workspace_conflict"
+    assert "read_agent_brain" in failure.value.message
+    assert "as expected_current_revision" in failure.value.message
     assert failure.value.details == {"current_revision": 8}
     assert [call[0] for call in postgres.calls] == ["fetch_all"]
+
+
+@pytest.mark.no_network
+async def test_brain_writes_that_lose_the_commit_race_report_the_latest_revision():
+    edit_postgres = RecordingPostgres(
+        [[brain_row(revision=3)], [brain_row(revision=5)]], execute_result=0
+    )
+    with pytest.raises(AgentBrainConflictError, match="could be committed") as edit:
+        await BrainHarness(edit_postgres).edit_agent_brain(
+            "Project Context", "New context", expected_revision=3,
+        )
+    assert "as expected_revision" in edit.value.message
+    assert edit.value.details == {"current_revision": 5}
+
+    restore_postgres = RecordingPostgres(
+        [
+            [brain_row(revision=7)],
+            [{"content": brain_row(revision=5)["brain"]}],
+            [brain_row(revision=9)],
+        ],
+        execute_result=0,
+    )
+    with pytest.raises(AgentBrainConflictError, match="could be committed") as restore:
+        await BrainHarness(restore_postgres).restore_agent_brain_section(
+            "Project Context", from_snapshot_revision=5, expected_current_revision=7,
+        )
+    assert "as expected_current_revision" in restore.value.message
+    assert restore.value.details == {"current_revision": 9}
 
 
 @pytest.mark.no_network

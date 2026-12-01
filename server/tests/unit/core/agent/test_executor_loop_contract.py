@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from common.exceptions import (
+    AgentBrainConflictError,
     LLMBudgetExceededError,
     LLMProviderError,
     ToolExecutionError,
@@ -2437,6 +2438,99 @@ async def test_parallel_read_normalizes_timeout_and_internal_failures(
     assert events[2]["data"]["code"] == expected_code
     assert events[2]["data"]["retryable"] is retryable
     assert results[1]["result"]["data"][0]["id"] == "kept"
+
+
+@pytest.mark.no_network
+@pytest.mark.parametrize(
+    "calls",
+    [
+        [ToolCall("edit_agent_brain", {"section": "Project Context"}, call_id="bad")],
+        [
+            ToolCall("search_knowledge_messages", {"query": "broken"}, call_id="bad"),
+            ToolCall("search_knowledge_messages", {"query": "working"}, call_id="ok"),
+        ],
+    ],
+    ids=["sequential", "parallel"],
+)
+async def test_brain_conflict_tells_the_model_how_to_recover(monkeypatch, calls):
+    run = make_run(limits=AgentRunLimits(max_attempts=1, max_calls=4))
+    executor = AgentExecutor(run, ScriptedLLM([]), SimpleNamespace(document_service=None))
+    run.record_tool_call("read_agent_brain", {})
+
+    async def conflicting(_tools, _name, args):
+        if args.get("query") != "working":
+            raise AgentBrainConflictError(
+                "Brain changed since it was read. Read it again.",
+                current_revision=7,
+            )
+        return {"data": [{"id": "kept", "message": "usable"}]}
+
+    monkeypatch.setattr("core.agent.executor.execute_tool", conflicting)
+    results = []
+    events = [event async for event in executor._execute_tools(calls, results)]
+
+    error_event = next(event for event in events if event["event"] == "tool_error")
+    assert error_event["data"]["error"] == (
+        "Brain changed before the operation could be applied"
+    )
+    assert error_event["data"]["code"] == "workspace_conflict"
+    model_error = (
+        "Brain changed since it was read. Read it again. Current revision: 7."
+    )
+    assert results[0]["error"] == model_error
+    if len(calls) == 1:
+        # In the parallel batch, the later successful call clears it.
+        assert run.last_error == model_error
+    # The re-read the message asks for is not skipped as a duplicate.
+    assert not run.is_duplicate("read_agent_brain", {})
+
+
+@pytest.mark.no_network
+async def test_brain_conflict_without_a_revision_keeps_its_message(monkeypatch):
+    run = make_run(limits=AgentRunLimits(max_attempts=1, max_calls=4))
+    executor = AgentExecutor(run, ScriptedLLM([]), SimpleNamespace(document_service=None))
+
+    async def conflicting(_tools, _name, _args):
+        raise AgentBrainConflictError("Brain changed.", current_revision=None)
+
+    monkeypatch.setattr("core.agent.executor.execute_tool", conflicting)
+    results = []
+    _ = [
+        event
+        async for event in executor._execute_tools(
+            [ToolCall("edit_agent_brain", {"section": "x"}, call_id="bad")],
+            results,
+        )
+    ]
+
+    assert results[0]["error"] == "Brain changed."
+
+
+@pytest.mark.no_network
+async def test_file_conflict_keeps_the_generic_model_error(monkeypatch):
+    run = make_run(limits=AgentRunLimits(max_attempts=1, max_calls=4))
+    executor = AgentExecutor(run, ScriptedLLM([]), SimpleNamespace(document_service=None))
+    run.record_tool_call("read_agent_brain", {})
+
+    async def conflicting(_tools, _name, _args):
+        raise WorkspaceConflictError(
+            "private path details", details={"current_revision": 7}
+        )
+
+    monkeypatch.setattr("core.agent.executor.execute_tool", conflicting)
+    results = []
+    _ = [
+        event
+        async for event in executor._execute_tools(
+            [ToolCall("write_project_file", {"path": "a.md"}, call_id="bad")],
+            results,
+        )
+    ]
+
+    generic = "Workspace changed before the operation could be applied"
+    assert results[0]["error"] == generic
+    assert run.last_error == generic
+    assert run.is_duplicate("read_agent_brain", {})
 
 
 @pytest.mark.no_network

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Dict
 
-from common.exceptions import ToolExecutionError, WorkspaceConflictError
+from common.exceptions import (
+    AgentBrainConflictError,
+    ToolExecutionError,
+    WorkspaceConflictError,
+)
 from common.utils.agent_identity import (
     BRAIN_SNAPSHOT_INTERVAL,
     BRAIN_SNAPSHOT_POLICY,
@@ -18,6 +22,19 @@ from common.utils.agent_identity import (
 if TYPE_CHECKING:
     from core.knowledge.store import KnowledgeStore
     from infrastructure.postgres_client import PostgresClient
+
+# Nothing queues a write that loses a revision race, so these tell the model
+# how to redo it.
+_EDIT_CONFLICT_RECOVERY = (
+    "Read it again with read_agent_brain, reapply your change to the current "
+    "section text, and retry edit_agent_brain with the new revision as "
+    "expected_revision."
+)
+_RESTORE_CONFLICT_RECOVERY = (
+    "Read it again with read_agent_brain, check that the restore is still "
+    "wanted, and retry restore_agent_brain_section with the new revision as "
+    "expected_current_revision."
+)
 
 
 class MemoryTools:
@@ -168,9 +185,9 @@ class MemoryTools:
             current = rows[0]
             current_revision = int(current.get("brain_revision", 1))
             if expected_revision != current_revision:
-                raise WorkspaceConflictError(
-                    "Brain changed since it was read",
-                    details={"current_revision": current_revision},
+                raise AgentBrainConflictError(
+                    f"Brain changed since it was read. {_EDIT_CONFLICT_RECOVERY}",
+                    current_revision=current_revision,
                 )
 
             current_content = normalize_agent_brain_for_read(
@@ -243,9 +260,10 @@ class MemoryTools:
             updated = await self.postgres.execute(query, params)
             if updated != 1:
                 latest = await self.read_agent_brain()
-                raise WorkspaceConflictError(
-                    "Brain changed before the edit could be committed",
-                    details={"current_revision": latest.get("revision")},
+                raise AgentBrainConflictError(
+                    "Brain changed before the edit could be committed. "
+                    f"{_EDIT_CONFLICT_RECOVERY}",
+                    current_revision=latest.get("revision"),
                 )
 
             return {
@@ -292,9 +310,9 @@ class MemoryTools:
             current = current_rows[0]
             current_revision = int(current.get("brain_revision", 1))
             if expected_current_revision != current_revision:
-                raise WorkspaceConflictError(
-                    "Brain changed since it was read",
-                    details={"current_revision": current_revision},
+                raise AgentBrainConflictError(
+                    f"Brain changed since it was read. {_RESTORE_CONFLICT_RECOVERY}",
+                    current_revision=current_revision,
                 )
 
             snapshot_rows = await self.postgres.fetch_all(
@@ -381,9 +399,10 @@ class MemoryTools:
             )
             if updated != 1:
                 latest = await self.read_agent_brain()
-                raise WorkspaceConflictError(
-                    "Brain changed before the restore could be committed",
-                    details={"current_revision": latest.get("revision")},
+                raise AgentBrainConflictError(
+                    "Brain changed before the restore could be committed. "
+                    f"{_RESTORE_CONFLICT_RECOVERY}",
+                    current_revision=latest.get("revision"),
                 )
 
             return {

@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 
 from common.exceptions import (
+    AgentBrainConflictError,
     ConfigurationError,
     LLMBudgetExceededError,
     LLMError,
@@ -152,6 +153,22 @@ def _local_reference_type(tool_name: str) -> str:
     }:
         return "folder"
     return "tool_argument"
+
+
+def _model_tool_error(failure: Exception, message: str) -> str:
+    """Return the error text the model sees for one failed tool call.
+
+    A Brain conflict gets its own message, which says how to redo the write,
+    plus the current revision. Only the model gets these: the tool_error
+    stream event keeps the plain message.
+    """
+
+    if not isinstance(failure, AgentBrainConflictError):
+        return message
+    revision = failure.details.get("current_revision")
+    if isinstance(revision, int) and not isinstance(revision, bool):
+        return f"{failure.message} Current revision: {revision}."
+    return failure.message
 
 
 class AgentExecutor:
@@ -1218,7 +1235,12 @@ class AgentExecutor:
 
             except Exception as exc:
                 failure = await self._normalize_tool_failure(call, exc)
-                results_out.append({"tool": call.name, "error": failure["error"]})
+                results_out.append(
+                    {
+                        "tool": call.name,
+                        "error": _model_tool_error(exc, failure["error"]),
+                    }
+                )
                 yield {"event": "tool_error", "data": failure}
 
     async def _execute_parallel_tools(
@@ -1285,7 +1307,12 @@ class AgentExecutor:
         for call, outcome in zip(tool_calls, outcomes, strict=True):
             if isinstance(outcome, Exception):
                 failure = await self._normalize_tool_failure(call, outcome)
-                results_out.append({"tool": call.name, "error": failure["error"]})
+                results_out.append(
+                    {
+                        "tool": call.name,
+                        "error": _model_tool_error(outcome, failure["error"]),
+                    }
+                )
                 yield {"event": "tool_error", "data": failure}
                 continue
 
@@ -1326,7 +1353,12 @@ class AgentExecutor:
                 }
             except Exception as exc:
                 failure = await self._normalize_tool_failure(call, exc)
-                results_out.append({"tool": call.name, "error": failure["error"]})
+                results_out.append(
+                    {
+                        "tool": call.name,
+                        "error": _model_tool_error(exc, failure["error"]),
+                    }
+                )
                 yield {"event": "tool_error", "data": failure}
 
     def _timeout_for_call(self, call: _ToolCall) -> float:
@@ -1355,6 +1387,13 @@ class AgentExecutor:
             retryable = True
             logger.warning("Tool {}: {}", call.name, message)
             self.ctx.record_error(message)
+        elif isinstance(failure, AgentBrainConflictError):
+            message = "Brain changed before the operation could be applied"
+            code = "workspace_conflict"
+            self.ctx.note_nonfatal_error(_model_tool_error(failure, message))
+            # The recovery re-reads the Brain; without this, that read is
+            # skipped as a duplicate of the one the stale write was based on.
+            self.ctx.forget_tool_call("read_agent_brain", {})
         elif isinstance(failure, WorkspaceConflictError):
             message = "Workspace changed before the operation could be applied"
             code = "workspace_conflict"
