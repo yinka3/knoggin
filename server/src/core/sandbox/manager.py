@@ -72,10 +72,12 @@ def _checked_command(workspace, command, cwd) -> Path:
         raise ValueError("workspace must name one configured workspace")
     if not isinstance(cwd, str) or len(cwd) > 512 or not cwd or "\x00" in cwd:
         raise ValueError("cwd must be a bounded path inside the workspace")
-    relative_cwd = Path(cwd)
+    # A path inside the Linux container, so POSIX rules on every host: on
+    # Windows, "/etc" would otherwise not count as absolute.
+    relative_cwd = PurePosixPath(cwd)
     if relative_cwd.is_absolute() or ".." in relative_cwd.parts:
         raise ValueError("cwd must stay inside the workspace")
-    return relative_cwd
+    return Path(*relative_cwd.parts)
 
 
 def _require_plain_path(project_root: Path, path: str) -> None:
