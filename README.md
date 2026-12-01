@@ -181,7 +181,14 @@ Knoggin works with any OpenAI-compatible server, such as Ollama, LM Studio, or v
      request_timeout_seconds: 900
    ```
 
-   When the API itself runs in Compose, use `base_url: http://ollama:11434/v1`; `localhost` inside the API container is the container itself. A Knoggin run outside Docker reaches the Compose Ollama at `http://localhost:11434/v1`. All three models are served by the same `base_url`. No API key is needed for a local server. Large models on limited hardware can take minutes per call, so raise `request_timeout_seconds` if requests time out.
+   When the API itself runs in Compose, `localhost` inside its container is the container itself, so it needs the Ollama service's name instead. Set this in `.env` rather than changing `base_url`:
+
+   ```dotenv
+   COMPOSE_PROFILES=ollama
+   KNOGGIN_DOCKER_LLM_BASE_URL=http://ollama:11434/v1
+   ```
+
+   Compose passes it to the API container as `KNOGGIN_LLM_BASE_URL`, which overrides `base_url` without saving to `knoggin.yml`. A Knoggin run outside Docker shares the same settings and keeps using `http://localhost:11434/v1`. `COMPOSE_PROFILES=ollama` also starts Ollama with a plain `docker compose up -d`. `GET /v1/settings` shows an active override as `llm.base_url_override`. All three models are served by the same `base_url`. No API key is needed for a local server. Large models on limited hardware can take minutes per call, so raise `request_timeout_seconds` if requests time out.
 
 3. Thinking is limited by default. Local servers can only turn a model's thinking on or off, so Knoggin uses `thinking: planning_only`: the model thinks on the agent's planning step and final answer, and not on tool steps or memory building. On a 27B Qwen this was several times faster with the same results. Set `thinking: off` to disable it everywhere, or `thinking: provider_default` to let the model think on every step; Knoggin then warns that responses will be several times slower.
 

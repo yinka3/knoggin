@@ -36,6 +36,9 @@ services:
       # These override .env, whose values point at the host.
       - DATABASE_URL=postgresql://knoggin:${POSTGRES_PASSWORD:-knoggin}@postgres:5432/knoggin_db
       - SETTINGS_DIR=/app/config
+      # The model address for this container only, e.g. http://ollama:11434/v1;
+      # it overrides llm.base_url, which a run outside Docker keeps using.
+      - KNOGGIN_LLM_BASE_URL=${KNOGGIN_DOCKER_LLM_BASE_URL:-}
     volumes:
       # The same settings folder a local run uses: knoggin.yml and project files.
       - ${SETTINGS_DIR:-./config}:/app/config

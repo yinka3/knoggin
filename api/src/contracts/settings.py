@@ -9,7 +9,11 @@ from common.schema.settings import (
     LLMSpendingBudgetSettings,
     RootConfig,
 )
-from infrastructure.llm_client import local_thinking_warning
+from infrastructure.llm_client import (
+    base_url_override,
+    effective_base_url,
+    local_thinking_warning,
+)
 
 
 class APIModel(BaseModel):
@@ -21,6 +25,8 @@ class LLMSettingsView(APIModel):
     extraction_model: str
     merge_model: str
     base_url: str | None
+    # KNOGGIN_LLM_BASE_URL, which the server uses instead of base_url when set.
+    base_url_override: str | None
     request_timeout_seconds: float
     thinking: str
     # Set when the chosen thinking mode makes a local model much slower.
@@ -57,10 +63,11 @@ class SettingsView(APIModel):
                 extraction_model=config.llm.extraction_model,
                 merge_model=config.llm.merge_model,
                 base_url=config.llm.base_url,
+                base_url_override=base_url_override(),
                 request_timeout_seconds=config.llm.request_timeout_seconds,
                 thinking=config.llm.thinking,
                 thinking_warning=local_thinking_warning(
-                    config.llm.base_url, config.llm.thinking
+                    effective_base_url(config.llm.base_url), config.llm.thinking
                 ),
                 spending_budget=config.llm.spending_budget,
                 api_key_configured=bool(llm_api_key()),

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import math
+import os
 import re
 import time
 from contextlib import aclosing, asynccontextmanager
@@ -53,6 +54,10 @@ from infrastructure.external_model_budget import (
 )
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# Overrides llm.base_url without saving it to knoggin.yml, so the API in Compose
+# can reach its model server by service name while a run outside Docker shares
+# the same settings file.
+LLM_BASE_URL_ENV = "KNOGGIN_LLM_BASE_URL"
 TRANSPORT_RETRIES = 3
 VALIDATION_RETRIES = 3
 TRACE_MAX_CHARS = 20_000
@@ -67,6 +72,14 @@ ResponseT = TypeVar("ResponseT")
 
 # A system prompt is one string or ordered parts, most reusable first.
 SystemPrompt = Union[str, Sequence[str]]
+
+
+def base_url_override() -> str | None:
+    return os.environ.get(LLM_BASE_URL_ENV, "").strip() or None
+
+
+def effective_base_url(configured: str | None) -> str:
+    return base_url_override() or configured or OPENROUTER_BASE_URL
 
 
 def local_thinking_warning(base_url: str | None, thinking: str) -> str | None:
@@ -181,7 +194,7 @@ class LLMService:
         step_thinking_tokens: int = 1_024,
     ):
         self._api_key = (api_key or "").strip()
-        self._base_url = base_url or OPENROUTER_BASE_URL
+        self._base_url = effective_base_url(base_url)
         self._is_openrouter = "openrouter.ai" in self._base_url
         self._request_timeout_seconds = request_timeout_seconds
         self._thinking = thinking
@@ -368,7 +381,7 @@ class LLMService:
             raise RuntimeError("Cannot update a closed LLM service")
 
         api_key = llm_api_key()
-        base_url = settings.base_url or OPENROUTER_BASE_URL
+        base_url = effective_base_url(settings.base_url)
         connection_changed = (
             api_key != self._api_key
             or base_url != self._base_url

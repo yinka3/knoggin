@@ -577,6 +577,26 @@ def test_update_settings_initializes_client_when_key_is_added(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.no_network
+def test_environment_base_url_overrides_settings(monkeypatch):
+    with (
+        patch("infrastructure.llm_client.instructor.from_openai"),
+        patch("infrastructure.llm_client.AsyncOpenAI") as openai,
+    ):
+        monkeypatch.setenv("KNOGGIN_LLM_BASE_URL", "http://ollama:11434/v1")
+        service = LLMService(api_key="", base_url="http://localhost:11434/v1")
+        assert service._base_url == "http://ollama:11434/v1"
+        assert openai.call_args.kwargs["base_url"] == "http://ollama:11434/v1"
+
+        service.update_settings(LLMSettings(base_url="http://localhost:11434/v1"))
+        assert service._base_url == "http://ollama:11434/v1"
+
+        monkeypatch.setenv("KNOGGIN_LLM_BASE_URL", "  ")  # blank means no override
+        service.update_settings(LLMSettings(base_url="http://localhost:11434/v1"))
+        assert service._base_url == "http://localhost:11434/v1"
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
 async def test_close_closes_only_owned_raw_client(llm_service):
     service, raw_client, _, _, _ = llm_service
 

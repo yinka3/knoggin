@@ -79,6 +79,7 @@ def test_settings_http_round_trip_redacts_secrets_and_reports_restart(
                 initial = await client.get("/v1/settings")
                 assert initial.status_code == 200
                 assert initial.json()["settings"]["llm"]["base_url"] is None
+                assert initial.json()["settings"]["llm"]["base_url_override"] is None
                 assert (
                     initial.json()["settings"]["jev"]["shutdown_timeout_seconds"] == 5
                 )
@@ -104,6 +105,13 @@ def test_settings_http_round_trip_redacts_secrets_and_reports_restart(
                 assert thinking.status_code == 200
                 warned = (await client.get("/v1/settings")).json()["settings"]["llm"]
                 assert "slower" in warned["thinking_warning"]
+                # The override decides the warning: OpenRouter has no local slowdown.
+                monkeypatch.setenv("KNOGGIN_LLM_BASE_URL", "https://openrouter.ai/api/v1")
+                overridden = (await client.get("/v1/settings")).json()["settings"]["llm"]
+                assert overridden["base_url"] == "https://example.test/v1"
+                assert overridden["base_url_override"] == "https://openrouter.ai/api/v1"
+                assert overridden["thinking_warning"] is None
+                monkeypatch.delenv("KNOGGIN_LLM_BASE_URL")
                 await client.patch("/v1/settings/llm", json={"thinking": "planning_only"})
                 jev = await client.patch(
                     "/v1/settings/jev", json={"shutdown_timeout_seconds": 8}
