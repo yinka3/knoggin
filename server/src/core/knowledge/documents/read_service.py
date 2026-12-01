@@ -45,3 +45,9 @@ class DocumentReadService:
 
     async def read_project_file(self, path: str, **kwargs: Any) -> Dict:
         return await self._service.read_project_file(path, **kwargs)
+
+    async def project_documents_for_paths(self, paths: List[str]) -> Dict[str, Dict]:
+        return await self._service.project_documents_for_paths(paths)
+
+    async def excerpt_still_present(self, **kwargs: Any) -> bool | None:
+        return await self._service.excerpt_still_present(**kwargs)

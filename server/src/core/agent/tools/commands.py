@@ -1,5 +1,7 @@
 """Agent commands in configured project workspaces."""
 
+import hashlib
+
 from common import credential_store
 from common.exceptions import ToolExecutionError
 from core.agent.tool_events import ask_user, emit_tool_event, finish_or_hand_off
@@ -35,6 +37,40 @@ def describe_command_result(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _with_output_source(
+    result: dict, *, command: str, network: bool, workspace: str | None = None,
+    cwd: str | None = None,
+) -> dict:
+    """Record a finished command's output as a source the answer can cite.
+
+    The excerpt is the same bounded summary a background command reports: the
+    exit code and the end of each stream. The hash covers the whole captured
+    output. Output is a point-in-time capture with nothing to re-read later.
+    """
+
+    if "exit_code" not in result:
+        return result
+    output = f"{result.get('stdout') or ''}\0{result.get('stderr') or ''}"
+    metadata = {
+        "command": " ".join(command.split())[:500] or "command",
+        "network": network,
+        "exit_code": result.get("exit_code"),
+    }
+    if workspace is not None:
+        metadata["workspace"] = workspace
+        metadata["cwd"] = cwd or "."
+    return {
+        **result,
+        "source_context": {
+            "source_kind": "command_output",
+            "content_hash": hashlib.sha256(output.encode("utf-8")).hexdigest(),
+            "locator": {"kind": "command_output"},
+            "excerpt": describe_command_result(result),
+            "metadata": metadata,
+        },
+    }
+
+
 class WorkspaceCommandTools:
     sandbox = None
 
@@ -50,7 +86,7 @@ class WorkspaceCommandTools:
             raise ToolExecutionError("run_workspace_command", "Workspace commands are unavailable")
         # If the run stops because nobody is watching, the command keeps
         # going in the background and reports to the chat when it ends.
-        return await finish_or_hand_off(
+        result = await finish_or_hand_off(
             self.sandbox.run_command(
                 self.project_id, workspace, command, cwd=cwd,
                 timeout_seconds=timeout_seconds, on_event=emit_tool_event,
@@ -59,6 +95,9 @@ class WorkspaceCommandTools:
             tool="run_workspace_command",
             label=" ".join(command.split())[:80],
             describe=describe_command_result,
+        )
+        return _with_output_source(
+            result, command=command, network=False, workspace=workspace, cwd=cwd,
         )
 
     async def start_service(
@@ -141,4 +180,6 @@ class WorkspaceCommandTools:
                 "The full, cpp and go sandbox profiles include it; the user can set "
                 "the project's sandbox_profile."
             )
-        return result
+        return _with_output_source(
+            result, command=template.describe(checked), network=True,
+        )

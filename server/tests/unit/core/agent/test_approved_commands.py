@@ -116,6 +116,12 @@ async def test_a_command_runs_only_after_approval():
         lambda: tools.run_approved_command("pip_install", {"package": "colorama==0.4.6"}), "approve",
     )
     assert approved["approved"] is True and approved["exit_code"] == 0
+    # Its output is a source, marked as coming from a command with network.
+    source = approved["source_context"]
+    assert source["source_kind"] == "command_output"
+    assert source["metadata"]["network"] is True
+    assert "pip install colorama==0.4.6" in source["metadata"]["command"]
+    assert "source_context" not in denied
     [(project_id, argv, timeout)] = sandbox.calls
     assert (project_id, timeout) == ("project-1", 300) and argv[-1] == "colorama==0.4.6"
 

@@ -772,12 +772,19 @@ class DocumentService:
                 ):
                     continue
                 try:
-                    content = filesystem.read_bytes(relative).decode("utf-8")
+                    payload = filesystem.read_bytes(relative)
+                    content = payload.decode("utf-8")
                 except (UnicodeDecodeError, OSError, ValueError):
                     continue
+                content_hash = None
                 for number, line in enumerate(split_lines(content), start=1):
                     if needle in (line if case_sensitive else line.casefold()):
-                        matches.append({"path": relative, "line": number, "text": line[:300]})
+                        # Which version of the file matched, for source refs.
+                        content_hash = content_hash or hashlib.sha256(payload).hexdigest()
+                        matches.append({
+                            "path": relative, "line": number, "text": line[:300],
+                            "content_hash": content_hash,
+                        })
                         if len(matches) >= max_matches:
                             return {"matches": matches, "truncated": True}
             return {"matches": matches, "truncated": False}
@@ -1259,6 +1266,11 @@ class DocumentService:
             relative_path=relative_path,
         )
         return self._public_metadata(document)
+
+    async def project_documents_for_paths(self, paths: List[str]) -> Dict[str, Dict]:
+        """The active project's catalogued, non-deleted documents at these paths."""
+        rows = await self._reader.fetch_project_documents_for_paths(relative_paths=paths)
+        return {row["relative_path"]: self._public_metadata(row) for row in rows}
 
     async def excerpt_still_present(
         self, *, document_id: str, excerpt: str

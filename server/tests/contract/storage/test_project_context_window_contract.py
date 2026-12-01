@@ -435,6 +435,9 @@ async def test_context_never_receives_web_sources_or_files_written_after_web_rea
         ("text_document", web_document, None, "quoted from a page", "document_read",
          '{"document_name":"findings.md"}'),
         ("web_page", None, "https://example.com/page", "page text", "web_read", "{}"),
+        # Command output can come from the network and is not project knowledge.
+        ("command_output", None, None, "Exit code: 0", "command_run",
+         '{"command":"curl example.com","network":true}'),
     )):
         await real_postgres_client.execute(insert_ref, (
             uuid4(), kind, document_id, uuid4() if document_id else None,

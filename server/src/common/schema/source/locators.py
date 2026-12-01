@@ -158,6 +158,12 @@ class SearchResultLocator(_StrictLocator):
         return value
 
 
+class CommandOutputLocator(_StrictLocator):
+    """The captured output of one command run; it has no place to return to."""
+
+    kind: Literal["command_output"] = "command_output"
+
+
 DocumentLocator = Annotated[
     Union[
         LayoutRegionLocator,
@@ -176,6 +182,7 @@ SourceLocator = Annotated[
         CodeLineLocator,
         PastedTextLocator,
         SearchResultLocator,
+        CommandOutputLocator,
     ],
     Field(discriminator="kind"),
 ]

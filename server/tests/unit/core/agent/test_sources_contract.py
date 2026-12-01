@@ -244,3 +244,80 @@ def test_read_external_pdf_source_context_is_captured_with_page_locator():
         "kind": "pdf_page",
         "page": 2,
     }
+
+
+def _file_context(**overrides):
+    context = {
+        "source_kind": "text_document",
+        "document_id": "00000000-0000-0000-0000-000000000301",
+        "source_project_id": "project-1",
+        "content_hash": "f" * 64,
+        "locator": {"kind": "text_lines", "start_line": 3, "end_line": 4},
+        "excerpt": "def run():",
+        "metadata": {"document_name": "run.py", "relative_path": "app/run.py"},
+    }
+    context.update(overrides)
+    return context
+
+
+_CTX = SimpleNamespace(project_id="project-1", session_id="session-1", run_id="run-files")
+
+
+@pytest.mark.no_network
+def test_a_file_read_is_captured_from_a_single_result_object():
+    result = {"data": {"content": "def run():", "source_context": _file_context()}}
+
+    [candidate] = capture_tool_source_candidates(
+        _CTX, _ToolCall(name="read_project_file", call_id="call-read"), result
+    )
+
+    assert candidate.source_kind == "text_document"
+    assert candidate.encounter_kind == "file_read"
+    assert candidate.parse_snapshot_id is None
+    assert candidate.result_position == 0
+
+
+@pytest.mark.no_network
+def test_grep_matches_are_captured_in_result_order():
+    result = {
+        "data": {
+            "matches": [
+                {"path": "build/out.py", "line": 1, "text": "x"},
+                {"path": "app/run.py", "line": 3, "text": "def run():",
+                 "source_context": _file_context()},
+            ],
+            "truncated": False,
+        }
+    }
+
+    [candidate] = capture_tool_source_candidates(
+        _CTX, _ToolCall(name="grep_project_files", call_id="call-grep"), result
+    )
+
+    assert candidate.encounter_kind == "file_search"
+    # The result object is position 0; matches follow it.
+    assert candidate.result_position == 2
+
+
+@pytest.mark.no_network
+@pytest.mark.parametrize("tool", ["run_workspace_command", "run_approved_command"])
+def test_command_output_is_captured_as_a_command_run(tool):
+    result = {
+        "data": {
+            "exit_code": 1,
+            "source_context": {
+                "source_kind": "command_output",
+                "content_hash": "a" * 64,
+                "locator": {"kind": "command_output"},
+                "excerpt": "Exit code: 1",
+                "metadata": {"command": "pytest", "network": tool == "run_approved_command"},
+            },
+        }
+    }
+
+    [candidate] = capture_tool_source_candidates(
+        _CTX, _ToolCall(name=tool, call_id="call-command"), result
+    )
+
+    assert candidate.source_kind == "command_output"
+    assert candidate.encounter_kind == "command_run"

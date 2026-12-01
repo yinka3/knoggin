@@ -349,3 +349,51 @@ def test_document_sources_need_no_snapshot_but_a_locator_matching_their_kind():
         SourceReferenceCandidate.model_validate(
             _candidate(locator={"kind": "pdf_page", "page": 2})
         )
+
+
+def _command_output(**overrides):
+    payload = {
+        "source_kind": "command_output",
+        "document_id": None,
+        "locator": {"kind": "command_output"},
+        "excerpt": "Exit code: 0\nstdout (end):\n12 passed",
+        "metadata": {"command": "pytest -q", "network": False},
+        "encounter_kind": "command_run",
+    }
+    payload.update(overrides)
+    return _candidate(**payload)
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_command_output_is_a_capture_with_no_document_or_url():
+    source = SourceReferenceCandidate.model_validate(_command_output())
+
+    assert source.locator.kind == "command_output"
+    for overrides, message in (
+        ({"document_id": "document-1"}, "cannot include document"),
+        ({"canonical_url": "https://example.com"}, "cannot include document"),
+        ({"tool_call_id": None}, "require tool_call_id"),
+        ({"encounter_kind": "web_read"}, "command_run encounter"),
+        ({"locator": {"kind": "pdf_page", "page": 1}}, "command-output locator"),
+        ({"metadata": {"network": False}}, "command"),
+        ({"metadata": {"command": "pytest"}}, "whether it had network"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            SourceReferenceCandidate.model_validate(_command_output(**overrides))
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+@pytest.mark.parametrize("encounter_kind", ["file_read", "file_search"])
+def test_workspace_file_encounters_are_document_sources(encounter_kind):
+    source = SourceReferenceCandidate.model_validate(
+        _candidate(
+            source_kind="text_document",
+            parse_snapshot_id=None,
+            locator={"kind": "text_lines", "start_line": 1, "end_line": 1},
+            encounter_kind=encounter_kind,
+        )
+    )
+
+    assert source.encounter_kind == encounter_kind

@@ -1103,6 +1103,78 @@ async def test_real_postgres_reindexed_unchanged_document_keeps_its_refs_current
 @pytest.mark.storage
 @pytest.mark.requires_postgres
 @pytest.mark.no_network
+async def test_real_postgres_stores_workspace_file_and_command_output_sources(
+    real_postgres_client,
+):
+    await _seed_scope(real_postgres_client)
+    file_read = document_candidate(
+        source_kind="text_document",
+        parse_snapshot_id=None,
+        locator={"kind": "text_lines", "start_line": 3, "end_line": 4},
+        encounter_kind="file_read",
+        tool_call_id="call-file",
+    )
+    command = SourceReferenceCandidate.model_validate({
+        "project_id": "project-1",
+        "session_id": "session-1",
+        "source_kind": "command_output",
+        "content_hash": "b" * 64,
+        "locator": {"kind": "command_output"},
+        "excerpt": "Exit code: 0\nstdout (end):\n12 passed",
+        "metadata": {"command": "pytest -q", "network": False, "exit_code": 0},
+        "encounter_kind": "command_run",
+        "agent_run_id": "run-1",
+        "tool_call_id": "call-command",
+        "result_position": 0,
+    })
+    await SourceReferenceWriter(real_postgres_client).write_for_assistant_message(
+        101,
+        [file_read, command],
+        user_name="ada",
+        project_id="project-1",
+        session_id="session-1",
+        readable_project_ids=["project-1"],
+    )
+    # The file changes on disk after the answer read it.
+    await real_postgres_client.execute(
+        "UPDATE public.project_documents SET content_hash = %s WHERE document_id = %s",
+        ("c" * 64, DOCUMENT_ID),
+    )
+
+    sources = await SourceReferenceReader(real_postgres_client).get_message_source_refs(
+        101,
+        user_name="ada",
+        project_id="project-1",
+        session_id="session-1",
+    )
+
+    assert [(source.source_kind, source.source_status) for source in sources] == [
+        ("text_document", "historical"),
+        ("command_output", "available"),
+    ]
+
+    with pytest.raises(CheckViolation):
+        await real_postgres_client.execute(
+            """
+            INSERT INTO public.message_source_refs (
+                source_ref_id, project_id, session_id, message_id, source_kind,
+                content_hash, locator, excerpt, metadata,
+                encounter_kind, agent_run_id, tool_call_id, result_position,
+                idempotency_key
+            ) VALUES (
+                '00000000-0000-0000-0000-000000000207',
+                'project-1', 'session-1', 101, 'command_output', %s,
+                '{"kind":"command_output"}', 'Exit code: 0', '{"command":"make"}',
+                'command_run', 'run-invalid', 'call-invalid', 0, 'command-without-network'
+            )
+            """,
+            ("b" * 64,),
+        )
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
 async def test_real_postgres_exposes_all_source_families_on_answer_and_episode(
     real_postgres_client,
 ):

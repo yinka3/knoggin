@@ -521,3 +521,13 @@ async def test_code_in_a_workspace_is_kept_and_grepped_but_not_indexed(
     assert [(match["path"], match["line"]) for match in found["matches"]] == [
         ("api/tokens.py", 1)
     ]
+    # A match can be cited: the catalog knows the file, by the same hash as
+    # the bytes that matched. Files the catalog leaves out are not listed.
+    disk_hash = hashlib.sha256(service._filesystem.read_bytes("api/tokens.py")).hexdigest()
+    assert found["matches"][0]["content_hash"] == disk_hash
+    documents = await service.project_documents_for_paths(
+        ["api/tokens.py", "api/node_modules/pkg/index.js", "api/.env"]
+    )
+    assert list(documents) == ["api/tokens.py"]
+    assert documents["api/tokens.py"]["content_hash"] == disk_hash
+    assert documents["api/tokens.py"]["document_id"] == code["document_id"]

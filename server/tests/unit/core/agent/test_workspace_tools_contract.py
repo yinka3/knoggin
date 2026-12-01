@@ -131,8 +131,107 @@ async def test_a_document_waiting_to_be_reindexed_is_read_from_disk():
 
     result = await tools.read_project_file("docs/evidence.md")
 
-    assert result["indexed"] is False and "cannot be cited" in result["note"]
+    assert result["indexed"] is False and "waiting to be reindexed" in result["note"]
     assert service.calls[-1][0] == "read"
+    # This fake read reports no content hash, so there is nothing to cite.
+    assert "source_context" not in result
+
+
+class HashingDocumentService(FakeDocumentService):
+    """Reads and greps the way the real service reports them."""
+
+    async def read_project_file(self, path, **kwargs):
+        self.calls.append(("read", path, kwargs))
+        return {
+            "relative_path": path, "content": "def run():\n    return 1\n",
+            "content_hash": "c" * 64, "start_line": 4, "end_line": 9,
+        }
+
+    async def grep_project_files(self, text, *, path_prefix=None, case_sensitive=False, max_matches=30):
+        self.calls.append(("grep", path_prefix))
+        return {
+            "matches": [
+                {"path": "app/run.py", "line": 7, "text": "    return 1", "content_hash": "d" * 64},
+                {"path": "build/out.py", "line": 2, "text": "return 1", "content_hash": "e" * 64},
+            ],
+            "truncated": False,
+        }
+
+    async def project_documents_for_paths(self, paths):
+        self.calls.append(("catalog", tuple(paths)))
+        return {
+            path: document
+            for path, document in self.registered_documents.items()
+            if path in paths
+        }
+
+
+_WORKSPACE_DOCUMENT = {
+    "document_id": "document-1", "project_id": "project-1", "status": "skipped",
+    "relative_path": "app/run.py", "original_name": "run.py", "extension": ".py",
+}
+
+
+@pytest.mark.no_network
+async def test_reading_workspace_code_records_the_passage_as_a_source():
+    service = HashingDocumentService()
+    service.registered_documents["app/run.py"] = _WORKSPACE_DOCUMENT
+    tools = ProjectFileHarness(service)
+
+    result = await tools.read_project_file("app/run.py")
+
+    assert result["source_context"] == {
+        "source_kind": "text_document",
+        "document_id": "document-1",
+        "source_project_id": "project-1",
+        "content_hash": "c" * 64,
+        # Two lines were returned, starting at line 4.
+        "locator": {"kind": "text_lines", "start_line": 4, "end_line": 5},
+        "excerpt": "def run():\n    return 1\n",
+        "metadata": {"document_name": "run.py", "relative_path": "app/run.py", "extension": ".py"},
+    }
+
+
+@pytest.mark.no_network
+async def test_reading_an_uncatalogued_file_records_no_source():
+    tools = ProjectFileHarness(HashingDocumentService())
+
+    result = await tools.read_project_file("build/out.py")
+
+    assert "source_context" not in result
+
+
+@pytest.mark.no_network
+async def test_grep_cites_matches_only_in_catalogued_files():
+    service = HashingDocumentService()
+    service.registered_documents["app/run.py"] = _WORKSPACE_DOCUMENT
+    tools = ProjectFileHarness(service)
+
+    result = await tools.grep_project_files("return 1")
+
+    catalogued, uncatalogued = result["matches"]
+    assert catalogued["source_context"]["document_id"] == "document-1"
+    assert catalogued["source_context"]["content_hash"] == "d" * 64
+    assert catalogued["source_context"]["locator"] == {
+        "kind": "text_lines", "start_line": 7, "end_line": 7,
+    }
+    assert catalogued["source_context"]["excerpt"] == "    return 1"
+    assert "source_context" not in uncatalogued
+    # The model does not need the hash of every matched file.
+    assert "content_hash" not in catalogued and "content_hash" not in uncatalogued
+    assert ("catalog", ("app/run.py", "build/out.py")) in service.calls
+
+
+@pytest.mark.no_network
+async def test_grep_without_matches_does_not_look_up_the_catalog():
+    service = HashingDocumentService()
+    service.grep_project_files = FakeDocumentService.grep_project_files.__get__(service)
+    tools = ProjectFileHarness(service)
+
+    result = await tools.grep_project_files("absent")
+
+    assert result == {"matches": [], "truncated": False}
+    assert not any(call[0] == "catalog" for call in service.calls)
 
 
 @pytest.mark.no_network

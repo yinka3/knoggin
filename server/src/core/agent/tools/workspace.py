@@ -52,6 +52,35 @@ def _editable_path(path: str) -> str:
     return normalized
 
 
+def _file_source_context(
+    document: Dict, *, excerpt: str, content_hash: str, start_line: int, end_line: int
+) -> Optional[Dict]:
+    """A document source for a passage read from disk, or None if unusable.
+
+    The file is identified by its catalogued document; the hash is the version
+    that was read, so the reader can tell when the file changes afterwards.
+    """
+
+    if not excerpt.strip() or not document.get("document_id") or not document.get("project_id"):
+        return None
+    relative_path = str(document.get("relative_path") or "")
+    return {
+        "source_kind": "text_document",
+        "document_id": str(document["document_id"]),
+        "source_project_id": document["project_id"],
+        "content_hash": content_hash,
+        "locator": {"kind": "text_lines", "start_line": start_line, "end_line": end_line},
+        "excerpt": excerpt,
+        "metadata": {
+            "document_name": document.get("original_name")
+            or relative_path.rsplit("/", 1)[-1]
+            or "file",
+            "relative_path": relative_path,
+            "extension": str(document.get("extension") or ""),
+        },
+    }
+
+
 class ProjectFileTools:
     """Agent-facing local-file operations scoped by the injected DocumentService."""
 
@@ -194,9 +223,21 @@ class ProjectFileTools:
                     "Read from disk: code in a workspace is not indexed."
                     if document.get("status") == "skipped" else
                     "Read from disk: this document changed and is waiting to be "
-                    "reindexed, so it cannot be cited as a source yet."
+                    "reindexed."
                 ),
             }
+            # The file is catalogued, so the passage read from disk can be cited.
+            content = result.get("content") or ""
+            content_hash = result.get("content_hash")
+            source_context = content_hash and _file_source_context(
+                document,
+                excerpt=content,
+                content_hash=content_hash,
+                start_line=result["start_line"],
+                end_line=result["start_line"] + content.rstrip("\n").count("\n"),
+            )
+            if source_context:
+                result["source_context"] = source_context
         return result
 
     async def _writable_path(self, path: str) -> str:
@@ -235,11 +276,41 @@ class ProjectFileTools:
             path_prefix = None
         if path_prefix is not None:
             path_prefix = normalize_relative_path(path_prefix, path_prefix)
-        return await self.document_service.grep_project_files(
+        result = await self.document_service.grep_project_files(
             text, path_prefix=await self._focus_scope(path_prefix),
             case_sensitive=case_sensitive,
             max_matches=max_results,
         )
+        return await self._with_match_sources(result)
+
+    async def _with_match_sources(self, result: Dict) -> Dict:
+        """Cite each match in a catalogued file; other files get no source.
+
+        Files the catalog leaves out (ignored, generated, or oversized) are
+        still searched, but a match in them is not recorded as a source.
+        """
+
+        matches = [dict(match) for match in result.get("matches", [])]
+        lookup = getattr(self.document_service, "project_documents_for_paths", None)
+        documents = (
+            await lookup(list(dict.fromkeys(match["path"] for match in matches)))
+            if matches and lookup is not None else {}
+        )
+        for match in matches:
+            content_hash = match.pop("content_hash", None)
+            document = documents.get(match["path"])
+            if document is None or not content_hash:
+                continue
+            source_context = _file_source_context(
+                document,
+                excerpt=match["text"],
+                content_hash=content_hash,
+                start_line=match["line"],
+                end_line=match["line"],
+            )
+            if source_context is not None:
+                match["source_context"] = source_context
+        return {**result, "matches": matches}
 
     async def create_project_file(self, path: str, content: str) -> Dict:
         if self.document_service is None:

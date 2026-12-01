@@ -99,9 +99,29 @@ async def test_an_uninterrupted_command_returns_its_full_result():
     sandbox = FakeSandbox()
     sandbox.release.set()
 
-    result = await Tools(sandbox).run_workspace_command("api", "pytest")
+    result = await Tools(sandbox).run_workspace_command("api", "pytest  -q", cwd="tests")
 
     assert result["stdout"] == "collected 12 items\n12 passed"
+    source = result["source_context"]
+    assert source["source_kind"] == "command_output"
+    assert source["locator"] == {"kind": "command_output"}
+    assert source["metadata"] == {
+        "command": "pytest -q", "network": False, "exit_code": 0,
+        "workspace": "api", "cwd": "tests",
+    }
+    # The excerpt is the bounded report; the hash covers all the output.
+    assert source["excerpt"] == describe_command_result(result)
+    assert len(source["content_hash"]) == 64
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_result_without_an_exit_code_is_not_a_source():
+    from core.agent.tools.commands import _with_output_source
+
+    result = {"stdout": "", "error_kind": "unavailable"}
+
+    assert _with_output_source(result, command="make", network=False) is result
 
 
 @pytest.mark.unit

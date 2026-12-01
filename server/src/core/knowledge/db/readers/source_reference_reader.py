@@ -267,7 +267,9 @@ class SourceReferenceReader:
                 source_status = "historical"
             else:
                 source_status = "available"
-        elif reference.source_kind in {"user_pasted_text", "web_page", "web_pdf"}:
+        elif reference.source_kind in {
+            "user_pasted_text", "web_page", "web_pdf", "command_output",
+        }:
             source_status = "available"
         else:
             source_status = "search_result_snippet"

@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from common.schema.immutable import FrozenDict
 from common.schema.source.locators import (
     CodeLineLocator,
+    CommandOutputLocator,
     CsvRowLocator,
     LayoutRegionLocator,
     PastedTextLocator,
@@ -32,6 +33,7 @@ SourceKind = Literal[
     "news_search_result",
     "web_page",
     "web_pdf",
+    "command_output",
 ]
 EncounterKind = Literal[
     "document_search",
@@ -41,7 +43,11 @@ EncounterKind = Literal[
     "web_search",
     "news_search",
     "web_read",
+    "file_read",
+    "file_search",
+    "command_run",
 ]
+_DOCUMENT_TOOL_ENCOUNTERS = {"document_search", "document_read", "file_read", "file_search"}
 
 
 class SourceReferenceCandidate(BaseModel):
@@ -135,11 +141,7 @@ class SourceReferenceCandidate(BaseModel):
                     raise ValueError("document selections must not include tool_call_id")
             elif self.tool_call_id is None:
                 raise ValueError("tool-derived sources require tool_call_id")
-            if self.encounter_kind not in {
-                "document_search",
-                "document_read",
-                "document_selection",
-            }:
+            if self.encounter_kind not in {*_DOCUMENT_TOOL_ENCOUNTERS, "document_selection"}:
                 raise ValueError("document sources require a document encounter kind")
             if self.source_kind == "pdf_document" and not isinstance(
                 self.locator, LayoutRegionLocator
@@ -225,6 +227,27 @@ class SourceReferenceCandidate(BaseModel):
                 )
             if "title" in self.metadata:
                 self._require_text_metadata("title")
+
+        elif self.source_kind == "command_output":
+            if (
+                self.document_id is not None
+                or self.parse_snapshot_id is not None
+                or self.source_project_id is not None
+                or self.canonical_url is not None
+                or self.source_message_id is not None
+            ):
+                raise ValueError(
+                    "command output cannot include document, URL, or source message"
+                )
+            if self.tool_call_id is None:
+                raise ValueError("tool-derived sources require tool_call_id")
+            if self.encounter_kind != "command_run":
+                raise ValueError("command output requires the command_run encounter kind")
+            if not isinstance(self.locator, CommandOutputLocator):
+                raise ValueError("command output requires a command-output locator")
+            self._require_text_metadata("command")
+            if not isinstance(self.metadata.get("network"), bool):
+                raise ValueError("command output metadata must say whether it had network")
 
         return self
 

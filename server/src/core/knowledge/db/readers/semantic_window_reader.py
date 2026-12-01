@@ -620,7 +620,10 @@ class SemanticWindowReader:
 
         Web sources never reach Context: a page can carry injected text, and
         Context feeds every future prompt and the entity graph. Project files
-        the agent wrote after reading the web are kept out for the same reason.
+        the agent wrote after reading the web are kept out for the same reason,
+        and so is command output, which an approved command can fetch from the
+        network and which is a passing observation rather than project
+        knowledge.
         """
 
         user_name, project_id = self._scope(
@@ -654,7 +657,8 @@ class SemanticWindowReader:
               AND semantic_window.user_name = %s
               AND message.role = 'assistant'
               AND ref.source_kind NOT IN (
-                  'web_search_result', 'news_search_result', 'web_page', 'web_pdf'
+                  'web_search_result', 'news_search_result', 'web_page', 'web_pdf',
+                  'command_output'
               )
               AND NOT EXISTS (
                   SELECT 1 FROM public.project_documents AS document

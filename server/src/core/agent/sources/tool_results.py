@@ -19,7 +19,26 @@ _TOOL_SOURCE_ENCOUNTERS = {
     "search_web": "web_search",
     "search_news": "news_search",
     "read_web_page": "web_read",
+    "read_project_file": "file_read",
+    "grep_project_files": "file_search",
+    "run_workspace_command": "command_run",
+    "run_approved_command": "command_run",
 }
+
+
+def _result_items(data) -> list:
+    """The items of a result that may carry source context, in result order.
+
+    Most tools return a list of items. A file read or a command returns one
+    object, and a file search returns an object whose matches are the items.
+    """
+
+    if isinstance(data, list):
+        return data
+    if isinstance(data, Mapping):
+        matches = data.get("matches")
+        return [data, *matches] if isinstance(matches, list) else [data]
+    return []
 
 
 def capture_tool_source_candidates(
@@ -40,12 +59,8 @@ def capture_tool_source_candidates(
     if encounter_kind is None or not call.call_id:
         return []
 
-    data = result.get("data")
-    if not isinstance(data, list):
-        return []
-
     candidates = []
-    for result_position, item in enumerate(data):
+    for result_position, item in enumerate(_result_items(result.get("data"))):
         if not isinstance(item, Mapping):
             continue
         source_context = item.get("source_context")
