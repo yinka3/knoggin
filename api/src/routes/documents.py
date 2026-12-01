@@ -39,7 +39,10 @@ CONTENT_FIELDS = DOCUMENT_FIELDS | {
     "document_name", "parse_snapshot_id", "chunk_index", "content", "start_line",
     "end_line", "total_lines", "truncated", "locator", "page_number", "total_pages",
 }
-LINK_FIELDS = {"link_id", "project_id", "url", "title", "summary", "created_at", "updated_at"}
+LINK_FIELDS = {
+    "link_id", "project_id", "url", "title", "summary", "created_at", "updated_at",
+    "source_ref_id",
+}
 SEARCH_FIELDS = {
     "chunk_id", "document_id", "project_id", "original_name", "document_name",
     "relative_path", "extension", "content_hash", "snapshot_id", "chunk_index",

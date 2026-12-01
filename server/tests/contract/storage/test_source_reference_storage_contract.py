@@ -774,12 +774,22 @@ async def test_real_postgres_retained_web_source_can_be_bookmarked_after_session
 
     assert link["url"] == "https://example.test/release"
     assert link["title"] == "Release note"
+    # The bookmark says which answer's source it came from.
+    assert link["source_ref_id"] == source.source_ref_id
     assert await real_postgres_client.fetch_one(
         "SELECT status FROM public.sessions WHERE session_id = 'session-1'"
     ) == {"status": "deleted"}
     assert await real_postgres_client.fetch_one(
         "SELECT count(*) AS count FROM public.saved_web_links WHERE project_id = 'project-1'"
     ) == {"count": 1}
+
+    # Forgetting that answer clears the origin; the user's bookmark stays.
+    await real_postgres_client.execute(
+        "DELETE FROM public.messages WHERE message_id = 101 AND project_id = 'project-1'"
+    )
+    assert await real_postgres_client.fetch_one(
+        "SELECT url, source_ref_id FROM public.saved_web_links WHERE project_id = 'project-1'"
+    ) == {"url": "https://example.test/release", "source_ref_id": None}
 
 
 @pytest.mark.storage

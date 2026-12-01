@@ -183,7 +183,10 @@ class EvidenceTraversalReader:
                 source.source_kind,
                 source.content_hash AS source_content_hash,
                 source.locator AS source_locator,
-                source.excerpt AS source_excerpt
+                source.excerpt AS source_excerpt,
+                written.revision_id AS written_revision_id,
+                written.revision_number AS written_revision_number,
+                (extract(epoch FROM written.created_at) * 1000)::bigint AS written_at_ms
             FROM public.project_context_blocks AS block
             JOIN public.projects AS project
               ON project.project_id = block.project_id
@@ -199,6 +202,21 @@ class EvidenceTraversalReader:
              AND source.message_id = support.message_id
              AND source.session_id = support.session_id
              AND source.project_id = support.project_id
+            -- A hand-written block: the human edit that first included it.
+            LEFT JOIN LATERAL (
+                SELECT revision.revision_id, revision.revision_number,
+                       revision.created_at
+                FROM public.project_context_revision_blocks AS member
+                JOIN public.project_context_revisions AS revision
+                  ON revision.revision_id = member.revision_id
+                 AND revision.project_id = member.project_id
+                WHERE member.block_id = block.block_id
+                  AND member.project_id = block.project_id
+                  AND block.assertion_kind = 'human_asserted'
+                  AND revision.origin = 'human_edit'
+                ORDER BY revision.revision_number ASC
+                LIMIT 1
+            ) AS written ON true
             WHERE project.user_name = %s
               AND block.project_id = %s
               AND block.block_id = ANY(%s)

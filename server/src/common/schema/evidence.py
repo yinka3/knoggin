@@ -18,6 +18,8 @@ EvidenceKind = Literal[
     "context_block",
     "relationship_observation",
     "maintenance_review",
+    # The Context revision in which a person wrote a block by hand.
+    "context_revision",
 ]
 EvidenceSubjectKind = Literal[
     "message",
@@ -38,7 +40,7 @@ _EMPTY_STATE_TOKEN = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e9f414c0cce5cfd4e
 _INTEGER_KINDS = frozenset(
     {"message", "merge_mutation", "relationship_observation"}
 )
-_UUID_KINDS = frozenset({"source_reference", "context_block"})
+_UUID_KINDS = frozenset({"source_reference", "context_block", "context_revision"})
 
 
 class _FrozenEvidenceModel(BaseModel):
@@ -131,6 +133,7 @@ class EvidenceEdge(_FrozenEvidenceModel):
             "supports_context_block": {
                 ("message", "context_block"),
                 ("source_reference", "context_block"),
+                ("context_revision", "context_block"),
             },
             "supports_relationship_observation": {
                 ("message", "relationship_observation")

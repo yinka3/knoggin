@@ -75,7 +75,8 @@ class DocumentReader:
                 title,
                 summary,
                 created_at,
-                updated_at
+                updated_at,
+                source_ref_id
             FROM public.saved_web_links
             WHERE project_id = %s
             {cursor_sql}
@@ -96,7 +97,8 @@ class DocumentReader:
                 title,
                 summary,
                 created_at,
-                updated_at
+                updated_at,
+                source_ref_id
             FROM public.saved_web_links
             WHERE link_id = %s
               AND project_id = %s

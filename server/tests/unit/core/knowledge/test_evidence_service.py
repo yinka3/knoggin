@@ -219,3 +219,33 @@ async def test_evidence_service_batches_observations_and_builds_typed_snapshot()
         "context_block",
         "message",
     }
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_a_hand_written_block_is_supported_by_the_edit_that_wrote_it():
+    block_id, revision_id = uuid4(), uuid4()
+    row = {
+        **_row(observation_id=None, message_id=None, block_id=block_id),
+        "support_kind": None,
+        "message_role": None,
+        "message_timestamp_ms": None,
+        "written_revision_id": revision_id,
+        "written_revision_number": 4,
+        "written_at_ms": 1_700_000_000_000,
+    }
+    client = EvidenceClient([row])
+
+    bundle = await EvidenceService(EvidenceTraversalReader(client)).for_context_block(
+        block_id, user_name="ada", project_id="project-1",
+    )
+
+    revision = next(node for node in bundle.nodes if node.pointer.kind == "context_revision")
+    assert revision.pointer.identifier == str(revision_id)
+    assert revision.label == "Written by you in Context revision 4"
+    assert revision.timestamp_ms == 1_700_000_000_000
+    [edge] = bundle.edges
+    assert (edge.source.kind, edge.target.kind, edge.relation) == (
+        "context_revision", "context_block", "supports_context_block",
+    )
+    assert "revision.origin = 'human_edit'" in client.calls[0][0]

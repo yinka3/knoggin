@@ -2066,6 +2066,7 @@ class DocumentService:
         url: str,
         title: str | None = None,
         summary: str | None = None,
+        source_ref_id: str | None = None,
     ) -> Dict:
         """Save one intentional project bookmark without indexing its content."""
         saved_at = get_now_iso()
@@ -2084,6 +2085,7 @@ class DocumentService:
             title=candidate.title,
             summary=candidate.summary,
             created_at=saved_at,
+            source_ref_id=source_ref_id,
         )
         return self._public_saved_web_link(row)
 
@@ -2125,6 +2127,8 @@ class DocumentService:
             url=safe_url,
             title=title,
             summary=summary,
+            # A persisted reference says which answer found the link.
+            source_ref_id=getattr(candidate, "source_ref_id", None),
         )
 
     async def list_saved_web_links(

@@ -34,6 +34,7 @@ _NODE_ORDER = {
     "episode": 4,
     "merge_mutation": 5,
     "maintenance_review": 6,
+    "context_revision": 7,
 }
 
 
@@ -373,6 +374,24 @@ class EvidenceService:
         support_source = source if source is not None else message
         if support_source is not None and block is not None:
             cls._edge(edges, support_source, block, "supports_context_block")
+        if row.get("written_revision_id") is not None and block is not None:
+            # A block written by hand has no message behind it: its evidence
+            # is the person's edit, the Context revision that introduced it.
+            revision = EvidencePointer(
+                kind="context_revision", identifier=str(row["written_revision_id"])
+            )
+            cls._node(
+                nodes,
+                EvidenceNode(
+                    pointer=revision,
+                    label=(
+                        "Written by you in Context revision "
+                        f"{row['written_revision_number']}"
+                    ),
+                    timestamp_ms=row.get("written_at_ms"),
+                ),
+            )
+            cls._edge(edges, revision, block, "supports_context_block")
 
     @staticmethod
     def _node(

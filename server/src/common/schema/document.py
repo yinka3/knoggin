@@ -34,8 +34,11 @@ class SavedWebLink(BaseModel):
     summary: str | None = Field(default=None, max_length=4000)
     created_at: datetime
     updated_at: datetime
+    # The answer's source the link was promoted from; None when the user
+    # saved it directly or that answer was forgotten.
+    source_ref_id: str | None = None
 
-    @field_validator("link_id", mode="before")
+    @field_validator("link_id", "source_ref_id", mode="before")
     @classmethod
     def _normalize_database_uuid(cls, value: str | UUID) -> str | UUID:
         return str(value) if isinstance(value, UUID) else value

@@ -813,6 +813,7 @@ class DocumentWriter:
         title: str | None,
         summary: str | None,
         created_at: str,
+        source_ref_id: str | None = None,
     ) -> Dict:
         """Persist one project-owned bookmark without document derivation."""
         async with self._client.transaction() as cur:
@@ -825,9 +826,10 @@ class DocumentWriter:
                     title,
                     summary,
                     created_at,
-                    updated_at
+                    updated_at,
+                    source_ref_id
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (project_id, url) DO NOTHING
                 RETURNING
                     link_id,
@@ -836,7 +838,8 @@ class DocumentWriter:
                     title,
                     summary,
                     created_at,
-                    updated_at
+                    updated_at,
+                    source_ref_id
                 """,
                 (
                     link_id,
@@ -846,6 +849,7 @@ class DocumentWriter:
                     summary,
                     created_at,
                     created_at,
+                    source_ref_id,
                 ),
             )
             row = await cur.fetchone()
@@ -881,7 +885,8 @@ class DocumentWriter:
                     title,
                     summary,
                     created_at,
-                    updated_at
+                    updated_at,
+                    source_ref_id
                 """,
                 (
                     update_title,

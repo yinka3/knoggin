@@ -3,6 +3,8 @@
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from common.schema.source.references import SourceConsulted
+
 from routes.project_settings import _error, _project_error
 
 
@@ -42,7 +44,20 @@ async def get_artifact(request):
     )
     if row is None:
         return _error("artifact_not_found", "Artifact not found", 404)
-    return JSONResponse(row.model_dump(mode="json"))
+    # What the artifact was built from: the sources of the answer that wrote it.
+    sources = await runtime.resources.knowledge_store.get_message_source_refs(
+        row.originating_message_id,
+        user_name=runtime.sessions.user_name,
+        project_id=row.project_id,
+        session_id=row.session_id,
+    )
+    return JSONResponse({
+        **row.model_dump(mode="json"),
+        "sources": [
+            SourceConsulted.model_validate(source).model_dump(mode="json")
+            for source in sources
+        ],
+    })
 
 
 async def get_revision(request):
