@@ -1,11 +1,11 @@
 # Opt in to project workspace commands with:
 # docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
-# Set the three required host values described in README.md first.
+# Needs rootless Docker and KNOGGIN_HOST_LIBRARY_ROOT; see README.md.
 services:
   api:
     environment:
       - KNOGGIN_HOST_LIBRARY_ROOT=${KNOGGIN_HOST_LIBRARY_ROOT:?Set the absolute host path to the project library}
     volumes:
-      - ${CONTAINER_RUNTIME_SOCKET:?Set the host Docker socket path}:/var/run/docker.sock
-    group_add:
-      - "${CONTAINER_RUNTIME_GID:?Set the numeric socket group ID}"
+      # Rootless Docker's socket belongs to you, so this gives the API your
+      # rights on the machine, not root's.
+      - ${XDG_RUNTIME_DIR:?Run from your login session so XDG_RUNTIME_DIR is set}/docker.sock:/var/run/docker.sock

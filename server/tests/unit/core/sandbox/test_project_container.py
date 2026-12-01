@@ -117,6 +117,7 @@ async def make_manager(monkeypatch, tmp_path, engine, projects, *, host_root="",
     engine.host_library_root = host_root
     engine.local_library_root = tmp_path
     runtime = ContainerRuntime("/fake.sock", httpx.MockTransport(engine.respond))
+    runtime.rootless = True
 
     async def discover(_socket):
         return runtime
@@ -250,7 +251,7 @@ async def test_a_changed_holder_is_replaced_with_the_services_on_its_network(mon
         await manager.shutdown()
 
 
-async def test_host_root_maps_the_mounts_and_commands_run_as_the_host_user(
+async def test_host_root_maps_the_mounts_and_commands_run_as_container_root(
     monkeypatch, tmp_path,
 ):
     engine = FakeEngine()
@@ -268,7 +269,7 @@ async def test_host_root_maps_the_mounts_and_commands_run_as_the_host_user(
             "/host/library/project-1/.sandbox/home:/home/sandbox:rw",
             "/host/library/project-1/.sandbox/tmp:/tmp:rw",
         ]
-        assert config["User"] == "1000:1000"
+        assert config["User"] == "0:0"  # root here is the host user
         assert "UsernsMode" not in config["HostConfig"]
         assert not any(name.startswith("knoggin-chown-") for name in engine.created)
     finally:

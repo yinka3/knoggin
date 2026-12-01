@@ -109,10 +109,42 @@ jobs:
       - name: Install workspace dependencies
         run: uv sync --frozen --dev
 
+      # Knoggin refuses Docker that runs as root, which is what the runner has.
+      - name: Switch Docker to rootless
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo systemctl disable --now docker.service docker.socket
+          sudo rm -f /var/run/docker.sock
+          if ! command -v dockerd-rootless.sh >/dev/null || ! command -v newuidmap >/dev/null; then
+            sudo install -m 0755 -d /etc/apt/keyrings
+            sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+              | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+            sudo apt-get update
+            sudo apt-get install -y docker-ce-rootless-extras uidmap
+          fi
+          for file in /etc/subuid /etc/subgid; do
+            grep -q "^$(whoami):" "$file" || echo "$(whoami):100000:65536" | sudo tee -a "$file"
+          done
+          runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          if [ ! -w "$runtime_dir" ]; then
+            runtime_dir="$RUNNER_TEMP/xdg-runtime"
+            mkdir -p -m 700 "$runtime_dir"
+          fi
+          echo "XDG_RUNTIME_DIR=$runtime_dir" >> "$GITHUB_ENV"
+          echo "DOCKER_HOST=unix://$runtime_dir/docker.sock" >> "$GITHUB_ENV"
+          export XDG_RUNTIME_DIR="$runtime_dir" DOCKER_HOST="unix://$runtime_dir/docker.sock"
+          nohup dockerd-rootless.sh > "$RUNNER_TEMP/dockerd-rootless.log" 2>&1 &
+          for attempt in $(seq 1 60); do
+            docker info > /dev/null 2>&1 && break
+            sleep 1
+          done
+          docker info --format '{{.SecurityOptions}}' | grep -q name=rootless
+
       - name: Run fast server tests with coverage report
         working-directory: server
         env:
-          # The runner has Docker, so the sandbox container tests must run.
+          # Rootless Docker is running, so the sandbox container tests must run.
           KNOGGIN_REQUIRE_DOCKER: "1"
         run: >-
           uv run pytest -q
@@ -136,6 +168,10 @@ jobs:
       - name: Run server mypy typed-boundary gate
         working-directory: server
         run: uv run mypy --config-file mypy.ini
+
+      - name: Show the rootless Docker log
+        if: failure()
+        run: cat "$RUNNER_TEMP/dockerd-rootless.log" || true
 
       - name: Upload fast coverage report
         if: always()

@@ -23,8 +23,6 @@ services:
   api:
     build:
       context: .
-      args:
-        UID: ${UID:-1000}
     container_name: knoggin-api
     depends_on:
       postgres:

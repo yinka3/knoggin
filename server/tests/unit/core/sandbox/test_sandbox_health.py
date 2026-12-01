@@ -3,7 +3,6 @@ from types import SimpleNamespace
 import pytest
 
 from core.health.service import RuntimeHealthService
-from core.sandbox.manager import ROOT_RUNTIME_WARNING
 
 
 @pytest.mark.parametrize("available", [False, True])
@@ -17,8 +16,7 @@ async def test_sandbox_status_is_visible_but_optional_for_engine_health(availabl
         "stage": "ok" if available else "mount_failed",
         "message": "Sandbox check passed" if available else "Mount write failed",
         "runtime": "docker",
-        "rootless": False,
-        "warnings": [ROOT_RUNTIME_WARNING],
+        "rootless": True,
     }
     resources = SimpleNamespace(
         postgres=Postgres(),
@@ -41,4 +39,4 @@ async def test_sandbox_status_is_visible_but_optional_for_engine_health(availabl
     assert health.details["sandbox"]["stage"] == sandbox_status["stage"]
     assert health.details["sandbox"]["runtime"] == "docker"
     assert "message" not in health.details["sandbox"]
-    assert ROOT_RUNTIME_WARNING in health.warnings
+    assert health.warnings == []

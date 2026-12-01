@@ -63,7 +63,6 @@ class RuntimeHealthService:
                 "message": "Sandbox manager is not initialized",
                 "runtime": None,
                 "rootless": None,
-                "warnings": [],
             }
         )
         subsystems = {
@@ -90,7 +89,6 @@ class RuntimeHealthService:
             for name in unavailable_subsystems
             if name != "postgres"
         )
-        warnings.extend(sandbox_status["warnings"])
         if self._closing:
             warnings.append("runtime is closing")
 

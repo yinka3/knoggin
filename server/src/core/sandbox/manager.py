@@ -31,13 +31,13 @@ if TYPE_CHECKING:
 # Containers that stay up between commands: services and their network holder.
 _SERVICE_ROLES = frozenset({"service", "holder"})
 
-def _host_user() -> str:
-    """Containers run as the host user, so files they write stay the user's."""
-    return f"{os.getuid()}:{os.getgid()}"
+# Rootless Docker maps root in a container to the host user, so files a
+# container writes stay the user's and it has no more rights than they do.
+CONTAINER_USER = "0:0"
 
-
-ROOT_RUNTIME_WARNING = (
-    "The container runtime runs as root; anything that can use its socket has root on this machine."
+ROOTFUL_DOCKER_MESSAGE = (
+    "Docker is running as root. Knoggin needs rootless Docker: "
+    "https://docs.docker.com/engine/security/rootless/"
 )
 
 
@@ -160,7 +160,7 @@ class SandboxManager:
         self._status = self._result(False, "not_checked", "Sandbox has not been checked")
 
     def status(self) -> dict:
-        return dict(self._status, warnings=list(self._status["warnings"]))
+        return dict(self._status)
 
     def _result(self, available: bool, stage: str, message: str) -> dict:
         runtime = self._runtime
@@ -170,7 +170,6 @@ class SandboxManager:
             "message": message,
             "runtime": "docker" if runtime else None,
             "rootless": runtime.rootless if runtime else None,
-            "warnings": [ROOT_RUNTIME_WARNING] if runtime and not runtime.rootless else [],
         }
 
     async def start(self) -> None:
@@ -208,7 +207,7 @@ class SandboxManager:
             return self.status()
 
         if not hasattr(os, "getuid"):
-            # Containers run as the host uid, and discovery only knows Unix sockets.
+            # Discovery only knows Unix sockets.
             self._status = self._result(
                 False,
                 "unsupported_platform",
@@ -233,6 +232,11 @@ class SandboxManager:
                 return self.status()
 
         runtime = self._runtime
+        if not runtime.rootless:
+            self._status = self._result(False, "rootful_runtime", ROOTFUL_DOCKER_MESSAGE)
+            self._runtime = None
+            await runtime.close()
+            return self.status()
         image = self.command_settings.default_image
         try:
             if not await runtime.image_exists(image):
@@ -267,7 +271,7 @@ class SandboxManager:
                     "knoggin.owner": self.user_name,
                     "knoggin.project": name,
                 },
-                "User": _host_user(),
+                "User": CONTAINER_USER,
             }
             container_id = None
             try:
@@ -453,7 +457,7 @@ class SandboxManager:
         return "none"
 
     def _run_as_host_user(self, config: dict) -> None:
-        config["User"] = _host_user()
+        config["User"] = CONTAINER_USER
 
     async def _workspace_config(
         self, project_id: str, project: dict, role: str, *,
@@ -1056,7 +1060,7 @@ class SandboxManager:
                 "Privileged": False,
             },
             "Labels": {**labels, "knoggin.migrate": "true"},
-            "User": _host_user(),
+            "User": CONTAINER_USER,
         }
         try:
             helper_id = await runtime.create_container(f"knoggin-migrate-{uuid4().hex}", config)

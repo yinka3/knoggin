@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from common.schema.settings import ContainerRuntimeSettings, WorkspaceCommandSettings
-from core.sandbox.manager import ROOT_RUNTIME_WARNING, SandboxManager
+from core.sandbox.manager import SandboxManager
 from infrastructure.container_runtime import ContainerRuntime
 
 
@@ -74,7 +74,9 @@ async def test_check_failure_stages_and_cleanup(monkeypatch, failure, stage):
     await manager.shutdown()
 
 
-def _discover(runtime):
+def _discover(runtime, *, rootless=True):
+    runtime.rootless = rootless
+
     async def fake_discover(_socket):
         return runtime
 
@@ -98,7 +100,7 @@ async def test_success_writes_mount_and_cleans_up(monkeypatch):
             config = json.loads(request.content)
             source = Path(config["HostConfig"]["Binds"][0].split(":")[0])
             marker = config["Cmd"][2].split()[1]
-            assert config["User"]
+            assert config["User"] == "0:0"
             assert config["HostConfig"]["NetworkMode"] == "none"
             assert config["Labels"]["knoggin.owner"] == "alice"
             return httpx.Response(201, json={"Id": "check-1"})
@@ -115,7 +117,6 @@ async def test_success_writes_mount_and_cleans_up(monkeypatch):
     await manager.start()
     assert manager.status()["stage"] == "ok"
     assert manager.status()["available"] is True
-    assert manager.status()["warnings"] == [ROOT_RUNTIME_WARNING]
     assert source is not None and not source.exists()
     assert ("DELETE", "/containers/check-1") in calls
     await manager.shutdown()
@@ -154,22 +155,23 @@ async def test_missing_or_unreachable_runtime(monkeypatch, tmp_path, socket_exis
     )
 
 
-async def test_rootless_runtime_has_no_warning(monkeypatch):
-    def respond(request):
-        if request.url.path.startswith("/images/"):
-            return httpx.Response(404, json={"message": "missing"})
-        return httpx.Response(200, text='{"error":"unavailable"}\n')
+async def test_docker_running_as_root_is_refused(monkeypatch):
+    calls = []
 
-    runtime = ContainerRuntime(
-        "/fake.sock", httpx.MockTransport(respond)
-    )
-    runtime.rootless = True
-    monkeypatch.setattr("core.sandbox.manager.discover", _discover(runtime))
+    def respond(request):
+        calls.append(request.url.path)
+        return httpx.Response(204)
+
+    runtime = ContainerRuntime("/fake.sock", httpx.MockTransport(respond))
+    monkeypatch.setattr("core.sandbox.manager.discover", _discover(runtime, rootless=False))
     manager = make_manager()
     await manager.start()
-    assert manager.status()["runtime"] == "docker"
-    assert manager.status()["rootless"] is True
-    assert manager.status()["warnings"] == []
+    status = manager.status()
+    assert status["available"] is False and status["stage"] == "rootful_runtime"
+    assert status["runtime"] == "docker" and status["rootless"] is False
+    assert "rootless Docker" in status["message"]
+    assert calls == []  # no image pulled, no container started or removed
+    assert manager._runtime is None
     await manager.shutdown()
 
 

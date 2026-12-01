@@ -81,7 +81,7 @@ The engine runs inside an application and does not start an HTTP service on its 
 
 ## Local setup
 
-You need Python 3.12+, [uv](https://docs.astral.sh/uv/), and Docker Compose. From the repository root:
+You need Python 3.12+, [uv](https://docs.astral.sh/uv/), and [rootless Docker](https://docs.docker.com/engine/security/rootless/) with the Compose plugin. Knoggin refuses to run project commands on Docker that runs as root. From the repository root:
 
 ```powershell
 Copy-Item .env.example .env
@@ -106,29 +106,27 @@ Stop Postgres with `docker compose down`. This keeps the database volume; `docke
 `docker compose up -d` also builds and starts the API on `http://127.0.0.1:8000`, after Postgres is healthy. The image is a CPU build with the default embedding, reranker, and Docling models already inside, so the first start downloads nothing.
 
 - The API reads `.env` for `RUNTIME_USER_NAME` and provider keys. Compose points it at the `postgres` service and mounts the host folder named by `SETTINGS_DIR` (default `./config`), so `knoggin.yml` and project files are shared with a local run.
-- The container runs as UID 1000. If your user has a different UID, set `UID` in `.env` before building.
+- The API runs as root inside its container. Rootless Docker maps that to your own user, so files it writes to the settings folder stay yours.
 - To use a model server on your machine, such as Ollama, set its URL to `http://host.docker.internal:11434`.
 - Start only the database with `docker compose up -d postgres`.
 
 #### Workspace commands in Compose
 
-For a single-host Linux Compose setup, the API needs access to a container runtime socket before it can run agent commands in project workspaces. Opt in with `docker-compose.sandbox.yml`; the regular Compose setup does not mount the socket. Other deployment layouts need their own runtime and project-storage wiring.
+For a single-host Linux Compose setup, the API needs your rootless Docker socket before it can run agent commands in project workspaces. Opt in with `docker-compose.sandbox.yml`; the regular Compose setup does not mount the socket. Other deployment layouts need their own runtime and project-storage wiring.
 
-Set these values in `.env` before starting the sandbox override:
+The override mounts `$XDG_RUNTIME_DIR/docker.sock`, so start it from your login shell. Set one value in `.env` first:
 
 ```dotenv
-CONTAINER_RUNTIME_SOCKET=/var/run/docker.sock
-CONTAINER_RUNTIME_GID=999
 KNOGGIN_HOST_LIBRARY_ROOT=/absolute/path/to/config/data/projects
 ```
 
-Use the actual socket path and its numeric group ID (`stat -c %g /var/run/docker.sock` on the Linux host). Set `KNOGGIN_HOST_LIBRARY_ROOT` to the **host** path of `developer_settings.documents.project_library_root` under your `SETTINGS_DIR`; the default project library is `data/projects`. The path must be absolute and must point to the same files the API sees through its settings mount. If `container_runtime.socket` is explicitly set in `knoggin.yml`, use `/var/run/docker.sock`, the socket's path inside the API container. For a rootless runtime, set `UID` to the host socket owner's UID as well.
+Set `KNOGGIN_HOST_LIBRARY_ROOT` to the **host** path of `developer_settings.documents.project_library_root` under your `SETTINGS_DIR`; the default project library is `data/projects`. The path must be absolute and must point to the same files the API sees through its settings mount. If `container_runtime.socket` is explicitly set in `knoggin.yml`, use `/var/run/docker.sock`, the socket's path inside the API container.
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
 ```
 
-The socket gives the API process control over the host container runtime. Only use the override where that access is intended. Project command containers still start with networking disabled. The override supports Linux Unix sockets; other host runtimes need a different connection setup.
+The socket gives the API process control over your rootless Docker, which has your user's rights on the machine and no more. Project command containers still start with networking disabled. The override supports Linux Unix sockets; other host runtimes need a different connection setup.
 
 The agent can ask to install an exact-version Python package such as `duckdb==2.0.0`. Approval creates a temporary networked container that reaches PyPI and mounts only the project's sandbox home and temporary folders; it cannot read project workspaces. The package is saved under `/home/sandbox/python` in the project directory and stays available to later offline project commands after a container rebuild. Denying or ignoring the question leaves networking off. This first install tool does not install operating-system packages or arbitrary CLI programs.
 

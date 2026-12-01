@@ -1,5 +1,4 @@
 import asyncio
-import os
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -163,7 +162,7 @@ async def test_old_home_volume_migrates_into_project_storage(tmp_path):
             f"knoggin-migration-setup-{uuid4().hex}",
             {
                 "Image": manager.command_settings.default_image,
-                "Cmd": ["sh", "-c", f"printf {project_id} > /old/probe && chown -R {os.getuid()}:{os.getgid()} /old"],
+                "Cmd": ["sh", "-c", f"printf {project_id} > /old/probe"],
                 "HostConfig": {"Binds": [f"{volume}:/old:rw"], "NetworkMode": "none"},
                 "Labels": labels,
             },
