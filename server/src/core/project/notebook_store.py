@@ -127,7 +127,7 @@ class ProjectNotebookStore:
                               ref.source_kind, ref.created_at::text AS recorded_at,
                               CASE WHEN ref.document_id IS NOT NULL AND
                                   (document.document_id IS NULL OR document.status = 'deleted' OR
-                                   document.current_snapshot_id IS DISTINCT FROM ref.parse_snapshot_id)
+                                   document.content_hash IS DISTINCT FROM ref.content_hash)
                               THEN true ELSE false END AS source_stale
                        FROM public.message_source_refs AS ref
                        JOIN public.messages AS message

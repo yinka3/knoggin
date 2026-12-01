@@ -499,8 +499,10 @@ TOOL_SCHEMAS = [
             "name": "list_answer_sources",
             "description": (
                 "List the sources saved with an earlier answer in this chat: documents, "
-                "web pages, and search results it cited, with short excerpts. Use when the "
-                "user asks where an answer came from or what it was based on."
+                "web pages, and search results it cited, with short excerpts. Each also "
+                "has a location_hint: where the passage was when it was read, not a "
+                "checked location; find a passage by its excerpt. Use when the user asks "
+                "where an answer came from or what it was based on."
             ),
             "parameters": {
                 "type": "object",

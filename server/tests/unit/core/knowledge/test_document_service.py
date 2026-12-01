@@ -4016,6 +4016,34 @@ async def test_read_document_reports_csv_data_rows_not_physical_file_lines(
 
 @pytest.mark.storage
 @pytest.mark.no_network
+async def test_excerpt_still_present_checks_the_current_text(document_harness):
+    service, _ = document_harness
+    uploaded = await service.add_document(
+        content=b"first line\nsecond   line\nthird", original_name="notes.txt"
+    )
+    document_id = uploaded["document_id"]
+
+    async def present(excerpt, *, document=document_id):
+        return await service.excerpt_still_present(document_id=document, excerpt=excerpt)
+
+    assert await present("first line") is None  # not indexed yet
+    await service.index_document(document_id=document_id)
+    read = await service.read_document(document_id=document_id, start_line=1, end_line=2)
+
+    assert await present(read["content"]) is True
+    assert await present("second line\nthird") is True
+    assert await present("fourth line") is False
+    assert await present("first line", document=str(UUID(int=7))) is None
+
+    table = await service.add_document(
+        content=b"name,value\nalpha,1\n", original_name="metrics.csv"
+    )
+    await service.index_document(document_id=table["document_id"])
+    assert await present("alpha,1", document=table["document_id"]) is None
+
+
+@pytest.mark.storage
+@pytest.mark.no_network
 async def test_recovery_reindexes_legacy_notebook_locator_snapshot(document_harness):
     service, postgres = document_harness
     notebook = b'{"cells":[{"cell_type":"markdown","source":["first cell"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}'

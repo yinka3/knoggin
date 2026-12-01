@@ -264,11 +264,12 @@ class ContextUpdateBuild:
                 local for local, message in self._message_by_handle.items() if message == source.message
             )
             source_kind = str(raw.get("source_kind") or "source")
-            locator = str(raw.get("locator") or "")
+            location_hint = str(raw.get("locator") or "")
             excerpt = str(raw.get("excerpt") or "").strip()
             lines.extend(
                 (
-                    f"[{handle}] owner={parent_handle} kind={source_kind} locator={locator}",
+                    f"[{handle}] owner={parent_handle} kind={source_kind} "
+                    f"location_hint={location_hint}",
                     "<source_excerpt>",
                     excerpt,
                     "</source_excerpt>",

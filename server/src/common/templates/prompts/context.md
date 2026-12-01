@@ -12,7 +12,8 @@ Markdown blocks, not extracted triples or a transcript.
   the only direct message handles.
 - ASSISTANT SOURCES are source references owned by one assistant message.
   `S1`, `S2`, ... are separate handles, and source-grounded claims must cite
-  one or more of them.
+  one or more of them. A source's excerpt is the evidence; its
+  `location_hint` only says where the excerpt was when it was read.
 - EARLIER EPISODES are background: summaries of recent chats before this
   window. Use them to judge what is recent, repeated, or already settled. They
   have no handles and cannot be cited.

@@ -47,6 +47,7 @@ from common.utils.time_utils import get_now_iso
 from core.knowledge.db.readers.document_reader import DocumentReader
 from core.knowledge.db.writers.document_writer import DocumentWriter
 from core.knowledge.documents.lines import split_lines
+from core.knowledge.documents.passages import excerpt_in_texts
 from core.knowledge.embedding_service import EmbeddingService
 from core.project.project_files import (
     CONTEXT_FILE_PATH,
@@ -1258,6 +1259,34 @@ class DocumentService:
             relative_path=relative_path,
         )
         return self._public_metadata(document)
+
+    async def excerpt_still_present(
+        self, *, document_id: str, excerpt: str
+    ) -> Optional[bool]:
+        """Whether a cited excerpt still appears in the document's current text.
+
+        None when that cannot be told: the document is not visible or not
+        indexed, or it is a CSV, whose excerpts are re-rendered rows rather
+        than the file's text.
+        """
+        try:
+            document = await self._get_visible_document(
+                document_id=document_id, relative_path=None
+            )
+            if str(document.get("extension") or "").lower() == ".csv":
+                return None
+            _, payload = await self._current_parse_snapshot(document)
+        except (FileNotFoundError, DocumentNotReadyError, ValueError, RuntimeError):
+            return None
+        pages = payload.get("pages")
+        texts = [payload["text"]]
+        if isinstance(pages, list):
+            texts.extend(
+                page["text"]
+                for page in pages
+                if isinstance(page, dict) and isinstance(page.get("text"), str)
+            )
+        return excerpt_in_texts(excerpt, texts)
 
     async def _current_parse_snapshot(self, document: Dict) -> tuple[Dict, Dict]:
         snapshot = await self._reader.fetch_current_parse_snapshot(

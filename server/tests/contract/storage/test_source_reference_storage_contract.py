@@ -277,23 +277,21 @@ async def test_writer_inserts_typed_candidates_through_scoped_assistant_message(
     assert "INSERT INTO public.message_source_refs" in query
     assert "message.role = 'assistant'" in query
     assert "document.project_id = ANY(%s)" in query
-    assert "JOIN public.document_parse_snapshots AS snapshot" in query
-    assert "snapshot.source_content_hash = %s" in query
+    # Refs name a readable document; they are not bound to a parse snapshot.
+    assert "document_parse_snapshots" not in query
     assert "document.status <> 'deleted'" not in query
     assert "ON CONFLICT (idempotency_key) DO UPDATE" in query
     assert params[1:4] == ("project-1", "session-1", 101)
     assert params[18] == SourceReferenceWriter.idempotency_key(candidate, 101)
-    assert params[-10:] == (
+    assert params[-8:] == (
         101,
         "project-1",
         "session-1",
         "ada",
         DOCUMENT_ID,
-        DOCUMENT_SNAPSHOT_ID,
         DOCUMENT_ID,
         "project-1",
         ["project-1"],
-        CONTENT_HASH,
     )
 
 
@@ -394,9 +392,6 @@ async def test_reader_marks_a_deleted_document_source_historical():
                     candidate,
                     document_status="deleted",
                     document_content_hash=candidate.content_hash,
-                    document_current_snapshot_id=candidate.parse_snapshot_id,
-                    snapshot_id=candidate.parse_snapshot_id,
-                    snapshot_content_hash=candidate.content_hash,
                 )
             ]
         ]
@@ -415,19 +410,19 @@ async def test_reader_marks_a_deleted_document_source_historical():
 
 @pytest.mark.storage
 @pytest.mark.no_network
-async def test_reader_marks_a_snapshot_hash_mismatch_unavailable():
+async def test_reader_keeps_a_source_current_when_only_its_parse_changed():
+    """A reindex of unchanged content does not make the ref stale."""
     candidate = document_candidate()
     client = RecordingPostgresClient(
         fetch_all_results=[
             [
                 persisted_row(
                     candidate,
+                    parse_snapshot_id=None,
                     document_status="indexed",
                     document_content_hash=candidate.content_hash,
-                    document_current_snapshot_id=candidate.parse_snapshot_id,
-                    snapshot_id=candidate.parse_snapshot_id,
-                    snapshot_content_hash="f" * 64,
-                )
+                ),
+                persisted_row(candidate, document_status=None, document_content_hash=None),
             ]
         ]
     )
@@ -439,7 +434,11 @@ async def test_reader_marks_a_snapshot_hash_mismatch_unavailable():
         session_id="session-1",
     )
 
-    assert references[0].source_status == "unavailable"
+    assert [reference.source_status for reference in references] == [
+        "available",
+        "unavailable",
+    ]
+    assert "document_parse_snapshots" not in client.calls[0][1]
 
 
 @pytest.mark.storage
@@ -453,9 +452,6 @@ async def test_reader_marks_a_replaced_document_version_historical():
                     candidate,
                     document_status="indexed",
                     document_content_hash="a" * 64,
-                    document_current_snapshot_id=candidate.parse_snapshot_id,
-                    snapshot_id=candidate.parse_snapshot_id,
-                    snapshot_content_hash=candidate.content_hash,
                 )
             ]
         ]
@@ -1063,6 +1059,50 @@ async def test_real_postgres_marks_replaced_document_provenance_historical(
 @pytest.mark.storage
 @pytest.mark.requires_postgres
 @pytest.mark.no_network
+async def test_real_postgres_reindexed_unchanged_document_keeps_its_refs_current(
+    real_postgres_client,
+):
+    await _seed_scope(real_postgres_client)
+    reparsed_snapshot_id = "00000000-0000-0000-0000-000000000115"
+    await _seed_parse_snapshot(
+        real_postgres_client,
+        document_id=DOCUMENT_ID,
+        snapshot_id=reparsed_snapshot_id,
+        content_hash=CONTENT_HASH,
+    )
+    pinned = document_candidate()
+    unpinned = document_candidate(parse_snapshot_id=None, tool_call_id="call-2")
+    references = await SourceReferenceWriter(
+        real_postgres_client
+    ).write_for_assistant_message(
+        101,
+        [pinned, unpinned],
+        user_name="ada",
+        project_id="project-1",
+        session_id="session-1",
+        readable_project_ids=["project-1"],
+    )
+    # A new parser version reindexes the same content.
+    await real_postgres_client.execute(
+        "UPDATE public.project_documents SET current_snapshot_id = %s "
+        "WHERE document_id = %s",
+        (reparsed_snapshot_id, DOCUMENT_ID),
+    )
+
+    sources = await SourceReferenceReader(real_postgres_client).get_message_source_refs(
+        101,
+        user_name="ada",
+        project_id="project-1",
+        session_id="session-1",
+    )
+
+    assert references[1].parse_snapshot_id is None
+    assert [source.source_status for source in sources] == ["available", "available"]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
 async def test_real_postgres_exposes_all_source_families_on_answer_and_episode(
     real_postgres_client,
 ):
@@ -1191,7 +1231,7 @@ async def test_real_postgres_enforces_source_shape_without_source_document_fk(
             VALUES (
                 '00000000-0000-0000-0000-000000000202',
                 'project-1', 'session-1', 101, 'pdf_document', %s, %s, 'project-1', %s,
-                '{"kind":"search_result"}', 'excerpt', %s,
+                '"page 2"', 'excerpt', %s,
                 'document_search', 'run-invalid', 'call-invalid', 0,
                 'invalid-shape'
             )
@@ -1211,10 +1251,30 @@ async def test_real_postgres_enforces_source_shape_without_source_document_fk(
                 '00000000-0000-0000-0000-000000000204',
                 'project-1', 'session-1', 101, 'web_search_result',
                 'https://example.com/result', %s,
-                '{"kind":"search_result","provider":"web","query":"source","rank":"1"}',
-                'excerpt', '{"title":"Result","discovery_snippet":true}',
+                '{"kind":"search_result","provider":"web","query":"source","rank":1}',
+                'excerpt', '{"title":"Result"}',
                 'web_search', 'run-invalid', 'call-invalid', 0,
-                'invalid-search-locator'
+                'invalid-search-discovery'
+            )
+            """,
+            (CONTENT_HASH,),
+        )
+
+    # A NULL in the check must fail it, not pass it.
+    with pytest.raises(CheckViolation):
+        await real_postgres_client.execute(
+            """
+            INSERT INTO public.message_source_refs (
+                source_ref_id, project_id, session_id, message_id, source_kind,
+                content_hash, locator, excerpt, metadata,
+                encounter_kind, agent_run_id, tool_call_id, result_position,
+                idempotency_key
+            ) VALUES (
+                '00000000-0000-0000-0000-000000000206',
+                'project-1', 'session-1', 101, 'web_page', %s,
+                '{"kind":"text_lines","start_line":1,"end_line":1}',
+                'excerpt', '{}', 'web_read', 'run-invalid', 'call-invalid', 0,
+                'invalid-web-page-url'
             )
             """,
             (CONTENT_HASH,),
@@ -1251,14 +1311,13 @@ async def test_real_postgres_enforces_source_shape_without_source_document_fk(
         )
         VALUES (
             '00000000-0000-0000-0000-000000000203',
-                'project-2', 'session-2', 201, 'pdf_document', %s, %s, 'project-2', %s, %s,
+                'project-2', 'session-2', 201, 'pdf_document', %s, NULL, 'project-2', %s, %s,
             'excerpt', %s, 'document_search', 'run-cross-project',
             'call-cross-project', 0, 'cross-project-document'
         )
         """,
         (
             DOCUMENT_ID,
-            DOCUMENT_SNAPSHOT_ID,
             CONTENT_HASH,
             valid_locator,
             valid_metadata,

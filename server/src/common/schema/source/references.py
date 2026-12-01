@@ -53,11 +53,15 @@ class SourceReferenceCandidate(BaseModel):
     session_id: str = Field(min_length=1)
     source_kind: SourceKind
     document_id: str | None = None
+    # Recorded when known; staleness compares content hashes, not snapshots.
     parse_snapshot_id: str | None = None
     source_project_id: str | None = None
     canonical_url: str | None = None
     source_message_id: int | None = Field(default=None, gt=0)
     content_hash: str = Field(min_length=64, max_length=64)
+    # Where the passage was when it was read: exact while content_hash still
+    # matches the source, only a hint after it changes. The excerpt is the
+    # evidence.
     locator: SourceLocator
     excerpt: str = Field(min_length=1)
     metadata: dict[str, Any] = Field(default_factory=FrozenDict)
@@ -120,8 +124,6 @@ class SourceReferenceCandidate(BaseModel):
         if self.source_kind in document_kinds:
             if not self.document_id:
                 raise ValueError("document sources require document_id")
-            if not self.parse_snapshot_id:
-                raise ValueError("document sources require parse_snapshot_id")
             if not self.source_project_id:
                 raise ValueError("document sources require source_project_id")
             if self.canonical_url is not None or self.source_message_id is not None:

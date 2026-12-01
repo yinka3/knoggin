@@ -342,9 +342,9 @@ def test_layout_locators_reject_invalid_geometry_and_partial_text_spans():
 
 @pytest.mark.unit
 @pytest.mark.no_network
-def test_document_sources_require_snapshot_and_locator_matching_their_kind():
-    with pytest.raises(ValidationError, match="require parse_snapshot_id"):
-        SourceReferenceCandidate.model_validate(_candidate(parse_snapshot_id=None))
+def test_document_sources_need_no_snapshot_but_a_locator_matching_their_kind():
+    unpinned = SourceReferenceCandidate.model_validate(_candidate(parse_snapshot_id=None))
+    assert unpinned.parse_snapshot_id is None
     with pytest.raises(ValidationError, match="layout-region locator"):
         SourceReferenceCandidate.model_validate(
             _candidate(locator={"kind": "pdf_page", "page": 2})

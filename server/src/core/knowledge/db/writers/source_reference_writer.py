@@ -39,9 +39,10 @@ class SourceReferenceWriter:
 
         The insert joins the canonical message and session so a caller cannot
         attach references to another user's scope or a non-assistant message.
-        It also binds each document reference to its retained parse snapshot
-        within the readable scope. A later reindex or tombstone therefore
-        cannot reinterpret the evidence gathered for this answer.
+        A document reference must name a document in the readable scope, even
+        one deleted since it was read. It is not bound to the document's
+        current content: the reader compares content hashes to tell whether
+        the source changed after this answer read it.
         """
 
         if not candidates:
@@ -192,13 +193,9 @@ class SourceReferenceWriter:
               OR EXISTS (
                   SELECT 1
                   FROM public.project_documents AS document
-                  JOIN public.document_parse_snapshots AS snapshot
-                    ON snapshot.snapshot_id = %s
-                   AND snapshot.document_id = document.document_id
                   WHERE document.document_id = %s
                     AND document.project_id = %s
                     AND document.project_id = ANY(%s)
-                    AND snapshot.source_content_hash = %s
               )
           )
         ON CONFLICT (idempotency_key) DO UPDATE
@@ -263,11 +260,9 @@ class SourceReferenceWriter:
             session_id,
             user_name,
             candidate.document_id,
-            candidate.parse_snapshot_id,
             candidate.document_id,
             candidate.source_project_id,
             list(readable_project_ids),
-            candidate.content_hash,
         )
 
     @staticmethod
