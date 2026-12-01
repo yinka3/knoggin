@@ -26,6 +26,7 @@ class BookmarkCursor:
                 summary,
                 created_at,
                 updated_at,
+                source_ref_id,
             ) = params
             if any(
                 row["project_id"] == project_id and row["url"] == url
@@ -41,6 +42,7 @@ class BookmarkCursor:
                 "summary": summary,
                 "created_at": created_at,
                 "updated_at": updated_at,
+                "source_ref_id": source_ref_id,
             }
             self._store.rows.append(row)
             self._result = deepcopy(row)

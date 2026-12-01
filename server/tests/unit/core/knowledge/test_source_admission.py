@@ -56,10 +56,12 @@ async def test_assistant_source_promotion_is_explicit_and_bookmark_only():
     result = await service.promote_source(candidate)
 
     assert result == {"link_id": "link-1"}
+    # An unsaved candidate has no source ref to record as the link's origin.
     service.save_web_link.assert_awaited_once_with(
         url="https://example.com/article",
         title="Article",
         summary=None,
+        source_ref_id=None,
     )
 
 
