@@ -456,6 +456,8 @@ class AgentRun:
     seen_episode_ids: Set[str] = field(default_factory=set)
     last_error: Optional[str] = None
     tool_call_counts: Dict[str, int] = field(default_factory=dict)
+    # An approved command with network access ran; its output may quote the web.
+    ran_network_command: bool = False
     short_uuid_references: Dict[str, str] = field(default_factory=dict)
     source_candidates: List[SourceReferenceCandidate] = field(default_factory=list)
     usage: StreamUsage = field(default_factory=_empty_usage)
@@ -914,8 +916,11 @@ class AgentRun:
 
     @property
     def read_web(self) -> bool:
-        """Whether this run has called a tool that returns web content."""
-        return any(self.tool_call_counts.get(name) for name in WEB_CONTENT_TOOL_NAMES)
+        """Whether this run has called a tool that returns web content, or
+        ran an approved command with network access."""
+        return self.ran_network_command or any(
+            self.tool_call_counts.get(name) for name in WEB_CONTENT_TOOL_NAMES
+        )
 
     def forget_tool_call(self, tool_name: str, args: Dict) -> None:
         """Let a retryable failure be retried with the same arguments.

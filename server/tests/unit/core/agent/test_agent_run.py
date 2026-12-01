@@ -868,3 +868,17 @@ def test_chat_summary_comes_before_recent_turns_in_the_prompt():
 
     assert message.index("- Ada chose SQLite.") < message.index("And now?")
     assert "Earlier in this chat" not in build_user_message(make_run())
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_web_tool_or_an_approved_network_command_counts_as_reading_the_web():
+    run = make_run()
+    assert run.read_web is False
+
+    run.ran_network_command = True
+    assert run.read_web is True
+
+    other = make_run()
+    other.tool_call_counts["read_web_page"] = 1
+    assert other.read_web is True

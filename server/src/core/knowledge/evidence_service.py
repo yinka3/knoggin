@@ -385,7 +385,7 @@ class EvidenceService:
                 EvidenceNode(
                     pointer=revision,
                     label=(
-                        "Written by you in Context revision "
+                        "Written by the user in Context revision "
                         f"{row['written_revision_number']}"
                     ),
                     timestamp_ms=row.get("written_at_ms"),

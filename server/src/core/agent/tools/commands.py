@@ -163,6 +163,11 @@ class WorkspaceCommandTools:
         )
         if choice != "approve":
             return {"command": name, "approved": False}
+        # From here the run may hold network content: files it writes count
+        # as derived from the web, as after read_web_page.
+        run = getattr(self, "agent_run", None)
+        if run is not None:
+            run.ran_network_command = True
         # Only the command moves to the background; the approval needs the run.
         result = await finish_or_hand_off(
             self.sandbox.run_approved(

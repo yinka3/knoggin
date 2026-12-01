@@ -57,7 +57,7 @@ async def test_a_hand_written_block_points_at_the_edit_that_introduced_it(
 
     revisions = [node for node in written.nodes if node.pointer.kind == "context_revision"]
     assert [node.pointer.identifier for node in revisions] == [str(edit)]
-    assert revisions[0].label == "Written by you in Context revision 1"
+    assert revisions[0].label == "Written by the user in Context revision 1"
     assert revisions[0].timestamp_ms > 0
     assert [(edge.source.identifier, edge.target.identifier) for edge in written.edges] == [
         (str(edit), str(human))

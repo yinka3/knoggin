@@ -242,7 +242,7 @@ async def test_a_hand_written_block_is_supported_by_the_edit_that_wrote_it():
 
     revision = next(node for node in bundle.nodes if node.pointer.kind == "context_revision")
     assert revision.pointer.identifier == str(revision_id)
-    assert revision.label == "Written by you in Context revision 4"
+    assert revision.label == "Written by the user in Context revision 4"
     assert revision.timestamp_ms == 1_700_000_000_000
     [edge] = bundle.edges
     assert (edge.source.kind, edge.target.kind, edge.relation) == (

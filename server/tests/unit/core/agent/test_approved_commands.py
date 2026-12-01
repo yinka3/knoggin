@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from common.schema.agent.tool_contracts import (
@@ -103,6 +105,7 @@ def test_arguments_fill_whole_argv_elements_only():
 async def test_a_command_runs_only_after_approval():
     sandbox = RecordingSandbox()
     tools = _tools(sandbox)
+    tools.agent_run = SimpleNamespace(ran_network_command=False)
 
     asked, denied = await _answer(
         lambda: tools.run_approved_command("pip_install", {"package": "colorama==0.4.6"}), "deny",
@@ -111,11 +114,15 @@ async def test_a_command_runs_only_after_approval():
     assert "WITH network" in asked["question"] and asked["default"] == "deny"
     assert denied == {"command": "pip_install", "approved": False}
     assert sandbox.calls == []
+    # A denied command fetched nothing, so the run has not read the web.
+    assert tools.agent_run.ran_network_command is False
 
     _asked, approved = await _answer(
         lambda: tools.run_approved_command("pip_install", {"package": "colorama==0.4.6"}), "approve",
     )
     assert approved["approved"] is True and approved["exit_code"] == 0
+    # Files the run writes from here on count as derived from the web.
+    assert tools.agent_run.ran_network_command is True
     # Its output is a source, marked as coming from a command with network.
     source = approved["source_context"]
     assert source["source_kind"] == "command_output"
