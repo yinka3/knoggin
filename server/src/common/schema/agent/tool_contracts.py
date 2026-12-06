@@ -3,6 +3,8 @@
 import math
 import re
 
+from common.schema.agent.brain import QUESTION_TYPES
+
 _OPTIONAL_TITLE = {"type": "string", "maxLength": 200}
 _BLOCK_CONTENT = {"type": "string", "minLength": 1, "maxLength": 20_000}
 # Mirrors common.schema.artifacts; without these shapes models guessed
@@ -1241,6 +1243,26 @@ TOOL_SCHEMAS = [
                     "content": {
                         "type": "string",
                         "description": "The final markdown response.",
+                    },
+                    "cited_references": {
+                        "type": "array",
+                        "maxItems": 30,
+                        "items": {"type": "string", "minLength": 1},
+                        "description": (
+                            "Notebook handles (such as D2, WR1, M3) of the evidence "
+                            "this answer relies on. Leave out what you looked at but "
+                            "did not use."
+                        ),
+                    },
+                    "question_type": {
+                        "type": "string",
+                        "enum": list(QUESTION_TYPES),
+                        "description": (
+                            "What the question was mainly about: past_conversations, "
+                            "project_files (documents, notes, code), people_and_things, "
+                            "web, advice (reasoning or planning with little lookup), "
+                            "or other."
+                        ),
                     },
                     "artifact": {
                         "type": "object",

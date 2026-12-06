@@ -91,6 +91,7 @@ class SourceReferenceReader:
                 ref.result_position,
                 ref.idempotency_key,
                 ref.created_at,
+                ref.cited,
                 document.status AS document_status,
                 document.content_hash AS document_content_hash
             FROM public.message_source_refs AS ref
@@ -284,6 +285,7 @@ class SourceReferenceReader:
             source_message_id=reference.source_message_id,
             source_status=source_status,
             contributing_message_id=reference.message_id,
+            cited=reference.cited,
         )
 
     @staticmethod

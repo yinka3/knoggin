@@ -108,3 +108,18 @@ async def test_without_a_document_service_changed_sources_are_not_rechecked():
 
     assert result["sources"][0]["document"] == "document doc"
     assert "passage_still_present" not in result["sources"][0]
+
+
+@pytest.mark.no_network
+async def test_sources_the_answer_relied_on_are_marked():
+    history = [{"message_id": 12, "role": "assistant", "content": "Answer."}]
+    cited = _source(source_kind="web_page", canonical_url="https://example.com/a")
+    tools = Harness(history, {12: [
+        cited.model_copy(update={"cited": True}),
+        _source(source_kind="web_page", canonical_url="https://example.com/b"),
+    ]})
+
+    result = await tools.list_answer_sources()
+
+    assert [source.get("used_in_answer") for source in result["sources"]] == [True, None]
+    assert "used_in_answer" in result["about_sources"]

@@ -173,11 +173,12 @@ class SourceReferenceWriter:
             tool_call_id,
             result_position,
             idempotency_key,
-            created_at
+            created_at,
+            cited
         )
         SELECT
             %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb,
-            %s, %s, %s, %s, %s, clock_timestamp()
+            %s, %s, %s, %s, %s, clock_timestamp(), %s
         FROM public.messages AS message
         JOIN public.sessions AS session
           ON session.session_id = message.session_id
@@ -220,7 +221,8 @@ class SourceReferenceWriter:
             tool_call_id,
             result_position,
             idempotency_key,
-            created_at
+            created_at,
+            cited
         """
 
     @staticmethod
@@ -255,6 +257,7 @@ class SourceReferenceWriter:
             candidate.tool_call_id,
             candidate.result_position,
             idempotency_key,
+            candidate.cited,
             message_id,
             project_id,
             session_id,

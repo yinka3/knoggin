@@ -14,7 +14,8 @@ _ABOUT_SOURCES = (
     "find the passage by its excerpt. A historical source changed or was "
     "deleted after the answer used it: re-check it before relying on it. For a "
     "changed document, passage_still_present says whether the excerpt is still "
-    "in its current text."
+    "in its current text. used_in_answer marks the sources the answer said it "
+    "relied on; the others were consulted but not relied on."
 )
 
 
@@ -51,6 +52,8 @@ class AnswerSourceTools:
                     mode="json", exclude_none=True
                 ),
             }
+            if source.cited:
+                item["used_in_answer"] = True
             if source.canonical_url:
                 item["url"] = source.canonical_url
             if source.document_id:

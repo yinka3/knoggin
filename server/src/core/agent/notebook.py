@@ -57,6 +57,10 @@ class NotebookApplyResult:
     references: tuple[str, ...] = ()
     accepted: bool = True
     reason: str | None = None
+    # For tools whose result items are sources: the reference each item
+    # (by its position in the result) became. Lets a citation of a reference
+    # be traced back to the exact source.
+    positions: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -730,6 +734,7 @@ class RunNotebook:
             return NotebookApplyResult(False)
 
         references: list[str] = []
+        positions: list[tuple[int, str]] = []
         if tool_name == "search_knowledge_entities":
             for item in data if isinstance(data, list) else []:
                 if isinstance(item, dict):
@@ -837,12 +842,14 @@ class RunNotebook:
             "search_project_documents",
             "read_project_document",
         }:
-            for item in data if isinstance(data, list) else []:
+            for position, item in enumerate(data if isinstance(data, list) else []):
                 if isinstance(item, dict) and item.get("document_id") is not None:
-                    references.append(self._add_document(item))
+                    ref = self._add_document(item)
+                    references.append(ref)
+                    positions.append((position, ref))
         elif tool_name in {"search_web", "search_news"}:
             section = "web_discoveries"
-            for item in data if isinstance(data, list) else []:
+            for position, item in enumerate(data if isinstance(data, list) else []):
                 if isinstance(item, dict):
                     item = dict(item)
                     item.setdefault(
@@ -854,6 +861,7 @@ class RunNotebook:
                     ref = self._add_source(section, item)
                     if ref:
                         references.append(ref)
+                        positions.append((position, ref))
                         self._add_system_hint(
                             "read_web_page",
                             {"url": item.get("url")},
@@ -861,13 +869,14 @@ class RunNotebook:
                             [ref],
                         )
         elif tool_name == "read_web_page":
-            for item in data if isinstance(data, list) else []:
+            for position, item in enumerate(data if isinstance(data, list) else []):
                 if isinstance(item, dict):
                     item = dict(item)
                     item.setdefault("source_kind", "web_page")
                     ref = self._add_source("web_reads", item)
                     if ref:
                         references.append(ref)
+                        positions.append((position, ref))
         elif tool_name == "load_project_topic_context":
             for topic_data in data.values() if isinstance(data, dict) else []:
                 if not isinstance(topic_data, dict):
@@ -900,7 +909,9 @@ class RunNotebook:
                 (str(tool_name), self._last_applied_references)
             )
             self._contribution_history = self._contribution_history[-8:]
-        return NotebookApplyResult(bool(references), self._last_applied_references)
+        return NotebookApplyResult(
+            bool(references), self._last_applied_references, positions=tuple(positions)
+        )
 
     def _adopt_from(self, candidate: "RunNotebook") -> None:
         """Adopt candidate state while retaining this notebook's policy hooks."""
@@ -933,7 +944,9 @@ class RunNotebook:
         applied = candidate._apply_unchecked(tool_name, result)
         if candidate._fits_capacity():
             applied = NotebookApplyResult(
-                before != candidate.fingerprint(), applied.references
+                before != candidate.fingerprint(),
+                applied.references,
+                positions=applied.positions,
             )
             self._adopt_from(candidate)
             return applied
@@ -953,6 +966,7 @@ class RunNotebook:
                     retried.references,
                     True,
                     f"rolled_over:{rollover.generation}",
+                    positions=retried.positions,
                 )
                 self._adopt_from(rolled)
                 return applied
@@ -1014,6 +1028,15 @@ class RunNotebook:
             and reference in self._records[section]
             or reference in self._entity_pages
         )
+
+    def resolve_reference(self, reference: str) -> str | None:
+        """The notebook reference a shown handle (D2, WR1) or reference names.
+
+        None when it names nothing this notebook holds.
+        """
+
+        internal = self._record_reference(reference)
+        return internal if self._known_reference(internal) else None
 
     def validates_research_reference(self, reference: str) -> bool:
         """Accept admitted evidence references but reject discovery-only snippets.

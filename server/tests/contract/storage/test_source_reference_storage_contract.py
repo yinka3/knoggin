@@ -1136,6 +1136,7 @@ async def test_real_postgres_stores_workspace_file_and_command_output_sources(
         "agent_run_id": "run-1",
         "tool_call_id": "call-command",
         "result_position": 0,
+        "cited": True,
     })
     await SourceReferenceWriter(real_postgres_client).write_for_assistant_message(
         101,
@@ -1162,6 +1163,8 @@ async def test_real_postgres_stores_workspace_file_and_command_output_sources(
         ("text_document", "historical"),
         ("command_output", "available"),
     ]
+    # Whether the answer relied on a source survives the round trip.
+    assert [source.cited for source in sources] == [False, True]
 
     with pytest.raises(CheckViolation):
         await real_postgres_client.execute(

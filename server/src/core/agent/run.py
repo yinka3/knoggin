@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple, cast
 from uuid import uuid4
 
+from common.schema.agent.brain import QUESTION_TYPES
 from common.schema.agent.identity import AgentConfig
 from common.schema.agent.research import (
     DEFAULT_RESEARCH_PROFILES,
@@ -395,6 +396,18 @@ class AgentRunLimits:
         return default
 
 
+@dataclass(frozen=True, slots=True)
+class AdmittedCall:
+    """One tool call whose result entered the notebook, for outcome tracking."""
+
+    tool_name: str
+    call_id: str
+    args: Dict[str, Any]
+    references: Tuple[str, ...]
+    # (result position, notebook reference) for results that are sources.
+    positions: Tuple[Tuple[int, str], ...] = ()
+
+
 @dataclass(slots=True)
 class AgentRun:
     """Mutable aggregate that owns all ephemeral state for one agent run."""
@@ -460,6 +473,18 @@ class AgentRun:
     ran_network_command: bool = False
     short_uuid_references: Dict[str, str] = field(default_factory=dict)
     source_candidates: List[SourceReferenceCandidate] = field(default_factory=list)
+    # What the run used: every admitted call, the notebook references the
+    # answer cited, and the kind of question the answer said it was.
+    admitted_calls: List[AdmittedCall] = field(default_factory=list)
+    cited_references: Tuple[str, ...] = ()
+    question_type: Optional[str] = None
+    # The agent's active vocabulary, loaded at the first search (None until
+    # then), and which learned rewordings each search applied: first as
+    # (tool, query, item key) from the tool, then as (call id, item key) once
+    # the call is admitted.
+    brain_vocabulary: Optional[Tuple[Dict[str, Any], ...]] = None
+    pending_vocabulary: List[Tuple[str, str, str]] = field(default_factory=list)
+    vocabulary_applied: List[Tuple[str, str]] = field(default_factory=list)
     usage: StreamUsage = field(default_factory=_empty_usage)
     final_content: Optional[str] = None
     sealed: bool = False
@@ -968,6 +993,94 @@ class AgentRun:
         self._require_active()
         for candidate in candidates:
             self.record_source(candidate)
+
+    def note_admitted_call(
+        self, tool_name: str, call_id: str, args: Dict, admission: NotebookApplyResult
+    ) -> None:
+        """Remember which notebook references one admitted call produced."""
+
+        self._require_active()
+        query = args.get("query") if isinstance(args, dict) else None
+        still_pending = []
+        for pending in self.pending_vocabulary:
+            if pending[0] == tool_name and pending[1] == query:
+                self.vocabulary_applied.append((call_id, pending[2]))
+            else:
+                still_pending.append(pending)
+        self.pending_vocabulary = still_pending
+        self.admitted_calls.append(
+            AdmittedCall(
+                tool_name=tool_name,
+                call_id=call_id,
+                args=deepcopy(args) if isinstance(args, dict) else {},
+                references=tuple(admission.references),
+                positions=tuple(admission.positions),
+            )
+        )
+
+    def note_answer_citations(
+        self, cited: object, coverage: object, question_type: object
+    ) -> None:
+        """Keep what the submitted answer said it relied on.
+
+        Handles the model shows (D2, WR1) resolve to notebook references; ones
+        that name nothing in the notebook are dropped rather than failing the
+        answer. Research coverage references count as cited too.
+        """
+
+        self._require_active()
+        handles = [item for item in cited if isinstance(item, str)] if isinstance(
+            cited, list
+        ) else []
+        if isinstance(coverage, list):
+            for entry in coverage:
+                if isinstance(entry, dict) and isinstance(
+                    entry.get("supporting_references"), list
+                ):
+                    handles.extend(
+                        item for item in entry["supporting_references"]
+                        if isinstance(item, str)
+                    )
+        resolved = (self.notebook.resolve_reference(handle) for handle in handles)
+        self.cited_references = tuple(
+            dict.fromkeys(reference for reference in resolved if reference)
+        )
+        self.question_type = (
+            question_type if question_type in QUESTION_TYPES else "other"
+        )
+
+    def cited_call_ids(self) -> Set[str]:
+        """Calls with at least one result the answer cited."""
+
+        cited = set(self.cited_references)
+        return {
+            call.call_id for call in self.admitted_calls if cited & set(call.references)
+        }
+
+    def sources_with_citations(self) -> List[SourceReferenceCandidate]:
+        """The consulted sources, each marked cited when the answer relied on it.
+
+        A source whose result position maps to a notebook reference is cited
+        exactly when that reference was. A call recorded as one entry (an
+        action) is cited as a whole.
+        """
+
+        cited = set(self.cited_references)
+        by_call = {call.call_id: call for call in self.admitted_calls}
+        marked = []
+        for candidate in self.source_candidates:
+            call = by_call.get(candidate.tool_call_id or "")
+            if call is None:
+                is_cited = False
+            elif call.positions:
+                reference = dict(call.positions).get(candidate.result_position)
+                is_cited = reference in cited
+            else:
+                is_cited = bool(cited & set(call.references))
+            marked.append(
+                candidate.model_copy(update={"cited": True}) if is_cited else candidate
+            )
+        return marked
 
     def accumulate_tool_result(
         self, tool_name: str, result: Dict

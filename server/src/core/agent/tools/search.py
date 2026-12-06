@@ -987,8 +987,12 @@ class DocumentSearchTools:
                     f"Document '{document_name}' not found.",
                 )
 
+        expand = getattr(self, "_expanded_query", None)
+        search_query = (
+            await expand("search_project_documents", query) if expand else query
+        )
         results = await self.document_service.search(
-            query,
+            search_query,
             n_results=limit,
             document_filter=document_filter,
             relative_path=relative_path,

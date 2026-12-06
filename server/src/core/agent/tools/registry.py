@@ -9,6 +9,7 @@ from common.schema.agent.tool_contracts import (
     TOOL_SCHEMAS,
     get_schema_capability,
 )
+from core.agent.tools.brain_vocabulary import BrainVocabularyTools
 from core.agent.tools.commands import WorkspaceCommandTools
 from core.agent.tools.findings import ResearchFindingTools
 from core.agent.tools.health import HealthTools
@@ -688,6 +689,7 @@ class Tools(
     BackgroundTaskTools,
     ResearchFindingTools,
     AnswerSourceTools,
+    BrainVocabularyTools,
 ):
     def __init__(
         self,
@@ -749,7 +751,9 @@ class Tools(
     # project-scoped KnowledgeRetrieval service.
     async def search_knowledge_messages(self, query: str, limit: int = None):
         return await self.knowledge_retrieval.search_messages(
-            query, session_id=self.session_id, limit=limit
+            await self._expanded_query("search_knowledge_messages", query),
+            session_id=self.session_id,
+            limit=limit,
         )
 
     async def search_knowledge_entities(self, query: str, limit: int = None):
@@ -777,9 +781,11 @@ class Tools(
         offset: int = 0,
         limit: Optional[int] = None,
     ):
+        # A learned rewording goes first: only the first few alternates run.
+        learned = await self._reworded_queries("search_episodes", query)
         return await self.knowledge_retrieval.episode_check(
             query,
-            alternate_queries=alternate_queries,
+            alternate_queries=[*learned, *(alternate_queries or [])] or None,
             offset=offset,
             limit=limit,
             session_id=self.session_id,

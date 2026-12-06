@@ -75,6 +75,9 @@ class SourceReferenceCandidate(BaseModel):
     agent_run_id: str = Field(min_length=1)
     tool_call_id: str | None = None
     result_position: int = Field(ge=0)
+    # The answer named this source as evidence it relied on, not only one it
+    # consulted.
+    cited: bool = False
 
     @field_validator(
         "project_id",
@@ -309,5 +312,6 @@ class SourceConsulted(BaseModel):
     source_message_id: int | None = Field(default=None, gt=0)
     source_status: SourceStatus
     contributing_message_id: int = Field(gt=0)
+    cited: bool = False
 
 

@@ -882,3 +882,98 @@ def test_a_web_tool_or_an_approved_network_command_counts_as_reading_the_web():
     other = make_run()
     other.tool_call_counts["read_web_page"] = 1
     assert other.read_web is True
+
+
+def _document_candidate(call_id, position, document_id):
+    from common.schema.source.references import SourceReferenceCandidate
+
+    return SourceReferenceCandidate.model_validate({
+        "project_id": "project-1", "session_id": "session-1",
+        "source_kind": "text_document", "document_id": document_id,
+        "source_project_id": "project-1", "content_hash": "a" * 64,
+        "locator": {"kind": "text_lines", "start_line": 1, "end_line": 1},
+        "excerpt": f"text of {document_id}",
+        "metadata": {"document_name": f"{document_id}.md"},
+        "encounter_kind": "document_search", "agent_run_id": "run-1",
+        "tool_call_id": call_id, "result_position": position,
+    })
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_an_answer_cites_exactly_the_sources_behind_its_handles():
+    run = make_run()
+    result = {"data": [
+        {"document_id": "doc-a", "content": "Alpha passage.", "document_name": "a.md"},
+        {"document_id": "doc-b", "content": "Beta passage.", "document_name": "b.md"},
+    ]}
+    admission = run.accumulate_tool_result("search_project_documents", result)
+    assert [position for position, _ in admission.positions] == [0, 1]
+    run.note_admitted_call("search_project_documents", "call-1", {"query": "x"}, admission)
+    run.record_sources([
+        _document_candidate("call-1", 0, "doc-a"),
+        _document_candidate("call-1", 1, "doc-b"),
+        _document_candidate("call-unknown", 0, "doc-c"),
+    ])
+    cited_reference = dict(admission.positions)[1]
+
+    run.note_answer_citations([cited_reference, "Z99"], None, "project_files")
+
+    assert run.cited_references == (cited_reference,)  # unknown handles are dropped
+    assert run.question_type == "project_files"
+    assert run.cited_call_ids() == {"call-1"}
+    assert [source.cited for source in run.sources_with_citations()] == [False, True, False]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_research_coverage_counts_as_cited_and_a_bad_question_type_is_other():
+    run = make_run()
+    admission = run.accumulate_tool_result(
+        "search_project_documents",
+        {"data": [{"document_id": "doc-a", "content": "Alpha.", "document_name": "a.md"}]},
+    )
+    reference = admission.references[0]
+
+    run.note_answer_citations(
+        "not a list",
+        [{"subquestion": "q", "supporting_references": [reference]}, "junk"],
+        "astrology",
+    )
+
+    assert run.cited_references == (reference,)
+    assert run.question_type == "other"
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_call_without_item_positions_is_cited_as_a_whole():
+    from core.agent.notebook import NotebookApplyResult
+
+    run = make_run()
+    run.note_admitted_call(
+        "grep_project_files", "call-1", {}, NotebookApplyResult(True, ("action:1",))
+    )
+    run.record_sources([_document_candidate("call-1", 0, "doc-a")])
+    run.cited_references = ("action:1",)
+
+    assert [source.cited for source in run.sources_with_citations()] == [True]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_search_s_learned_rewording_is_tied_to_its_call_when_admitted():
+    from core.agent.notebook import NotebookApplyResult
+
+    run = make_run()
+    run.pending_vocabulary = [
+        ("search_episodes", "the DB", "db -> postgres"),
+        ("search_episodes", "other query", "x -> y"),
+    ]
+
+    run.note_admitted_call(
+        "search_episodes", "call-1", {"query": "the DB"}, NotebookApplyResult(False)
+    )
+
+    assert run.vocabulary_applied == [("call-1", "db -> postgres")]
+    assert run.pending_vocabulary == [("search_episodes", "other query", "x -> y")]

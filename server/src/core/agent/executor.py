@@ -38,6 +38,8 @@ from common.utils.diagnostic_context import diagnostic_scope
 from common.utils.events import emit
 from common.utils.json_utils import safe_json_loads
 from common.utils.time_utils import get_now
+from core.agent.brain_outcomes import derive_outcome
+from core.agent.brain_store import BrainStore
 from core.agent.formatters import (
     format_document_focus_context,
     format_documents_context,
@@ -485,6 +487,11 @@ class AgentExecutor:
                                 step_failed = True
                                 break
 
+                        self.ctx.note_answer_citations(
+                            submit.args.get("cited_references"),
+                            coverage,
+                            submit.args.get("question_type"),
+                        )
                         if phase is not _AgentPhase.SYNTHESIZE and (
                             self.ctx.new_evidence_gathered
                             or self.ctx.has_completed_deep_research_gap_review()
@@ -632,10 +639,11 @@ class AgentExecutor:
         response = self._wrap_final_response(
             content=content,
             usage=dict(self.ctx.usage),
-            sources_consulted=list(self.ctx.source_candidates),
+            sources_consulted=self.ctx.sources_with_citations(),
             artifact=artifact.model_dump(mode="json") if artifact is not None else None,
         )
         await self._finalize_successfully(content)
+        await self._record_brain_outcome()
         return response
 
     def _tool_schemas_for_phase(self, phase: _AgentPhase) -> list[dict]:
@@ -1215,6 +1223,7 @@ class AgentExecutor:
                     }
                     continue
 
+                self.ctx.note_admitted_call(call.name, call.call_id, call.args, admission)
                 self.ctx.record_sources(
                     capture_tool_source_candidates(self.ctx, call, result)
                 )
@@ -1333,6 +1342,7 @@ class AgentExecutor:
                         },
                     }
                     continue
+                self.ctx.note_admitted_call(call.name, call.call_id, call.args, admission)
                 self.ctx.record_sources(
                     capture_tool_source_candidates(self.ctx, call, outcome)
                 )
@@ -1507,6 +1517,21 @@ class AgentExecutor:
                 "AgentExecutor: failed to record successful turn for {}",
                 self.ctx.agent.config.id,
             )
+
+    async def _record_brain_outcome(self) -> None:
+        """Teach the agent's Brain from this answered run. Never fails the run."""
+
+        postgres = getattr(self.tools, "postgres", None)
+        agent_id = str(getattr(self.ctx.agent.config, "id", "") or "")
+        if postgres is None or not agent_id:
+            return
+        try:
+            outcome = derive_outcome(self.ctx)
+            await BrainStore(
+                postgres, user_name=self.ctx.user_name, agent_id=agent_id
+            ).record(outcome, project_id=self.ctx.project_id)
+        except Exception:
+            logger.exception("AgentExecutor: could not record the run in the Brain")
 
     async def _fallback(self) -> Dict:
         """Unified fallback when agent exhausts attempts."""
