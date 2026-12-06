@@ -12,6 +12,10 @@ from loguru import logger
 from common.exceptions import IdempotencyConflictError
 from common.scoping import require_scope_value
 from common.utils.time_utils import get_now_ms
+from core.agent.brain_store import (
+    forget_messages_in_brain,
+    mark_messages_changed_in_brain,
+)
 from core.knowledge.db.writers.message_writer import MessageWriter
 from infrastructure.postgres_client import PostgresClient
 
@@ -149,6 +153,10 @@ class MessageLifecycleWriter:
                     WHERE project_id = %s AND user_message_id = ANY(%s)
                     """,
                     (project_id, forgotten),
+                )
+                # What the agent learned only from these messages goes too.
+                await forget_messages_in_brain(
+                    cur, project_id=project_id, message_ids=forgotten
                 )
             await cur.execute(
                 """UPDATE project_forget_records
@@ -784,6 +792,9 @@ class MessageLifecycleWriter:
                     now_ms,
                 ),
             )
+            await mark_messages_changed_in_brain(
+                cur, project_id=project_id, message_ids=[message_id]
+            )
         return revision
 
     async def select_user_message_revision(
@@ -845,6 +856,9 @@ class MessageLifecycleWriter:
             updated = await cur.fetchone()
             if updated is None:
                 raise ValueError("Message revision is not selectable")
+            await mark_messages_changed_in_brain(
+                cur, project_id=project_id, message_ids=[message_id]
+            )
             return str(updated["content"])
 
     @staticmethod

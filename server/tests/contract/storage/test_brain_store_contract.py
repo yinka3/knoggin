@@ -103,3 +103,121 @@ async def test_items_belong_to_one_agent_of_its_own_user(real_postgres_client):
     assert await real_postgres_client.fetch_one(
         "SELECT count(*) AS count FROM public.brain_items"
     ) == {"count": 0}
+
+
+async def _seed_conversation(client):
+    await client.execute(
+        "INSERT INTO public.projects (project_id, user_name, name, domain_config) VALUES "
+        "('p1', 'ada', 'P1', '{}'::jsonb), ('p2', 'ada', 'P2', '{}'::jsonb)"
+    )
+    await client.execute(
+        "INSERT INTO public.sessions (session_id, user_name, project_id) VALUES "
+        "('s1', 'ada', 'p1'), ('s2', 'ada', 'p2')"
+    )
+    await client.execute(
+        "INSERT INTO public.messages (user_name, session_id, message_id, project_id, role, "
+        "content, user_msg_id) VALUES "
+        "('ada', 's1', 101, 'p1', 'user', 'the DB', NULL), "
+        "('ada', 's1', 102, 'p1', 'assistant', 'Answer', 101), "
+        "('ada', 's1', 103, 'p1', 'user', 'Postgres backup', NULL), "
+        "('ada', 's2', 201, 'p2', 'user', 'the DB again', NULL)"
+    )
+
+
+async def _supports(client):
+    rows = await client.fetch_all(
+        "SELECT ref_id FROM public.brain_item_supports ORDER BY ref_id"
+    )
+    return [row["ref_id"] for row in rows]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_forgetting_the_messages_an_item_was_learned_from_forgets_it(
+    real_postgres_client,
+):
+    from core.knowledge.db.writers.message_lifecycle_writer import (
+        MessageLifecycleWriter,
+    )
+
+    client = real_postgres_client
+    await _seed(client)
+    await _seed_conversation(client)
+    store = _store(client)
+    seen = BrainOutcome(rewordings=[Rewording("db", "postgres")])
+    await store.record(seen, project_id="p1", support_message_id=101)
+    await store.record(seen, project_id="p1", support_message_id=103)
+    # A search the learned meaning helped confirms it, and cites that run too.
+    await store.record(
+        BrainOutcome(vocabulary_results=[VocabularyResult(_DB, cited=True)]),
+        project_id="p1", support_message_id=103,
+    )
+    assert await _supports(client) == ["101", "103"]
+    assert (await _item(client, _DB))["status"] == "active"
+
+    writer = MessageLifecycleWriter(client, None)
+    await writer.forget_messages(
+        user_name="ada", project_id="p1", values=(), message_ids=(101,), block_ids=(),
+    )
+    # Still supported by another message, but its evidence changed.
+    assert await _supports(client) == ["103"]
+    assert (await _item(client, _DB))["status"] == "stale"
+    assert await store.active_vocabulary() == ()
+
+    await writer.forget_messages(
+        user_name="ada", project_id="p1", values=(), message_ids=(103,), block_ids=(),
+    )
+    assert await _item(client, _DB) is None
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_an_edited_message_makes_what_it_taught_stale(real_postgres_client):
+    from core.agent.brain_store import mark_messages_changed_in_brain
+
+    client = real_postgres_client
+    await _seed(client)
+    await _seed_conversation(client)
+    store = _store(client)
+    seen = BrainOutcome(rewordings=[Rewording("db", "postgres")])
+    await store.record(seen, project_id="p1", support_message_id=101)
+    await store.record(seen, project_id="p1", support_message_id=101)
+    assert (await _item(client, _DB))["status"] == "active"
+
+    async with client.transaction() as cursor:
+        await mark_messages_changed_in_brain(cursor, project_id="p1", message_ids=[999])
+    assert (await _item(client, _DB))["status"] == "active"  # not its message
+    async with client.transaction() as cursor:
+        await mark_messages_changed_in_brain(cursor, project_id="p1", message_ids=[101])
+    assert (await _item(client, _DB))["status"] == "stale"
+
+    # New evidence for the same meaning brings it back.
+    await store.record(seen, project_id="p1", support_message_id=103)
+    assert (await _item(client, _DB))["status"] == "active"
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_deleting_a_project_forgets_what_was_learned_only_there(real_postgres_client):
+    from core.knowledge.db.writers.project_deletion_writer import ProjectDeletionWriter
+
+    client = real_postgres_client
+    await _seed(client)
+    await _seed_conversation(client)
+    store = _store(client)
+    await store.record(
+        BrainOutcome(rewordings=[Rewording("db", "postgres")]),
+        project_id="p2", support_message_id=201,
+    )
+    use = ToolUse("web", "search_web", 1, 1)
+    await store.record(BrainOutcome(tool_uses=[use]), project_id="p1")
+    await store.record(BrainOutcome(tool_uses=[use]), project_id="p2")
+
+    assert await ProjectDeletionWriter(client).delete_project(user_name="ada", project_id="p2")
+
+    assert await _item(client, _DB) is None
+    # A track record stays, without the deleted project's label.
+    assert (await _item(client, tool_key("web", "search_web")))["learned_in"] == ["p1"]

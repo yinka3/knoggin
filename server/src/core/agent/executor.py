@@ -1529,7 +1529,11 @@ class AgentExecutor:
             outcome = derive_outcome(self.ctx)
             await BrainStore(
                 postgres, user_name=self.ctx.user_name, agent_id=agent_id
-            ).record(outcome, project_id=self.ctx.project_id)
+            ).record(
+                outcome,
+                project_id=self.ctx.project_id,
+                support_message_id=self.ctx.user_message_id,
+            )
         except Exception:
             logger.exception("AgentExecutor: could not record the run in the Brain")
 

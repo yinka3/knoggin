@@ -478,6 +478,9 @@ class AgentRun:
     admitted_calls: List[AdmittedCall] = field(default_factory=list)
     cited_references: Tuple[str, ...] = ()
     question_type: Optional[str] = None
+    # The user message this run answers; what the Brain learns here cites it,
+    # so editing or forgetting that message reaches the learned items.
+    user_message_id: Optional[int] = None
     # The agent's active vocabulary, loaded at the first search (None until
     # then), and which learned rewordings each search applied: first as
     # (tool, query, item key) from the tool, then as (call id, item key) once
@@ -519,6 +522,7 @@ class AgentRun:
         current_participants: Optional[List[str]] = None,
         last_turn_at: Optional[datetime] = None,
         initial_source_candidates: Optional[List[SourceReferenceCandidate]] = None,
+        user_message_id: Optional[int] = None,
     ) -> "AgentRun":
         """Open an agent run with a fixed scope and policy snapshot."""
 
@@ -612,6 +616,7 @@ class AgentRun:
             current_participants=list(current_participants or []),
             last_turn_at=effective_last_turn_at,
             initial_source_candidates=effective_initial_source_candidates,
+            user_message_id=user_message_id,
         )
 
     @classmethod

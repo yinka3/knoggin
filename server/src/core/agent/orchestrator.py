@@ -190,6 +190,7 @@ class AgentOrchestrator:
                 document_selection_context=document_selection_context,
                 selected_notebook=selected_notebook,
                 memory_budget=memory_budget,
+                user_message_id=user_message_id,
                 initial_source_candidates=self._initial_source_candidates(
                     context=context,
                     run_id=run_id,

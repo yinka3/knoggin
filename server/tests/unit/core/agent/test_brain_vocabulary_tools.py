@@ -87,8 +87,8 @@ async def test_the_executor_records_a_runs_lessons_without_ever_failing_it(monke
         def __init__(self, client, *, user_name, agent_id):
             self.scope = (user_name, agent_id)
 
-        async def record(self, outcome, *, project_id):
-            recorded.append((self.scope, project_id, outcome))
+        async def record(self, outcome, *, project_id, support_message_id):
+            recorded.append((self.scope, project_id, support_message_id))
             if project_id == "fail":
                 raise RuntimeError("database down")
 
@@ -98,7 +98,7 @@ async def test_the_executor_records_a_runs_lessons_without_ever_failing_it(monke
     executor = AgentExecutor.__new__(AgentExecutor)
     executor.tools = SimpleNamespace(postgres=object())
     executor.ctx = SimpleNamespace(
-        user_name="ada", project_id="project-1",
+        user_name="ada", project_id="project-1", user_message_id=41,
         agent=SimpleNamespace(config=SimpleNamespace(id="agent-1")),
     )
 
@@ -108,7 +108,8 @@ async def test_the_executor_records_a_runs_lessons_without_ever_failing_it(monke
     executor.tools = SimpleNamespace()
     await executor._record_brain_outcome()  # no database: nothing to do
 
-    assert [(scope, project) for scope, project, _ in recorded] == [
-        (("ada", "agent-1"), "project-1"),
-        (("ada", "agent-1"), "fail"),
+    # What the run learns cites the user message it answered.
+    assert recorded == [
+        (("ada", "agent-1"), "project-1", 41),
+        (("ada", "agent-1"), "fail", 41),
     ]

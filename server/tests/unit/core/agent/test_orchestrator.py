@@ -869,6 +869,8 @@ async def test_orchestrator_seeds_pasted_text_candidates_from_canonical_turn(
     ]
 
     assert _after_budget(events) == [_resolved_response_event()]
+    # The run knows its user message, which what the Brain learns cites.
+    assert FakeExecutor.instances[0].ctx.user_message_id == 42
     candidates = FakeExecutor.instances[0].ctx.initial_source_candidates
     assert len(candidates) == 1
     assert candidates[0].source_message_id == 42

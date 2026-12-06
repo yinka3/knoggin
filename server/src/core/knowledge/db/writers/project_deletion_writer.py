@@ -5,6 +5,7 @@ from psycopg import Error as PsycopgError
 
 from common.exceptions import StorageWriteError
 from common.scoping import IDENTITY_ENTITY_ID, require_scope_value
+from core.agent.brain_store import forget_project_in_brain
 from infrastructure.postgres_client import PostgresClient
 
 
@@ -565,6 +566,11 @@ class ProjectDeletionWriter:
                     ) VALUES (%s, %s)
                     """,
                     (project_id, user_name),
+                )
+
+                # The agent's Brain forgets what it learned only here.
+                await forget_project_in_brain(
+                    cur, user_name=user_name, project_id=project_id
                 )
 
                 await cur.execute(

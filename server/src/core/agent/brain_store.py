@@ -9,6 +9,10 @@ Counts move in small steps and are re-scored in SQL after each run:
   failure. Strength is successes / (successes + failures + 1). It becomes
   active after two successes at strength 0.5 or more, and is retired after
   three failures below 0.25.
+
+Supports tie an item to what taught or confirmed it (see migration 0018), so
+the module-level functions at the end can carry a correction to the Brain
+inside the correcting transaction.
 """
 
 from __future__ import annotations
@@ -54,11 +58,22 @@ class BrainStore:
     def _params(self, **extra: Any) -> Dict[str, Any]:
         return {"user_name": self.user_name, "agent_id": self.agent_id, **extra}
 
-    async def record(self, outcome: BrainOutcome, *, project_id: str) -> None:
-        """Apply one run's lessons in a single transaction."""
+    async def record(
+        self,
+        outcome: BrainOutcome,
+        *,
+        project_id: str,
+        support_message_id: int | None = None,
+    ) -> None:
+        """Apply one run's lessons in a single transaction.
+
+        Vocabulary the run taught or confirmed cites ``support_message_id``,
+        the user message the run answered.
+        """
         if outcome.is_empty():
             return
         touched: List[str] = []
+        supported: List[str] = []
         async with self.client.transaction() as cursor:
             for use in outcome.tool_uses:
                 key = tool_key(use.question_type, use.tool)
@@ -89,6 +104,7 @@ class BrainStore:
                     ),
                 )
                 touched.append(key)
+                supported.append(key)
             for result in outcome.vocabulary_results:
                 await cursor.execute(
                     """
@@ -107,6 +123,25 @@ class BrainStore:
                     ),
                 )
                 touched.append(result.item_key)
+                if result.cited:
+                    supported.append(result.item_key)
+            if supported and support_message_id is not None:
+                await cursor.execute(
+                    """
+                    INSERT INTO public.brain_item_supports (
+                        item_id, support_kind, ref_id, project_id
+                    )
+                    SELECT item.item_id, 'message', %(ref)s, %(project_id)s
+                    FROM public.brain_items AS item
+                    WHERE item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
+                      AND item.layer = 'vocabulary' AND item.item_key = ANY(%(keys)s)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    self._params(
+                        ref=str(support_message_id), project_id=project_id,
+                        keys=list(dict.fromkeys(supported)),
+                    ),
+                )
             await cursor.execute(_RESCORE, self._params(keys=list(dict.fromkeys(touched))))
 
     async def active_vocabulary(self) -> Sequence[Dict[str, Any]]:
@@ -162,3 +197,85 @@ _UPSERT = """
         ),
         updated_at = now()
 """
+
+
+async def _drop_supports(cursor, sql: str, params: Dict[str, Any]) -> None:
+    """Delete supports, then the items left with none; the rest go stale."""
+    await cursor.execute(sql + " RETURNING item_id", params)
+    item_ids = list({row["item_id"] for row in await cursor.fetchall()})
+    if not item_ids:
+        return
+    await cursor.execute(
+        """
+        DELETE FROM public.brain_items AS item
+        WHERE item.item_id = ANY(%(item_ids)s)
+          AND NOT EXISTS (
+              SELECT 1 FROM public.brain_item_supports AS support
+              WHERE support.item_id = item.item_id
+          )
+        """,
+        {"item_ids": item_ids},
+    )
+    await _mark_stale(cursor, item_ids)
+
+
+async def _mark_stale(cursor, item_ids: List[Any]) -> None:
+    await cursor.execute(
+        """
+        UPDATE public.brain_items
+        SET status = 'stale', updated_at = now()
+        WHERE item_id = ANY(%(item_ids)s) AND status <> 'retired'
+        """,
+        {"item_ids": item_ids},
+    )
+
+
+async def forget_messages_in_brain(cursor, *, project_id: str, message_ids: Sequence[int]) -> None:
+    """Forgotten messages no longer support anything the Brain learned."""
+    if not message_ids:
+        return
+    await _drop_supports(
+        cursor,
+        """
+        DELETE FROM public.brain_item_supports
+        WHERE project_id = %(project_id)s AND support_kind = 'message'
+          AND ref_id = ANY(%(refs)s)
+        """,
+        {"project_id": project_id, "refs": [str(message_id) for message_id in message_ids]},
+    )
+
+
+async def mark_messages_changed_in_brain(
+    cursor, *, project_id: str, message_ids: Sequence[int]
+) -> None:
+    """An edited message may no longer say what an item learned from it."""
+    if not message_ids:
+        return
+    await cursor.execute(
+        """
+        SELECT DISTINCT item_id FROM public.brain_item_supports
+        WHERE project_id = %(project_id)s AND support_kind = 'message'
+          AND ref_id = ANY(%(refs)s)
+        """,
+        {"project_id": project_id, "refs": [str(message_id) for message_id in message_ids]},
+    )
+    item_ids = [row["item_id"] for row in await cursor.fetchall()]
+    if item_ids:
+        await _mark_stale(cursor, item_ids)
+
+
+async def forget_project_in_brain(cursor, *, user_name: str, project_id: str) -> None:
+    """A deleted project is forgotten: its supports go, and its label too."""
+    await _drop_supports(
+        cursor,
+        "DELETE FROM public.brain_item_supports WHERE project_id = %(project_id)s",
+        {"project_id": project_id},
+    )
+    await cursor.execute(
+        """
+        UPDATE public.brain_items
+        SET learned_in = array_remove(learned_in, %(project_id)s), updated_at = now()
+        WHERE user_name = %(user_name)s AND %(project_id)s = ANY(learned_in)
+        """,
+        {"user_name": user_name, "project_id": project_id},
+    )
