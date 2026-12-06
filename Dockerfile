@@ -32,13 +32,12 @@ import sys
 from huggingface_hub import snapshot_download
 
 sys.path.insert(0, "/tmp")
-from model_cache import PINNED_REVISIONS
+from model_cache import PINNED_REVISIONS, download_ignore_patterns
 
 for repo, revision in PINNED_REVISIONS.items():
-    # The runtime loads ONNX or safetensors weights, never pytorch_model.bin.
-    snapshot_download(
-        repo, revision=revision, ignore_patterns=["*.bin", "*.h5", "*.msgpack", "*.ot"]
-    )
+    # Only the ONNX weights of the default backend. EMBEDDING_BACKEND=torch
+    # downloads the PyTorch weights on first use.
+    snapshot_download(repo, revision=revision, ignore_patterns=download_ignore_patterns("onnx"))
 PY
 # Docling's PDF models, checked file by file against the committed manifest.
 COPY server/src/common/docling_models.py server/src/common/docling_models.json /tmp/

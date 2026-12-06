@@ -304,7 +304,9 @@ class EmbeddingService:
     def _load_embedder_sync(self) -> None:
         with self._lock:
             if self._embedder is None:
-                local = cached_model_path(self._embedding_model, self._embedding_revision)
+                local = cached_model_path(
+                    self._embedding_model, self._embedding_revision, self._backend
+                )
                 revision_kwargs = (
                     {"revision": self._embedding_revision}
                     if self._embedding_revision and local is None
@@ -324,7 +326,9 @@ class EmbeddingService:
         if self._backend != "onnx":
             return None
 
-        local = cached_model_path(self._embedding_model, self._embedding_revision)
+        local = cached_model_path(
+                    self._embedding_model, self._embedding_revision, self._backend
+                )
         if local is None:
             # SentenceTransformer downloads and loads models not cached yet.
             return None
@@ -365,7 +369,9 @@ class EmbeddingService:
     def _load_reranker_sync(self) -> None:
         with self._lock:
             if self._reranker is None:
-                local = cached_model_path(self._reranker_model, self._reranker_revision)
+                local = cached_model_path(
+                    self._reranker_model, self._reranker_revision, self._backend
+                )
                 revision_kwargs = (
                     {"revision": self._reranker_revision}
                     if self._reranker_revision and local is None

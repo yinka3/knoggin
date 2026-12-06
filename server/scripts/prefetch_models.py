@@ -26,7 +26,7 @@ from common.embedding_contract import (  # noqa: E402
     DEFAULT_EMBEDDING_MODEL,
     DEFAULT_RERANKER_MODEL,
 )
-from common.model_cache import model_revision  # noqa: E402
+from common.model_cache import download_ignore_patterns, model_revision  # noqa: E402
 from core.knowledge.embedding_service import EmbeddingService  # noqa: E402
 from infrastructure.model_work import ModelWorkPriority  # noqa: E402
 from infrastructure.resource_profile import ResourceProfile  # noqa: E402
@@ -52,10 +52,15 @@ async def prefetch_models(*, update_docling_manifest: bool = False) -> None:
         (embedding_model, "EMBEDDING_MODEL_REVISION"),
         (reranker_model, "RERANKER_MODEL_REVISION"),
     ]
+    # Only the weights the configured backend loads.
+    ignore = download_ignore_patterns(os.getenv("EMBEDDING_BACKEND", "onnx").strip().lower())
     for model, revision_variable in models:
         logger.info(f"Fetching {model}")
         await asyncio.to_thread(
-            snapshot_download, model, revision=model_revision(model, revision_variable)
+            snapshot_download,
+            model,
+            revision=model_revision(model, revision_variable),
+            ignore_patterns=ignore,
         )
     embedding = EmbeddingService(
         embedding_model=embedding_model,
