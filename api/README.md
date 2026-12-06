@@ -57,6 +57,12 @@ This README covers the rules the route list cannot show.
 - **Settings** are edited with `PATCH /v1/settings/{section}`. Check
   `fully_applied` and `restart_required_fields` in the response. Every limit
   mentioned below lives under `developer_settings`.
+- **Model server check**: `POST /v1/settings/llm/check` tests the saved `llm`
+  settings, or unsaved `base_url` and model names given in the body, without
+  generating text. It reports `reachable`, whether the server refused the key
+  (`key.refused`, naming the variable it reads), each model's `found` and
+  `context_tokens`, and `ok` with a one-line `message`. Keys never travel in
+  the request.
 - **CORS** allows `localhost:3000` and `127.0.0.1:3000`.
 
 ## Runs

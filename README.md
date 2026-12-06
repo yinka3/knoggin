@@ -190,7 +190,7 @@ Knoggin works with any OpenAI-compatible server, such as Ollama, LM Studio, or v
    KNOGGIN_DOCKER_LLM_BASE_URL=http://ollama:11434/v1
    ```
 
-   Compose passes it to the API container as `KNOGGIN_LLM_BASE_URL`, which overrides `base_url` without saving to `knoggin.yml`. A Knoggin run outside Docker shares the same settings and keeps using `http://localhost:11434/v1`. `COMPOSE_PROFILES=ollama` also starts Ollama with a plain `docker compose up -d`. `GET /v1/settings` shows an active override as `llm.base_url_override`. All three models are served by the same `base_url`. No API key is needed for a local server. Large models on limited hardware can take minutes per call, so raise `request_timeout_seconds` if requests time out.
+   Compose passes it to the API container as `KNOGGIN_LLM_BASE_URL`, which overrides `base_url` without saving to `knoggin.yml`. A Knoggin run outside Docker shares the same settings and keeps using `http://localhost:11434/v1`. `COMPOSE_PROFILES=ollama` also starts Ollama with a plain `docker compose up -d`. `GET /v1/settings` shows an active override as `llm.base_url_override`. All three models are served by the same `base_url`. No API key is needed for a local server; a server that asks for one gets `LLM_SERVER_API_KEY`. To test the settings, `POST /v1/settings/llm/check` reports whether Knoggin can reach the server, whether it accepts the key, whether the three models are there, and their context sizes, without generating any text. Large models on limited hardware can take minutes per call, so raise `request_timeout_seconds` if requests time out.
 
 3. Thinking is limited by default. Local servers can only turn a model's thinking on or off, so Knoggin uses `thinking: planning_only`: the model thinks on the agent's planning step and final answer, and not on tool steps or memory building. On a 27B Qwen this was several times faster with the same results. Set `thinking: off` to disable it everywhere, or `thinking: provider_default` to let the model think on every step; Knoggin then warns that responses will be several times slower.
 
@@ -218,7 +218,7 @@ Without a GPU, the Compose Ollama runs models on the CPU. To give it an NVIDIA G
 
 ## Configuration
 
-`.env.example` lists database, model, and credential settings. Provider API keys (`OPENROUTER_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, `JEV_API_KEY`) are read only from the environment or `.env`; they are never saved in settings. The application runtime also takes a configuration directory and manages `knoggin.yml` there. See [server/README.md](server/README.md) for its runtime entry point.
+`.env.example` lists database, model, and credential settings. Provider API keys (`OPENROUTER_API_KEY`, `LLM_SERVER_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, `JEV_API_KEY`) are read from the environment or `.env`, or saved as logins; they are never saved in `knoggin.yml`. `OPENROUTER_API_KEY` is sent only to OpenRouter; a model server at any other `base_url` gets `LLM_SERVER_API_KEY`, if it needs a key at all. The application runtime also takes a configuration directory and manages `knoggin.yml` there. See [server/README.md](server/README.md) for its runtime entry point.
 
 ## Development
 

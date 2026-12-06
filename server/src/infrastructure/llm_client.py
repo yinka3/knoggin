@@ -29,7 +29,7 @@ from openai import (
     RateLimitError,
 )
 
-from common.api_keys import llm_api_key
+from common.api_keys import is_openrouter_url, llm_api_key
 from common.exceptions import (
     ConfigurationError,
     LLMBudgetExceededError,
@@ -83,7 +83,7 @@ def effective_base_url(configured: str | None) -> str:
 
 
 def local_thinking_warning(base_url: str | None, thinking: str) -> str | None:
-    if thinking != "provider_default" or "openrouter.ai" in (base_url or OPENROUTER_BASE_URL):
+    if thinking != "provider_default" or is_openrouter_url(base_url or OPENROUTER_BASE_URL):
         return None
     return (
         "llm.thinking is provider_default: the local model may think on every "
@@ -195,7 +195,7 @@ class LLMService:
     ):
         self._api_key = (api_key or "").strip()
         self._base_url = effective_base_url(base_url)
-        self._is_openrouter = "openrouter.ai" in self._base_url
+        self._is_openrouter = is_openrouter_url(self._base_url)
         self._request_timeout_seconds = request_timeout_seconds
         self._thinking = thinking
         self._thinking_tokens = {
@@ -380,8 +380,8 @@ class LLMService:
         if self._closed:
             raise RuntimeError("Cannot update a closed LLM service")
 
-        api_key = llm_api_key()
         base_url = effective_base_url(settings.base_url)
+        api_key = llm_api_key(base_url)
         connection_changed = (
             api_key != self._api_key
             or base_url != self._base_url
@@ -391,7 +391,7 @@ class LLMService:
         replacement_raw = self._raw_client
         replacement_instructor = self._client
         if connection_changed:
-            if api_key or "openrouter.ai" not in base_url:
+            if api_key or not is_openrouter_url(base_url):
                 replacement_raw, replacement_instructor = self._build_clients(
                     api_key,
                     base_url,
@@ -404,7 +404,7 @@ class LLMService:
         previous_raw = self._raw_client
         self._api_key = api_key
         self._base_url = base_url
-        self._is_openrouter = "openrouter.ai" in self._base_url
+        self._is_openrouter = is_openrouter_url(self._base_url)
         self._request_timeout_seconds = settings.request_timeout_seconds
         self._thinking_tokens = {
             "high": settings.planning_thinking_tokens,

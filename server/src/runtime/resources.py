@@ -26,7 +26,7 @@ from core.knowledge.embedding_service import EmbeddingService
 from core.knowledge.store import KnowledgeStore
 from infrastructure.background_work import BackgroundWorkCoordinator
 from infrastructure.jev_client import JevClient
-from infrastructure.llm_client import LLMService
+from infrastructure.llm_client import LLMService, effective_base_url
 from infrastructure.model_work import ModelWorkCoordinator, ModelWorkPriority
 from infrastructure.postgres_client import PostgresClient
 from infrastructure.resource_profile import ResourceProfile
@@ -224,7 +224,7 @@ class RuntimeResources:
             else None
         )
         self.llm_service = LLMService(
-            api_key=llm_api_key(),
+            api_key=llm_api_key(effective_base_url(llm_config.base_url)),
             agent_model=llm_config.agent_model,
             extraction_model=llm_config.extraction_model,
             merge_model=llm_config.merge_model,

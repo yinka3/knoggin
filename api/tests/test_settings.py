@@ -126,7 +126,16 @@ def test_settings_http_round_trip_redacts_secrets_and_reports_restart(
                 assert removed.status_code == 404
                 monkeypatch.setenv("OPENROUTER_API_KEY", secret)
                 visible = await client.get("/v1/settings")
+                # base_url is example.test: the OpenRouter key is not its key.
+                assert visible.json()["settings"]["llm"]["api_key_configured"] is False
+                assert (
+                    visible.json()["settings"]["llm"]["api_key_variable"]
+                    == "LLM_SERVER_API_KEY"
+                )
+                monkeypatch.setenv("LLM_SERVER_API_KEY", "test-server-key")
+                visible = await client.get("/v1/settings")
                 assert visible.json()["settings"]["llm"]["api_key_configured"] is True
+                monkeypatch.delenv("LLM_SERVER_API_KEY")
                 assert (
                     visible.json()["settings"]["llm"]["base_url"]
                     == "https://example.test/v1"
@@ -192,3 +201,37 @@ def test_failed_settings_write_does_not_activate(settings_app, monkeypatch):
 
     asyncio.run(exercise())
     assert manager.config.model_dump() == before
+
+
+def test_model_server_check_tests_saved_or_unsaved_settings(settings_app, monkeypatch):
+    app, manager = settings_app
+    seen = []
+
+    async def fake_check(settings):
+        seen.append(settings)
+        return {"ok": True, "message": "Connected", "base_url": settings.base_url}
+
+    monkeypatch.setattr("routes.settings.check_model_server", fake_check)
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                saved = await client.post("/v1/settings/llm/check")
+                assert saved.status_code == 200 and saved.json()["ok"] is True
+                assert seen[-1].agent_model == manager.config.llm.agent_model
+
+                unsaved = await client.post(
+                    "/v1/settings/llm/check",
+                    json={"base_url": "http://10.0.0.5:11434/v1", "agent_model": "qwen3:14b"},
+                )
+                assert unsaved.json()["base_url"] == "http://10.0.0.5:11434/v1"
+                assert seen[-1].agent_model == "qwen3:14b"
+                assert manager.config.llm.base_url is None  # nothing was saved
+
+                for body in ({"api_key": "x"}, ["base_url"], {"request_timeout_seconds": -1}):
+                    rejected = await client.post("/v1/settings/llm/check", json=body)
+                    assert rejected.status_code == 422
+
+    asyncio.run(exercise())

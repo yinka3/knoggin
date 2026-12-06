@@ -23,9 +23,9 @@ def store(tmp_path, monkeypatch):
 def test_saved_logins_are_used_and_the_environment_wins(store, monkeypatch):
     credential_store.save("openrouter", {"OPENROUTER_API_KEY": " sk-saved "})
 
-    assert api_keys.llm_api_key() == "sk-saved"
+    assert api_keys.llm_api_key("https://openrouter.ai/api/v1") == "sk-saved"
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-env")
-    assert api_keys.llm_api_key() == "sk-env"
+    assert api_keys.llm_api_key("https://openrouter.ai/api/v1") == "sk-env"
 
     [openrouter] = [row for row in credential_store.status() if row["service"] == "openrouter"]
     assert openrouter["configured"] is True and openrouter["source"] == "environment"
@@ -69,3 +69,22 @@ def test_without_a_config_folder_only_the_environment_counts(monkeypatch):
     assert credential_store.values("huggingface") == {"HF_TOKEN": "hf_env"}
     with pytest.raises(RuntimeError, match="config folder"):
         credential_store.save("huggingface", {"HF_TOKEN": "x"})
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_the_openrouter_key_goes_only_to_openrouter(store, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter")
+
+    assert api_keys.llm_api_key("https://openrouter.ai/api/v1") == "sk-openrouter"
+    assert api_keys.llm_api_key("http://localhost:11434/v1") == ""
+    # A path or query naming openrouter.ai is not OpenRouter.
+    assert api_keys.llm_api_key("https://evil.test/openrouter.ai/v1") == ""
+    assert api_keys.llm_api_key("https://evil.test/v1?x=openrouter.ai") == ""
+    assert api_keys.jev_api_key("https://evil.test/openrouter.ai/api/alpha/decisions") == ""
+    assert api_keys.jev_api_key("https://openrouter.ai/api/alpha/decisions") == "sk-openrouter"
+
+    credential_store.save("model_server", {"LLM_SERVER_API_KEY": "vm-key"})
+    assert api_keys.llm_api_key("http://10.0.0.5:8000/v1") == "vm-key"
+    assert api_keys.llm_api_key_variable("http://10.0.0.5:8000/v1") == "LLM_SERVER_API_KEY"
+    assert api_keys.llm_api_key("https://openrouter.ai/api/v1") == "sk-openrouter"

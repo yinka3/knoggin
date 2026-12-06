@@ -2,7 +2,13 @@
 
 from pydantic import BaseModel, ConfigDict
 
-from common.api_keys import brave_api_key, jev_api_key, llm_api_key, tavily_api_key
+from common.api_keys import (
+    brave_api_key,
+    jev_api_key,
+    llm_api_key,
+    llm_api_key_variable,
+    tavily_api_key,
+)
 from common.schema.jev import JevPolicy
 from common.schema.settings import (
     DeveloperSettings,
@@ -32,7 +38,10 @@ class LLMSettingsView(APIModel):
     # Set when the chosen thinking mode makes a local model much slower.
     thinking_warning: str | None
     spending_budget: LLMSpendingBudgetSettings
+    # Whether the key the current server uses is set, and which variable that
+    # is: OPENROUTER_API_KEY for OpenRouter, else LLM_SERVER_API_KEY.
     api_key_configured: bool
+    api_key_variable: str
 
 
 class SearchSettingsView(APIModel):
@@ -70,7 +79,12 @@ class SettingsView(APIModel):
                     effective_base_url(config.llm.base_url), config.llm.thinking
                 ),
                 spending_budget=config.llm.spending_budget,
-                api_key_configured=bool(llm_api_key()),
+                api_key_configured=bool(
+                    llm_api_key(effective_base_url(config.llm.base_url))
+                ),
+                api_key_variable=llm_api_key_variable(
+                    effective_base_url(config.llm.base_url)
+                ),
             ),
             search=SearchSettingsView(
                 provider=config.search.provider,

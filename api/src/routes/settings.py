@@ -4,7 +4,9 @@ from pydantic import ValidationError
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from common.schema.settings import LLMSettings
 from contracts.settings import SettingsView, settings_status
+from infrastructure.model_server_check import check_model_server
 
 SECTIONS = frozenset({"user_aliases", "llm", "search", "jev", "developer_settings"})
 
@@ -63,6 +65,25 @@ async def retry_applies(request):
     return JSONResponse(_status_response(runtime))
 
 
+# Fields a check may try before they are saved. Keys never come in a request.
+_CHECK_FIELDS = frozenset({"base_url", "agent_model", "extraction_model", "merge_model"})
+
+
+async def check_llm(request):
+    """Test the model server: reachable, key accepted, models present, and
+    their context size. Read-only; saves nothing."""
+    body = await request.body()
+    changes = await _json(request) if body.strip() else {}
+    if not isinstance(changes, dict) or not set(changes) <= _CHECK_FIELDS:
+        return _error("invalid_settings", "Invalid model server check", 422)
+    current = request.app.state.runtime.config_manager.config.llm
+    try:
+        settings = LLMSettings.model_validate({**current.model_dump(), **changes})
+    except ValidationError:
+        return _error("invalid_settings", "Invalid model server check", 422)
+    return JSONResponse(await check_model_server(settings))
+
+
 async def patch_section(request):
     section = request.path_params["section"]
     if section not in SECTIONS:
@@ -94,5 +115,6 @@ routes = [
     Route("/v1/settings/spending", get_spending, methods=["GET"]),
     Route("/v1/settings/reload", reload_settings, methods=["POST"]),
     Route("/v1/settings/retry-applies", retry_applies, methods=["POST"]),
+    Route("/v1/settings/llm/check", check_llm, methods=["POST"]),
     Route("/v1/settings/{section}", patch_section, methods=["PATCH"]),
 ]

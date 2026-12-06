@@ -577,6 +577,27 @@ def test_update_settings_initializes_client_when_key_is_added(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.no_network
+def test_other_servers_get_their_own_key_never_the_openrouter_key(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter")
+    monkeypatch.delenv("LLM_SERVER_API_KEY", raising=False)
+    with (
+        patch("infrastructure.llm_client.instructor.from_openai"),
+        patch("infrastructure.llm_client.AsyncOpenAI") as openai,
+    ):
+        service = LLMService(api_key="")
+        service.update_settings(LLMSettings(base_url="http://10.0.0.5:8000/v1"))
+        assert openai.call_args.kwargs["api_key"] == "no-key-required"
+
+        monkeypatch.setenv("LLM_SERVER_API_KEY", "vm-key")
+        service.update_settings(LLMSettings(base_url="http://10.0.0.5:8000/v1"))
+        assert openai.call_args.kwargs["api_key"] == "vm-key"
+
+        service.update_settings(LLMSettings())  # back to OpenRouter
+        assert openai.call_args.kwargs["api_key"] == "sk-openrouter"
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
 def test_environment_base_url_overrides_settings(monkeypatch):
     with (
         patch("infrastructure.llm_client.instructor.from_openai"),
