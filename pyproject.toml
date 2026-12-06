@@ -1,6 +1,19 @@
 [tool.uv.workspace]
 members = ["server", "api"]
 
+[tool.uv]
+# Splitting the lock for the PyTorch builds below let the resolver drop Windows
+# to an older ONNX Runtime; keep every platform on the tested version.
+constraint-dependencies = ["onnxruntime>=1.24.3"]
+# Lock the CPU-only PyTorch separately, so installs without --extra cpu keep
+# PyPI's PyTorch (CUDA on Linux).
+conflicts = [
+    [
+        { package = "server", extra = "cpu" },
+        { package = "server", extra = "cuda" },
+    ],
+]
+
 [dependency-groups]
 dev = [
     "diff-cover>=9.2.0",

@@ -18,9 +18,10 @@ ENV UV_LINK_MODE=copy \
 COPY pyproject.toml uv.lock ./
 COPY server/pyproject.toml server/
 COPY api/pyproject.toml api/
-# The uv download cache stays in a build cache, out of the image.
+# The uv download cache stays in a build cache, out of the image. The cpu extra
+# installs PyTorch without the CUDA libraries this image never uses.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --package api --no-install-workspace
+    uv sync --frozen --no-dev --package api --extra cpu --no-install-workspace
 
 # Bake the default local models at their pinned versions, read from the same
 # list the app uses, so the first start needs no downloads. Only this file is
@@ -47,7 +48,7 @@ RUN docling-tools models download --output-dir /root/.cache/knoggin/docling \
 
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --package api
+    uv sync --frozen --no-dev --package api --extra cpu
 
 # RUNTIME_USER_NAME comes from .env; the API refuses to start without it.
 ENV SETTINGS_DIR=/app/config

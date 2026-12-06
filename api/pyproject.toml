@@ -9,6 +9,10 @@ dependencies = [
     "uvicorn>=0.41.0,<1",
 ]
 
+[project.optional-dependencies]
+# CPU-only PyTorch; the Docker image installs with --extra cpu.
+cpu = ["server[cpu]"]
+
 [tool.uv.sources]
 server = { workspace = true }
 

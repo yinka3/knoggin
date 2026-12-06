@@ -103,7 +103,7 @@ Stop Postgres with `docker compose down`. This keeps the database volume; `docke
 
 ### Running everything in Docker
 
-`docker compose up -d` also builds and starts the API on `http://127.0.0.1:8000`, after Postgres is healthy. The image is a CPU build with the default embedding, reranker, and Docling models already inside, so the first start downloads nothing.
+`docker compose up -d` also builds and starts the API on `http://127.0.0.1:8000`, after Postgres is healthy. The image is a CPU build: it installs PyTorch without the CUDA libraries (`uv sync --extra cpu`), and the default embedding, reranker, and Docling models are already inside, so the first start downloads nothing. On a Linux machine without an NVIDIA GPU, `uv sync --extra cpu` saves the same few gigabytes outside Docker.
 
 - The API reads `.env` for `RUNTIME_USER_NAME` and provider keys. Compose points it at the `postgres` service and mounts the host folder named by `SETTINGS_DIR` (default `./config`), so `knoggin.yml` and project files are shared with a local run.
 - The API runs as root inside its container. Rootless Docker maps that to your own user, so files it writes to the settings folder stay yours.
