@@ -36,7 +36,11 @@ The engine runs inside an application and does not start an HTTP service on its 
 
 ## Local setup
 
-You need Python 3.12+, [uv](https://docs.astral.sh/uv/), and [rootless Docker](https://docs.docker.com/engine/security/rootless/) with the Compose plugin. Knoggin refuses to run project commands on Docker that runs as root. From the repository root:
+You need Python 3.12+, [uv](https://docs.astral.sh/uv/), and [rootless Docker](https://docs.docker.com/engine/security/rootless/) with the Compose plugin. Knoggin refuses to run project commands on Docker that runs as root.
+
+Knoggin is built and tested on Linux and on WSL 2 under Windows. macOS is untested and unsupported: Docker there runs inside a virtual machine as root, so the sandbox refuses it, and Intel Macs can't install the PyTorch version Knoggin uses.
+
+From the repository root:
 
 ```powershell
 Copy-Item .env.example .env
