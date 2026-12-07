@@ -753,7 +753,7 @@ class EntityReader:
                         'session_id', support.session_id,
                         'message_id', support.message_id
                     )
-                ) FILTER (WHERE observation.observation_id IS NOT NULL),
+                ) FILTER (WHERE support.message_id IS NOT NULL),
                 '[]'::jsonb
             ) AS evidence_refs,
             COALESCE(
@@ -786,8 +786,11 @@ class EntityReader:
         LEFT JOIN relationship_observation_messages observation_message
           ON observation_message.observation_id = observation.observation_id
          AND observation_message.project_id = observation.project_id
+        -- A forgotten message is no longer evidence anyone may read, even
+        -- while it still supports an observation that has other support.
         LEFT JOIN messages support
           ON support.message_id = observation_message.message_id
+         AND support.lifecycle_state <> 'forgotten'
         WHERE (
               relationship.entity_a_id = ANY(%s)
               OR relationship.entity_b_id = ANY(%s)

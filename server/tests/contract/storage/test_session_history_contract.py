@@ -19,7 +19,7 @@ async def test_history_returns_recent_window_in_durable_order():
     assert rows[1]["metadata"] == {}
     query, params = client.fetch_all.call_args.args
     assert "ORDER BY message.message_id DESC LIMIT" in query
-    assert "message.lifecycle_state <> 'superseded'" in query
+    assert "message.lifecycle_state NOT IN ('superseded', 'forgotten')" in query
     assert "session.project_id = message.project_id" in query
     assert params == {"user_name": "alice", "session_id": "session", "limit": 2, "up_to_msg_id": 9}
 

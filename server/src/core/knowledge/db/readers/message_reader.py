@@ -51,7 +51,7 @@ class MessageReader:
              AND session.project_id = message.project_id
              AND session.user_name = message.user_name
             WHERE message.user_name = %(user_name)s AND message.session_id = %(session_id)s
-              AND message.lifecycle_state <> 'superseded'
+              AND message.lifecycle_state NOT IN ('superseded', 'forgotten')
         """
         params = {"user_name": user_name, "session_id": session_id, "limit": limit}
         if up_to_msg_id is not None:
@@ -321,6 +321,8 @@ class MessageReader:
                 WHERE user_message.user_name = %s
                   AND user_message.project_id = %s
                   AND user_message.role = 'user'
+                  -- Forgetting deletes an exchange's vector; never rebuild it.
+                  AND user_message.lifecycle_state <> 'forgotten'
                   AND user_message.exchange_state = 'closed'
                   AND user_message.exchange_outcome IN
                       ('assistant_final', 'clarification', 'user_only')
@@ -458,7 +460,11 @@ class MessageReader:
         visible_project_ids: List[str],
         discoverable_only: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Return scoped canonical messages, with discovery filtering when asked."""
+        """Return scoped canonical messages, with discovery filtering when asked.
+
+        Forgotten messages are never returned: their text waits only for
+        erasure, and no reader may show it in the meantime.
+        """
 
         user_name = require_scope_value(
             user_name,
@@ -502,6 +508,7 @@ class MessageReader:
           AND user_name = %s
           AND session_id = ANY(%s)
           AND project_id = ANY(%s)
+          AND lifecycle_state <> 'forgotten'
           {discovery_clause}
         ORDER BY message_id ASC
         """

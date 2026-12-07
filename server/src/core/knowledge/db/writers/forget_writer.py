@@ -69,8 +69,15 @@ class ForgetWriter:
                     # The forget has not removed these facts from current
                     # Context. Keep its record for repair rather than erase it.
                     return False
+            # Metadata keeps text too: a steer's instruction and the response
+            # excerpts a turn quoted.
             await cur.execute(
-                """UPDATE messages SET content = '' WHERE project_id = %s AND user_name = %s
+                """UPDATE messages SET content = '',
+                       metadata = CASE WHEN metadata ? 'run_steer'
+                           THEN jsonb_set(metadata - 'response_annotations', '{run_steer}',
+                                (metadata -> 'run_steer') - 'instruction' - 'response_annotations')
+                           ELSE metadata - 'response_annotations' END
+                   WHERE project_id = %s AND user_name = %s
                    AND message_id = ANY(%s) AND lifecycle_state = 'forgotten'
                    RETURNING message_id""", (project_id, user_name, record['message_ids']),
             )

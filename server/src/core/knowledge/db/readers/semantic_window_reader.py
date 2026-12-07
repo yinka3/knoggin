@@ -130,7 +130,8 @@ class SemanticWindowReader:
             """SELECT message.message_id, left(message.content, 2000) AS excerpt
                FROM public.messages AS message
                WHERE message.message_id = %s AND message.project_id = %s
-                 AND message.user_name = %s""",
+                 AND message.user_name = %s
+                 AND message.lifecycle_state <> 'forgotten'""",
             (message_id, project_id, user_name),
         )
         if message is None:

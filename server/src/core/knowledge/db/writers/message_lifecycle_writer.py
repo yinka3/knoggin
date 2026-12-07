@@ -163,6 +163,48 @@ class MessageLifecycleWriter:
                 await forget_messages_in_open_loops(
                     cur, project_id=project_id, message_ids=forgotten
                 )
+                # A JEV decision stores the mention it judged and the model's
+                # free-text reasons, both taken from its evidence messages.
+                for table in (
+                    "project_jev_identity_decisions",
+                    "project_jev_classification_decisions",
+                ):
+                    await cur.execute(
+                        f"""
+                        DELETE FROM public.{table} AS item
+                        WHERE item.project_id = %s
+                          AND EXISTS (
+                              SELECT 1
+                              FROM jsonb_array_elements_text(
+                                  item.decision -> 'record' -> 'evidence_message_ids'
+                              ) AS cited(message_id)
+                              WHERE cited.message_id::bigint = ANY(%s)
+                          )
+                        """,
+                        (project_id, forgotten),
+                    )
+                # An applied steer is also copied onto the user turn it changed,
+                # which history and the API show. Forgetting the steer removes
+                # its words from every copy.
+                await cur.execute(
+                    """
+                    UPDATE public.messages AS message
+                    SET metadata = jsonb_set(
+                        message.metadata, '{run_steer}',
+                        (message.metadata -> 'run_steer')
+                            - 'instruction' - 'response_annotations'
+                    )
+                    WHERE message.project_id = %s
+                      AND message.metadata -> 'run_steer' ->> 'steer_id' IN (
+                          SELECT steer.metadata -> 'run_steer' ->> 'steer_id'
+                          FROM public.messages AS steer
+                          WHERE steer.project_id = %s
+                            AND steer.message_id = ANY(%s)
+                            AND steer.metadata ? 'run_steer'
+                      )
+                    """,
+                    (project_id, project_id, forgotten),
+                )
             await cur.execute(
                 """UPDATE project_forget_records
                    SET message_ids = %s,
