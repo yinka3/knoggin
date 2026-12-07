@@ -221,3 +221,108 @@ async def test_deleting_a_project_forgets_what_was_learned_only_there(real_postg
     assert await _item(client, _DB) is None
     # A track record stays, without the deleted project's label.
     assert (await _item(client, tool_key("web", "search_web")))["learned_in"] == ["p1"]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_shown_items_are_recorded_against_the_message_and_forgotten_with_it(
+    real_postgres_client,
+):
+    from core.agent.brain_store import forget_messages_in_brain
+
+    client = real_postgres_client
+    await _seed(client)
+    await _seed_conversation(client)
+    await client.execute(
+        "UPDATE public.projects SET description = 'literature review' WHERE project_id = 'p2'"
+    )
+    await client.execute(
+        "INSERT INTO public.brain_items (item_id, user_name, agent_id, layer, item_key, "
+        "status, payload, learned_in, strength) VALUES "
+        "('00000000-0000-0000-0000-0000000000a1', 'ada', 'agent-1', 'user_model', "
+        "'brief', 'active', '{\"statement\": \"wants it brief\"}', ARRAY['p2'], 0.7), "
+        "('00000000-0000-0000-0000-0000000000a2', 'ada', 'agent-1', 'user_model', "
+        "'old', 'retired', '{\"statement\": \"wants detail\"}', ARRAY['p2'], 0.1)"
+    )
+    store = _store(client)
+
+    [item] = await store.active_items()
+    assert (item["payload"], item["learned_in"]) == ({"statement": "wants it brief"}, ["p2"])
+    assert await store.project_labels(["p2", "p3-not-mine"]) == {
+        "p2": {"name": "P2", "description": "literature review"},
+    }
+    assert await store.project_labels([]) == {}
+
+    shown = BrainOutcome(shown_item_ids=[str(item["item_id"])])
+    await store.record(shown, project_id="p1", support_message_id=101)
+    await store.record(shown, project_id="p1", support_message_id=101)  # once per message
+    assert (await _item(client, "brief"))["uses"] == 2
+    assert await client.fetch_one(
+        "SELECT count(*) AS count FROM public.brain_item_exposures"
+    ) == {"count": 1}
+
+    async with client.transaction() as cursor:
+        await forget_messages_in_brain(cursor, project_id="p1", message_ids=[101])
+    assert await client.fetch_one(
+        "SELECT count(*) AS count FROM public.brain_item_exposures"
+    ) == {"count": 0}
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_upkeep_lets_unconfirmed_and_unused_items_fade(real_postgres_client):
+    from core.agent.brain_store import upkeep_brain
+
+    client = real_postgres_client
+    await _seed(client)
+    rows = [
+        # key, layer, status, days since updated, days since confirmed
+        ("old-candidate", "user_model", "candidate", 61, None),
+        ("new-candidate", "user_model", "candidate", 5, None),
+        ("stale-user", "user_model", "active", 1, 91),
+        ("fresh-user", "user_model", "active", 1, 10),
+        ("old-procedure", "procedure", "active", 1, 181),
+        ("young-procedure", "procedure", "active", 1, 100),
+        ("long-suspended", "procedure", "suspended", 61, 10),
+        ("old-retired", "procedure", "retired", 181, None),
+        ("tools:web:search_web", "track_record", "candidate", 400, None),
+    ]
+    for key, layer, status, updated_days, confirmed_days in rows:
+        await client.execute(
+            "INSERT INTO public.brain_items (item_id, user_name, agent_id, layer, item_key, "
+            "status, payload, created_at, updated_at, last_confirmed_at) VALUES "
+            "(gen_random_uuid(), 'ada', 'agent-1', %s, %s, %s, '{}', "
+            "now() - interval '400 days', now() - make_interval(days => %s), "
+            "CASE WHEN %s::int IS NULL THEN NULL ELSE now() - make_interval(days => %s) END)",
+            (layer, key, status, updated_days, confirmed_days, confirmed_days or 0),
+        )
+    # bob's items are his own.
+    await client.execute(
+        "INSERT INTO public.brain_items (item_id, user_name, agent_id, layer, item_key, "
+        "status, payload, updated_at) VALUES (gen_random_uuid(), 'bob', 'agent-2', "
+        "'user_model', 'bobs', 'candidate', '{}', now() - interval '90 days')"
+    )
+
+    counts = await upkeep_brain(client, user_name="ada")
+
+    assert counts == {
+        "candidates_deleted": 1, "retired": 3, "retired_deleted": 1,
+        "exposures_deleted": 0,
+    }
+    left = {
+        row["item_key"]: row["status"] for row in await client.fetch_all(
+            "SELECT item_key, status FROM public.brain_items"
+        )
+    }
+    assert left == {
+        "new-candidate": "candidate",
+        "stale-user": "retired",
+        "fresh-user": "active",
+        "old-procedure": "retired",
+        "young-procedure": "active",
+        "long-suspended": "retired",
+        "tools:web:search_web": "candidate",
+        "bobs": "candidate",
+    }

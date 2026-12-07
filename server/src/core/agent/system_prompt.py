@@ -18,6 +18,7 @@ def get_agent_prompt_parts(
     project_brief: str = "",
     project_context: str = "",
     open_loops: str = "",
+    working_memory: str = "",
     research_profile: ResearchProfile | None = None,
     gap_review: bool = False,
 ) -> tuple[str, str, str]:
@@ -81,6 +82,16 @@ when it fits this conversation, and close it with close_open_loop once it is
 done or no longer matters.
 {open_loops}
 </open_loops>
+"""
+
+    working_memory_block = ""
+    if working_memory:
+        working_memory_block = f"""<working_memory>
+What you have learned working with this user, across projects, that bears on
+this question. These are tendencies with their record, not facts: when the
+project's Context or sources disagree, they win.
+{working_memory}
+</working_memory>
 """
 
     # Assemble dynamic persistent context
@@ -269,7 +280,8 @@ knowledge when the request allows.
 </execution_phase>
 """
     project = (
-        f"{project_brief_block}{project_context_block}{open_loops_block}{persistent_context}"
+        f"{project_brief_block}{project_context_block}{working_memory_block}"
+        f"{open_loops_block}{persistent_context}"
     )
     per_step = f"""
 {research_mode_context}

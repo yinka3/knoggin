@@ -14,6 +14,7 @@ from common.exceptions import WorkspaceConflictError
 from common.schema.document import FolderScanSettings
 from common.scoping import build_readable_project_ids
 from common.utils.lifecycle import settle_owned_task
+from core.agent.brain_store import upkeep_brain
 from core.knowledge.db.writers.artifact_retention_writer import ArtifactRetentionWriter
 from core.knowledge.db.writers.project_deletion_writer import ProjectDeletionWriter
 from core.knowledge.documents import DocumentService, ProjectFilesystemFactory
@@ -157,6 +158,7 @@ class ProjectManager:
                 else None
             ),
             web_cache_cleanup=self.purge_web_page_cache,
+            brain_upkeep=self.upkeep_brain,
             background_work=getattr(resources, "background_work", None),
             config_manager=config_manager,
         )
@@ -313,6 +315,10 @@ class ProjectManager:
             user_name=self.user_name,
             max_total_bytes=settings.max_total_mb * 1024 * 1024,
         )
+
+    async def upkeep_brain(self) -> dict:
+        """Let this user's unused and unconfirmed Brain items fade."""
+        return await upkeep_brain(self.pg, user_name=self.user_name)
 
     async def retry_pending_project_file_cleanup(self) -> None:
         async with self.maintenance_service.lock:

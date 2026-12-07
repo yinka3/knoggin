@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from time import monotonic
-from typing import Awaitable, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 from uuid import UUID
 
 from loguru import logger
@@ -228,6 +228,7 @@ class ProjectSemanticProcessor(BaseJob):
         signal_relationship_advisories: Callable[[], bool] | None = None,
         now_ms: Callable[[], int] | None = None,
         context_maintainer: ContextMaintainer | None = None,
+        brain_consolidator: Any = None,
     ) -> None:
         if not callable(capture_semantic_policy):
             raise TypeError("ProjectSemanticProcessor requires a semantic policy callback")
@@ -254,6 +255,8 @@ class ProjectSemanticProcessor(BaseJob):
         self.episode_generator = episode_generator
         self._exchange_embedding_service = exchange_embedding_service
         self._context_updater = context_updater
+        # Runs each agent's Brain pass after a window completes; optional.
+        self._brain_consolidator = brain_consolidator
         self._context_maintainer = context_maintainer
         self._context_projection = context_projection
         self._entity_builder = entity_builder
@@ -1159,6 +1162,8 @@ class ProjectSemanticProcessor(BaseJob):
                 )
                 if current is not None:
                     raise RuntimeError("Semantic completion checkpoint changed unexpectedly")
+            else:
+                await self._run_brain_pass(window, ctx)
             return JobResult(
                 success=True,
                 summary=(
@@ -1175,6 +1180,22 @@ class ProjectSemanticProcessor(BaseJob):
                 failure_stage="episode_enrichment",
             )
             return JobResult(success=False, summary="Semantic finalization stage failed")
+
+    async def _run_brain_pass(self, window: SemanticWindowRecord, ctx: JobContext) -> None:
+        """Teach each agent's Brain from this completed window. Best effort:
+        the window is already complete, and a failed pass is only logged."""
+
+        if self._brain_consolidator is None:
+            return
+        try:
+            result = await self._brain_consolidator.consolidate_window(
+                window_id=str(window.window_id),
+                user_name=ctx.user_name,
+                project_id=ctx.project_id,
+            )
+            logger.info("Brain pass for window {}: {}", window.window_id, result)
+        except Exception:
+            logger.exception("Brain pass failed for window {}", window.window_id)
 
     @staticmethod
     def _frozen_domain(window: SemanticWindowRecord) -> CompiledDomain:

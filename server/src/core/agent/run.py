@@ -485,6 +485,9 @@ class AgentRun:
     # (L1, L2) the agent uses for loops shown or opened in it.
     open_loops: List[Dict[str, Any]] = field(default_factory=list)
     open_loop_handles: Dict[str, str] = field(default_factory=dict)
+    # The agent's working memory for this question, and the Brain items in it.
+    working_memory: str = ""
+    brain_items_shown: List[str] = field(default_factory=list)
     # The agent's active vocabulary, loaded at the first search (None until
     # then), and which learned rewordings each search applied: first as
     # (tool, query, item key) from the tool, then as (call id, item key) once

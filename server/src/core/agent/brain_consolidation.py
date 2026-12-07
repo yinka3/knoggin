@@ -1,0 +1,352 @@
+"""The brain stage: one model call per semantic window and agent.
+
+After a window completes, each agent that talked in it gets one pass. The
+model reads the window and returns small updates: procedures, user-model
+statements, and domain lessons it proposes; judgments on items that were
+shown, suspended, or current; and open loops the agent missed. Only items
+backed by messages in the window are applied, each citing them as supports.
+
+The pass is best effort and runs at most once per window: it never fails or
+delays memory building, and a pass that fails is not retried.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Literal, Optional, Sequence
+
+from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field
+
+from common.utils.prompt_loader import load_named_prompt
+from core.agent.brain_store import BrainStore
+from core.project.open_loops import OpenLoopStore
+
+_MESSAGE_CHARS = 2_000
+_MAX_MESSAGES = 80
+
+
+class _Draft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ProcedureDraft(_Draft):
+    when: str = Field(min_length=1, max_length=200)
+    steps: List[str] = Field(min_length=1, max_length=6)
+    pitfall: Optional[str] = Field(default=None, max_length=300)
+    keywords: List[str] = Field(min_length=1, max_length=6)
+    evidence: List[str] = Field(min_length=1, max_length=10)
+
+
+class StatementDraft(_Draft):
+    statement: str = Field(min_length=1, max_length=300)
+    evidence: List[str] = Field(min_length=1, max_length=10)
+
+
+class DomainDraft(_Draft):
+    topic: str = Field(min_length=1, max_length=80)
+    lesson: str = Field(min_length=1, max_length=300)
+    keywords: List[str] = Field(min_length=1, max_length=6)
+    evidence: List[str] = Field(min_length=1, max_length=10)
+
+
+class JudgmentDraft(_Draft):
+    item: str = Field(min_length=1, max_length=10)
+    verdict: Literal["held_up", "pushed_back", "confirm", "retire"]
+    evidence: List[str] = Field(default_factory=list, max_length=10)
+
+
+class LoopDraft(_Draft):
+    kind: Literal["commitment", "follow_up", "hypothesis"]
+    statement: str = Field(min_length=1, max_length=500)
+    mention_terms: List[str] = Field(default_factory=list, max_length=5)
+    at_next_session: bool = True
+    evidence: List[str] = Field(min_length=1, max_length=10)
+
+
+class BrainConsolidation(_Draft):
+    procedures: List[ProcedureDraft] = Field(default_factory=list, max_length=3)
+    user_model: List[StatementDraft] = Field(default_factory=list, max_length=3)
+    domain_lessons: List[DomainDraft] = Field(default_factory=list, max_length=3)
+    judgments: List[JudgmentDraft] = Field(default_factory=list, max_length=30)
+    open_loops: List[LoopDraft] = Field(default_factory=list, max_length=3)
+
+
+def _normalize(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s'-]", " ", text.casefold()).split())[:250]
+
+
+@dataclass
+class AgentWindow:
+    """One agent's messages in one window, with the handles the prompt uses."""
+
+    agent_id: str
+    messages: List[Dict[str, Any]]
+    handles: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for index, message in enumerate(self.messages[-_MAX_MESSAGES:], start=1):
+            self.handles[f"M{index}"] = message
+
+    @property
+    def user_message_ids(self) -> List[int]:
+        return [m["message_id"] for m in self.messages if m["role"] == "user"]
+
+    def evidence(self, handles: Sequence[str]) -> List[Dict[str, Any]]:
+        return [self.handles[h] for h in dict.fromkeys(handles) if h in self.handles]
+
+
+def _describe(item: Dict[str, Any]) -> str:
+    payload = item["payload"]
+    layer = item["layer"]
+    if layer == "procedure":
+        return f"procedure for {payload.get('when')}: {'; '.join(payload.get('steps') or [])}"
+    if layer == "user_model":
+        return f"user tends to: {payload.get('statement')}"
+    if layer == "vocabulary":
+        return f'"{payload.get("user_term")}" means {payload.get("canonical_term")}'
+    if payload.get("kind") == "domain":
+        return f"lesson on {payload.get('topic')}: {payload.get('lesson')}"
+    return str(payload)
+
+
+def build_prompt_input(
+    window: AgentWindow,
+    view: Dict[str, List[Dict[str, Any]]],
+    open_loops: Sequence[str],
+) -> tuple[str, Dict[str, Dict[str, Any]]]:
+    """The user message for the model, and the B handles it may judge."""
+
+    lines = ["CONVERSATION (this window, oldest first):"]
+    for handle, message in window.handles.items():
+        text = message["content"][:_MESSAGE_CHARS]
+        lines.append(f"[{handle}] {message['role']}: {text}")
+    items: Dict[str, Dict[str, Any]] = {}
+
+    def section(title: str, rows: List[Dict[str, Any]], kind: str, extra=None) -> None:
+        lines.extend(["", f"{title}:"])
+        if not rows:
+            lines.append("(none)")
+        for row in rows:
+            handle = f"B{len(items) + 1}"
+            items[handle] = {**row, "kind": kind}
+            detail = extra(row) if extra else ""
+            lines.append(f"[{handle}] {_describe(row)}{detail}")
+
+    by_message = {m["message_id"]: h for h, m in window.handles.items()}
+    section(
+        "ITEMS SHOWN TO THE AGENT WHILE ANSWERING", view["shown"], "shown",
+        lambda row: f" (shown for {by_message.get(row['user_message_id'], 'an earlier message')})",
+    )
+    section(
+        "SUSPENDED (their evidence changed)", view["suspended"], "suspended",
+        lambda row: "; evidence now reads: " + " | ".join(
+            text[:400] for text in (row.get("evidence") or [])
+        ) if row.get("evidence") else "; its evidence is gone",
+    )
+    section("CURRENT", view["current"], "current")
+    lines.extend(["", "OPEN LOOPS:"])
+    if open_loops:
+        lines.extend(f"- {statement}" for statement in open_loops)
+    else:
+        lines.append("(none)")
+    return "\n".join(lines), items
+
+
+class BrainConsolidator:
+    """Runs the brain stage for one window."""
+
+    def __init__(self, llm, *, postgres, model: Optional[str] = None) -> None:
+        self._llm = llm
+        self._postgres = postgres
+        self._model = model
+
+    async def consolidate_window(
+        self, *, window_id: str, user_name: str, project_id: str
+    ) -> Dict[str, int]:
+        """Apply one window's lessons to each agent that talked in it, once."""
+
+        claimed = await self._postgres.fetch_one(
+            """
+            INSERT INTO public.brain_window_passes (window_id, project_id)
+            SELECT %(window_id)s, project.project_id FROM public.projects AS project
+            WHERE project.project_id = %(project_id)s AND project.user_name = %(user_name)s
+            ON CONFLICT DO NOTHING
+            RETURNING window_id
+            """,
+            {"window_id": window_id, "project_id": project_id, "user_name": user_name},
+        )
+        if claimed is None:
+            return {"agents": 0, "applied": 0}
+        rows = await self._postgres.fetch_all(
+            """
+            SELECT membership.message_id, membership.session_id, membership.role,
+                   membership.exchange_user_message_id, message.content,
+                   COALESCE(session.agent_id, (
+                       SELECT agent.agent_id FROM public.agents AS agent
+                       WHERE agent.user_name = session.user_name AND agent.is_default
+                       ORDER BY agent.agent_id LIMIT 1
+                   )) AS agent_id
+            FROM public.project_semantic_window_messages AS membership
+            JOIN public.messages AS message
+              ON message.message_id = membership.message_id
+             AND message.project_id = membership.project_id
+             AND message.session_id = membership.session_id
+            JOIN public.sessions AS session
+              ON session.session_id = membership.session_id
+             AND session.project_id = membership.project_id
+            WHERE membership.window_id = %(window_id)s
+              AND membership.project_id = %(project_id)s
+              AND session.user_name = %(user_name)s
+              AND message.lifecycle_state <> 'forgotten'
+            ORDER BY membership.ordinal
+            """,
+            {"window_id": window_id, "project_id": project_id, "user_name": user_name},
+        )
+        by_agent: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            if row["agent_id"]:
+                by_agent.setdefault(row["agent_id"], []).append(dict(row))
+        applied = 0
+        for agent_id, messages in by_agent.items():
+            try:
+                applied += await self._consolidate_agent(
+                    AgentWindow(agent_id, messages), user_name=user_name, project_id=project_id
+                )
+            except Exception:
+                logger.exception("Brain pass failed for agent {} in window {}", agent_id, window_id)
+        return {"agents": len(by_agent), "applied": applied}
+
+    async def _consolidate_agent(
+        self, window: AgentWindow, *, user_name: str, project_id: str
+    ) -> int:
+        store = BrainStore(self._postgres, user_name=user_name, agent_id=window.agent_id)
+        loops = OpenLoopStore(self._postgres, user_name=user_name, project_id=project_id)
+        view = await store.consolidation_view(
+            project_id=project_id, user_message_ids=window.user_message_ids
+        )
+        open_rows = await self._postgres.fetch_all(
+            "SELECT statement FROM public.project_open_loops "
+            "WHERE project_id = %(project_id)s AND status = 'open' "
+            "ORDER BY created_at DESC LIMIT 20",
+            {"project_id": project_id},
+        )
+        user_input, items = build_prompt_input(
+            window, view, [row["statement"] for row in open_rows]
+        )
+        output = await self._llm.generate_structured(
+            response_model=BrainConsolidation,
+            system=load_named_prompt("consolidate_brain", user_name=user_name),
+            user=user_input,
+            model=self._model,
+            temperature=0.2,
+        )
+        return await self.apply(
+            output, window=window, items=items, store=store, loops=loops,
+            project_id=project_id,
+            existing_loops={row["statement"].casefold() for row in open_rows},
+        )
+
+    async def apply(
+        self,
+        output: BrainConsolidation,
+        *,
+        window: AgentWindow,
+        items: Dict[str, Dict[str, Any]],
+        store: BrainStore,
+        loops: OpenLoopStore,
+        project_id: str,
+        existing_loops: set[str],
+    ) -> int:
+        """Write what the model returned; anything without window evidence is dropped."""
+
+        applied = 0
+
+        def evidence_ids(handles: Sequence[str]) -> List[int]:
+            return [message["message_id"] for message in window.evidence(handles)]
+
+        touched: List[str] = []
+        retire: List[str] = []
+        async with self._postgres.transaction() as cursor:
+            learned = (
+                [("procedure", f"procedure:{_normalize(d.when)}", {
+                    "when": d.when, "steps": d.steps, "pitfall": d.pitfall,
+                    "keywords": d.keywords,
+                }, d.evidence) for d in output.procedures]
+                + [("user_model", f"user:{_normalize(d.statement)}", {
+                    "statement": d.statement,
+                }, d.evidence) for d in output.user_model]
+                + [("track_record", f"domain:{_normalize(d.topic)}", {
+                    "kind": "domain", "topic": d.topic, "lesson": d.lesson,
+                    "keywords": d.keywords,
+                }, d.evidence) for d in output.domain_lessons]
+            )
+            seen_keys: set[str] = set()
+            for layer, key, payload, handles in learned:
+                ids = evidence_ids(handles)
+                # One window confirms an item once, however often it repeats it.
+                if not ids or not key.split(":", 1)[1] or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                await store.learn(
+                    cursor, layer=layer, key=key, payload=payload,
+                    project_id=project_id, evidence_message_ids=ids,
+                )
+                applied += 1
+            await cursor.execute(
+                "SELECT item_id FROM public.brain_items WHERE user_name = %(u)s "
+                "AND agent_id = %(a)s AND item_key = ANY(%(keys)s)",
+                {"u": store.user_name, "a": store.agent_id, "keys": list(seen_keys)},
+            )
+            touched.extend(str(row["item_id"]) for row in await cursor.fetchall())
+
+            for judgment in output.judgments:
+                item = items.get(judgment.item)
+                if item is None or not _allowed(item["kind"], judgment.verdict):
+                    continue
+                item_id = str(item["item_id"])
+                ids = evidence_ids(judgment.evidence)
+                if judgment.verdict == "confirm" and not ids:
+                    continue  # a suspended item comes back only on evidence
+                await store.judge(
+                    cursor, item_id=item_id, verdict=judgment.verdict,
+                    project_id=project_id, evidence_message_ids=ids,
+                )
+                touched.append(item_id)
+                # Push-back retires a statement about the user outright.
+                if judgment.verdict == "retire" or (
+                    judgment.verdict == "pushed_back" and item["layer"] == "user_model"
+                ):
+                    retire.append(item_id)
+                applied += 1
+            await store.rescore(cursor, list(dict.fromkeys(touched)), retire=retire)
+            await store.mark_judged(
+                cursor, project_id=project_id, user_message_ids=window.user_message_ids
+            )
+
+        for draft in output.open_loops:
+            evidence = window.evidence(draft.evidence)
+            if not evidence or draft.statement.casefold() in existing_loops:
+                continue
+            first = evidence[0]
+            try:
+                await loops.open(
+                    kind=draft.kind, statement=draft.statement,
+                    session_id=first["session_id"], agent_id=window.agent_id,
+                    source_message_id=first["exchange_user_message_id"],
+                    mention_terms=draft.mention_terms,
+                    at_next_session=draft.at_next_session or not draft.mention_terms,
+                )
+                applied += 1
+            except ValueError as exc:
+                logger.info("Brain pass skipped an open loop: {}", exc)
+        return applied
+
+
+def _allowed(kind: str, verdict: str) -> bool:
+    return verdict in {
+        "shown": {"held_up", "pushed_back"},
+        "suspended": {"confirm", "retire"},
+        "current": {"retire"},
+    }[kind]

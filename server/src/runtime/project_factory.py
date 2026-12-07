@@ -15,6 +15,7 @@ from common.scoping import (
     require_scope_value,
     require_visible_project_ids,
 )
+from core.agent.brain_consolidation import BrainConsolidator
 from core.ingestion.entity_build import EntityBuildService
 from core.ingestion.project_semantic_processor import ProjectSemanticProcessor
 from core.ingestion.relationship_extractor import RelationshipExtractor
@@ -326,6 +327,15 @@ class ProjectRuntimeFactory:
             context_maintainer=ContextMaintainer(
                 llm=resources.llm_service,
                 model=developer_settings.ingestion.context.maintenance_model,
+            ),
+            brain_consolidator=(
+                BrainConsolidator(
+                    resources.llm_service,
+                    postgres=resources.postgres,
+                    model=developer_settings.brain.model,
+                )
+                if developer_settings.brain.consolidation_enabled
+                else None
             ),
             context_projection=context_projection,
             entity_builder=EntityBuildService(

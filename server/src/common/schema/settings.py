@@ -307,6 +307,15 @@ class IngestionNoticeSettings(ConfigModel):
     max_wait_minutes: int = Field(24 * 60, ge=1, le=7 * 24 * 60)
 
 
+class BrainSettings(ConfigModel):
+    """The agent Brain's consolidation pass after each semantic window."""
+
+    # One model call per window for each agent that talked in it.
+    consolidation_enabled: bool = True
+    # Optional model override; otherwise the extraction model.
+    model: str | None = None
+
+
 class WebCacheSettings(ConfigModel):
     """Web pages the agent read, kept so a later run can re-read them."""
 
@@ -366,6 +375,7 @@ class DeveloperSettings(ConfigModel):
     background_tasks: BackgroundTaskSettings = Field(default_factory=BackgroundTaskSettings)
     tools: ToolSettings = Field(default_factory=ToolSettings)
     web_cache: WebCacheSettings = Field(default_factory=WebCacheSettings)
+    brain: BrainSettings = Field(default_factory=BrainSettings)
     chat_compaction: ChatCompactionSettings = Field(default_factory=ChatCompactionSettings)
     ingestion_notices: IngestionNoticeSettings = Field(default_factory=IngestionNoticeSettings)
     run_events: RunEventSettings = Field(default_factory=RunEventSettings)

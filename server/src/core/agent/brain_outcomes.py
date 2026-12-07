@@ -89,9 +89,14 @@ class BrainOutcome:
     tool_uses: list[ToolUse] = field(default_factory=list)
     rewordings: list[Rewording] = field(default_factory=list)
     vocabulary_results: list[VocabularyResult] = field(default_factory=list)
+    # Items shown in working memory; the brain stage judges them later.
+    shown_item_ids: list[str] = field(default_factory=list)
 
     def is_empty(self) -> bool:
-        return not (self.tool_uses or self.rewordings or self.vocabulary_results)
+        return not (
+            self.tool_uses or self.rewordings or self.vocabulary_results
+            or self.shown_item_ids
+        )
 
 
 def content_words(text: str) -> list[str]:
@@ -180,4 +185,5 @@ def derive_outcome(run: "AgentRun") -> BrainOutcome:
         ],
         rewordings=_rewordings(run.admitted_calls, cited_calls),
         vocabulary_results=applied,
+        shown_item_ids=list(getattr(run, "brain_items_shown", ()) or ()),
     )

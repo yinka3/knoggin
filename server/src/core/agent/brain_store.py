@@ -25,12 +25,12 @@ from core.agent.brain_outcomes import BrainOutcome, tool_key, vocabulary_key
 
 _RESCORE = """
     UPDATE public.brain_items AS item
-    SET strength = CASE item.layer
-            WHEN 'track_record' THEN (item.successes + 1.0) / (item.uses + 2.0)
+    SET strength = CASE
+            WHEN item.item_key LIKE 'tools:%%' THEN (item.successes + 1.0) / (item.uses + 2.0)
             ELSE item.successes / (item.successes + item.failures + 1.0)
         END,
         status = CASE
-            WHEN item.layer = 'track_record' THEN
+            WHEN item.item_key LIKE 'tools:%%' THEN
                 CASE WHEN item.uses >= 3 THEN 'active' ELSE 'candidate' END
             WHEN item.failures >= 3
                  AND item.successes / (item.successes + item.failures + 1.0) < 0.25
@@ -45,6 +45,11 @@ _RESCORE = """
       AND item.agent_id = %(agent_id)s
       AND item.item_key = ANY(%(keys)s)
 """
+_RESCORE_BY_ID = _RESCORE.replace(
+    "item.item_key = ANY(%(keys)s)", "item.item_id = ANY(%(item_ids)s::uuid[])"
+)
+# The layers the brain stage writes and judges, and what it may re-check.
+CONSOLIDATED_LAYERS = ("procedure", "user_model", "track_record")
 
 
 class BrainStore:
@@ -125,6 +130,34 @@ class BrainStore:
                 touched.append(result.item_key)
                 if result.cited:
                     supported.append(result.item_key)
+            if outcome.shown_item_ids and support_message_id is not None:
+                await cursor.execute(
+                    """
+                    INSERT INTO public.brain_item_exposures (
+                        item_id, project_id, user_message_id
+                    )
+                    SELECT item.item_id, %(project_id)s, %(message_id)s
+                    FROM public.brain_items AS item
+                    WHERE item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
+                      AND item.item_id = ANY(%(item_ids)s::uuid[])
+                    ON CONFLICT DO NOTHING
+                    """,
+                    self._params(
+                        project_id=project_id, message_id=support_message_id,
+                        item_ids=list(outcome.shown_item_ids),
+                    ),
+                )
+                # Vocabulary and tool statistics count their own uses.
+                await cursor.execute(
+                    """
+                    UPDATE public.brain_items
+                    SET uses = uses + 1, updated_at = now()
+                    WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+                      AND item_id = ANY(%(item_ids)s::uuid[])
+                      AND layer <> 'vocabulary' AND item_key NOT LIKE 'tools:%%'
+                    """,
+                    self._params(item_ids=list(outcome.shown_item_ids)),
+                )
             if supported and support_message_id is not None:
                 await cursor.execute(
                     """
@@ -143,6 +176,223 @@ class BrainStore:
                     ),
                 )
             await cursor.execute(_RESCORE, self._params(keys=list(dict.fromkeys(touched))))
+
+    async def learn(
+        self,
+        cursor,
+        *,
+        layer: str,
+        key: str,
+        payload: Dict[str, Any],
+        project_id: str,
+        evidence_message_ids: Sequence[int],
+    ) -> None:
+        """Propose or reconfirm one item from a window, citing its messages."""
+        await cursor.execute(
+            _UPSERT,
+            self._params(
+                layer=layer, key=key, payload=json.dumps(payload), project_id=project_id,
+                uses=0, successes=1, failures=0, confirmed=True,
+            ),
+        )
+        await self._add_supports(cursor, project_id, evidence_message_ids, key=key)
+
+    async def judge(
+        self,
+        cursor,
+        *,
+        item_id: str,
+        verdict: str,
+        project_id: str,
+        evidence_message_ids: Sequence[int] = (),
+    ) -> None:
+        """Apply one judgment: held_up and confirm count for the item,
+        pushed_back against it, and retire ends it."""
+        if verdict in {"held_up", "confirm"}:
+            await cursor.execute(
+                """
+                UPDATE public.brain_items
+                SET successes = successes + 1, last_confirmed_at = now(), updated_at = now()
+                WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+                  AND item_id = %(item_id)s
+                """,
+                self._params(item_id=item_id),
+            )
+            await self._add_supports(cursor, project_id, evidence_message_ids, item_id=item_id)
+        elif verdict == "pushed_back":
+            await cursor.execute(
+                """
+                UPDATE public.brain_items
+                SET failures = failures + 1, updated_at = now()
+                WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+                  AND item_id = %(item_id)s
+                """,
+                self._params(item_id=item_id),
+            )
+
+    async def rescore(self, cursor, item_ids: Sequence[str], *, retire: Sequence[str] = ()) -> None:
+        """Re-score items after judgments, then retire the ones ended outright."""
+        if item_ids:
+            await cursor.execute(_RESCORE_BY_ID, self._params(item_ids=list(item_ids)))
+        if retire:
+            await cursor.execute(
+                """
+                UPDATE public.brain_items SET status = 'retired', updated_at = now()
+                WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+                  AND item_id = ANY(%(item_ids)s::uuid[])
+                """,
+                self._params(item_ids=list(retire)),
+            )
+
+    async def _add_supports(
+        self, cursor, project_id: str, message_ids: Sequence[int],
+        *, key: str | None = None, item_id: str | None = None,
+    ) -> None:
+        if not message_ids:
+            return
+        selector = "item.item_key = %(key)s" if key is not None else "item.item_id = %(item_id)s"
+        await cursor.execute(
+            f"""
+            INSERT INTO public.brain_item_supports (item_id, support_kind, ref_id, project_id)
+            SELECT item.item_id, 'message', ref.ref_id, %(project_id)s
+            FROM public.brain_items AS item
+            CROSS JOIN unnest(%(refs)s::text[]) AS ref(ref_id)
+            WHERE item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
+              AND {selector}
+            ON CONFLICT DO NOTHING
+            """,
+            self._params(
+                project_id=project_id, key=key, item_id=item_id,
+                refs=[str(message_id) for message_id in dict.fromkeys(message_ids)],
+            ),
+        )
+
+    async def consolidation_view(
+        self, *, project_id: str, user_message_ids: Sequence[int]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """What the brain stage reads for one agent and one window.
+
+        - shown: items shown while answering these user messages, not yet judged;
+        - suspended: items whose evidence in this project changed, with the
+          current text of their remaining supporting messages;
+        - current: the strongest active and candidate items it may retire.
+        """
+        params = self._params(
+            project_id=project_id, message_ids=list(user_message_ids),
+            layers=list(CONSOLIDATED_LAYERS),
+        )
+        shown = await self.client.fetch_all(
+            """
+            SELECT DISTINCT ON (item.item_id) item.item_id, item.layer, item.payload,
+                   exposure.user_message_id
+            FROM public.brain_item_exposures AS exposure
+            JOIN public.brain_items AS item ON item.item_id = exposure.item_id
+            WHERE exposure.project_id = %(project_id)s
+              AND exposure.user_message_id = ANY(%(message_ids)s)
+              AND NOT exposure.judged
+              AND item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
+              AND item.status <> 'retired'
+            ORDER BY item.item_id, exposure.user_message_id
+            """,
+            params,
+        )
+        suspended = await self.client.fetch_all(
+            """
+            SELECT item.item_id, item.layer, item.payload,
+                   array_agg(message.content ORDER BY message.message_id)
+                       FILTER (WHERE message.content IS NOT NULL) AS evidence
+            FROM public.brain_items AS item
+            JOIN public.brain_item_supports AS support
+              ON support.item_id = item.item_id AND support.project_id = %(project_id)s
+            LEFT JOIN public.messages AS message
+              ON message.project_id = support.project_id
+             AND message.message_id::text = support.ref_id
+             AND message.lifecycle_state <> 'forgotten'
+            WHERE item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
+              AND item.status = 'suspended'
+            GROUP BY item.item_id, item.layer, item.payload
+            ORDER BY max(item.updated_at) DESC
+            LIMIT 10
+            """,
+            params,
+        )
+        current = await self.client.fetch_all(
+            """
+            SELECT item_id, layer, payload FROM public.brain_items
+            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+              AND status IN ('active', 'candidate')
+              AND layer = ANY(%(layers)s)
+              AND item_key NOT LIKE 'tools:%%'
+            ORDER BY strength DESC, updated_at DESC
+            LIMIT 30
+            """,
+            params,
+        )
+
+        def rows(found) -> List[Dict[str, Any]]:
+            items = []
+            for row in found:
+                item = dict(row)
+                if isinstance(item["payload"], str):
+                    item["payload"] = json.loads(item["payload"])
+                items.append(item)
+            return items
+
+        return {"shown": rows(shown), "suspended": rows(suspended), "current": rows(current)}
+
+    async def mark_judged(self, cursor, *, project_id: str, user_message_ids: Sequence[int]) -> None:
+        """Exposures for these messages have had their outcome judged."""
+        await cursor.execute(
+            """
+            UPDATE public.brain_item_exposures AS exposure SET judged = true
+            FROM public.brain_items AS item
+            WHERE item.item_id = exposure.item_id
+              AND item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
+              AND exposure.project_id = %(project_id)s
+              AND exposure.user_message_id = ANY(%(message_ids)s)
+            """,
+            self._params(project_id=project_id, message_ids=list(user_message_ids)),
+        )
+
+    async def active_items(self) -> List[Dict[str, Any]]:
+        """Every active item of this agent, strongest first, for working memory."""
+        rows = await self.client.fetch_all(
+            """
+            SELECT item_id, layer, item_key, payload, learned_in, strength,
+                   uses, successes, failures
+            FROM public.brain_items
+            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+              AND status = 'active'
+            ORDER BY strength DESC, item_key
+            LIMIT 400
+            """,
+            self._params(),
+        )
+        items = []
+        for row in rows:
+            item = dict(row)
+            if isinstance(item["payload"], str):
+                item["payload"] = json.loads(item["payload"])
+            item["learned_in"] = list(item["learned_in"] or [])
+            item["strength"] = float(item["strength"])
+            items.append(item)
+        return items
+
+    async def project_labels(self, project_ids: Sequence[str]) -> Dict[str, Dict[str, str]]:
+        """Name and one-line description of this user's projects, for labels."""
+        if not project_ids:
+            return {}
+        rows = await self.client.fetch_all(
+            """
+            SELECT project_id, name, description FROM public.projects
+            WHERE user_name = %(user_name)s AND project_id = ANY(%(project_ids)s)
+            """,
+            self._params(project_ids=list(dict.fromkeys(project_ids))),
+        )
+        return {
+            row["project_id"]: {"name": row["name"], "description": row["description"] or ""}
+            for row in rows
+        }
 
     async def active_vocabulary(self) -> Sequence[Dict[str, Any]]:
         """Active rewordings, strongest first, with the projects they came from."""
@@ -234,6 +484,13 @@ async def forget_messages_in_brain(cursor, *, project_id: str, message_ids: Sequ
     """Forgotten messages no longer support anything the Brain learned."""
     if not message_ids:
         return
+    await cursor.execute(
+        """
+        DELETE FROM public.brain_item_exposures
+        WHERE project_id = %(project_id)s AND user_message_id = ANY(%(message_ids)s)
+        """,
+        {"project_id": project_id, "message_ids": list(message_ids)},
+    )
     await _drop_supports(
         cursor,
         """
@@ -279,3 +536,79 @@ async def forget_project_in_brain(cursor, *, user_name: str, project_id: str) ->
         """,
         {"user_name": user_name, "project_id": project_id},
     )
+
+
+# How long Brain items last without fresh evidence (see upkeep_brain).
+CANDIDATE_DAYS = 60
+SUSPENDED_DAYS = 60
+USER_MODEL_DAYS = 90
+LEARNED_DAYS = 180
+RETIRED_DAYS = 180
+EXPOSURE_DAYS = 30
+
+
+async def upkeep_brain(client, *, user_name: str) -> Dict[str, int]:
+    """Let unused and unconfirmed items fade, for every agent of one user.
+
+    Being wrong is cheap because it does not last: a proposal no later window
+    confirmed is deleted, a statement about the user that was not reconfirmed
+    retires first, and anything left suspended is retired. Tool statistics are
+    counts, not beliefs, and never fade.
+    """
+    user_name = require_scope_value(user_name, "user_name", "upkeep_brain")
+    params = {
+        "user_name": user_name,
+        "candidate_days": CANDIDATE_DAYS, "suspended_days": SUSPENDED_DAYS,
+        "user_model_days": USER_MODEL_DAYS, "learned_days": LEARNED_DAYS,
+        "retired_days": RETIRED_DAYS, "exposure_days": EXPOSURE_DAYS,
+    }
+    counts: Dict[str, int] = {}
+    async with client.transaction() as cursor:
+        await cursor.execute(
+            """
+            DELETE FROM public.brain_items
+            WHERE user_name = %(user_name)s AND status = 'candidate'
+              AND item_key NOT LIKE 'tools:%%'
+              AND updated_at < now() - make_interval(days => %(candidate_days)s)
+            """,
+            params,
+        )
+        counts["candidates_deleted"] = cursor.rowcount
+        await cursor.execute(
+            """
+            UPDATE public.brain_items SET status = 'retired', updated_at = now()
+            WHERE user_name = %(user_name)s AND item_key NOT LIKE 'tools:%%'
+              AND (
+                  (status = 'suspended'
+                   AND updated_at < now() - make_interval(days => %(suspended_days)s))
+                  OR (status = 'active' AND layer = 'user_model'
+                      AND COALESCE(last_confirmed_at, created_at)
+                          < now() - make_interval(days => %(user_model_days)s))
+                  OR (status = 'active' AND layer <> 'user_model'
+                      AND COALESCE(last_confirmed_at, created_at)
+                          < now() - make_interval(days => %(learned_days)s))
+              )
+            """,
+            params,
+        )
+        counts["retired"] = cursor.rowcount
+        await cursor.execute(
+            """
+            DELETE FROM public.brain_items
+            WHERE user_name = %(user_name)s AND status = 'retired'
+              AND updated_at < now() - make_interval(days => %(retired_days)s)
+            """,
+            params,
+        )
+        counts["retired_deleted"] = cursor.rowcount
+        await cursor.execute(
+            """
+            DELETE FROM public.brain_item_exposures AS exposure
+            USING public.brain_items AS item
+            WHERE item.item_id = exposure.item_id AND item.user_name = %(user_name)s
+              AND exposure.created_at < now() - make_interval(days => %(exposure_days)s)
+            """,
+            params,
+        )
+        counts["exposures_deleted"] = cursor.rowcount
+    return counts

@@ -65,6 +65,11 @@ PIPELINE_PROMPTS: Dict[str, PromptDefinition] = {
         "Maintain Context",
         frozenset({"user_name"}),
     ),
+    "consolidate_brain": PromptDefinition(
+        "prompts/brain.md",
+        "Consolidate Brain",
+        frozenset({"user_name"}),
+    ),
 }
 
 _prompt_cache: Dict[Path, tuple[int, Dict[str, str]]] = {}

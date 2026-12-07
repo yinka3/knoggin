@@ -72,6 +72,7 @@ from core.agent.tools.registry import (
     get_tool_definition,
     install_tool_runtime,
 )
+from core.agent.working_memory import select_working_memory
 from core.knowledge.context.render import render_context_model_input
 from core.project.open_loops import OpenLoopStore
 from infrastructure.llm_client import LLMService
@@ -256,6 +257,7 @@ class AgentExecutor:
         project_context = ""
         documents_context = ""
         await self._load_open_loops()
+        await self._load_working_memory()
 
         last_result = None
 
@@ -867,6 +869,7 @@ class AgentExecutor:
                 document_focus_context=document_focus_context,
                 agent_brain=self.ctx.brain, project_brief=project_brief,
                 open_loops=self._open_loops_text(),
+                working_memory=self.ctx.working_memory,
                 project_context=context, runtime_instructions=runtime_instructions,
                 is_community=self.ctx.is_community,
                 participants=self.ctx.current_participants, phase=phase,
@@ -1542,6 +1545,34 @@ class AgentExecutor:
         self.ctx.open_loops = fired
         for index, loop in enumerate(fired, start=1):
             self.ctx.open_loop_handles[f"L{index}"] = str(loop["loop_id"])
+
+    async def _load_working_memory(self) -> None:
+        """Pick what the agent's Brain has learned that bears on this question.
+
+        Never fails the run: without it the agent answers as it did before.
+        """
+
+        postgres = getattr(self.tools, "postgres", None)
+        agent_id = str(getattr(self.ctx.agent.config, "id", "") or "")
+        if postgres is None or not agent_id or self.ctx.is_community:
+            return
+        try:
+            store = BrainStore(postgres, user_name=self.ctx.user_name, agent_id=agent_id)
+            items = await store.active_items()
+            if not items:
+                return
+            projects = await store.project_labels(
+                [project for item in items for project in item["learned_in"]]
+            )
+            memory = select_working_memory(
+                items, query=self.ctx.user_query, project_id=self.ctx.project_id,
+                projects=projects,
+            )
+        except Exception:
+            logger.exception("AgentExecutor: could not load working memory")
+            return
+        self.ctx.working_memory = memory.text()
+        self.ctx.brain_items_shown = memory.shown_item_ids
 
     def _open_loops_text(self) -> str:
         if not self.ctx.open_loops:

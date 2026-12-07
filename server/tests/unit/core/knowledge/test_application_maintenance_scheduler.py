@@ -310,3 +310,48 @@ async def test_duplicate_review_runs_once_per_interval_and_only_with_candidates(
     disabled = _duplicate_scheduler(DuplicateService(candidates=True), enabled=False)
     await disabled.run_once()
     assert await disabled.review_duplicates_if_due() is None
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_brain_upkeep_runs_every_interval_and_survives_a_failure():
+    attempts = 0
+    recovered = asyncio.Event()
+
+    async def upkeep():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("database busy")
+        recovered.set()
+        return {}
+
+    scheduler = ApplicationMaintenanceScheduler(
+        maintenance_service=FakeMaintenanceService(),
+        user_name="ada",
+        brain_upkeep=upkeep,
+        interval_seconds=0.01,
+    )
+    try:
+        await scheduler.start()
+        await asyncio.wait_for(recovered.wait(), timeout=2)
+        assert attempts >= 2
+    finally:
+        await scheduler.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_project_manager_runs_brain_upkeep_for_its_user(monkeypatch):
+    calls = []
+
+    async def upkeep(client, *, user_name):
+        calls.append((client, user_name))
+        return {"retired": 1}
+
+    monkeypatch.setattr("core.project.project_manager.upkeep_brain", upkeep)
+    manager = ProjectManager.__new__(ProjectManager)
+    manager.pg, manager.user_name = object(), "ada"
+
+    assert await manager.upkeep_brain() == {"retired": 1}
+    assert calls == [(manager.pg, "ada")]

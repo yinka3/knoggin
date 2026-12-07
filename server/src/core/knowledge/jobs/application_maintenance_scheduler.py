@@ -32,6 +32,7 @@ class ApplicationMaintenanceScheduler:
         artifact_retention_writer: ArtifactRetentionWriter | None = None,
         project_file_cleanup: Callable[[], Awaitable[None]] | None = None,
         web_cache_cleanup: Callable[[], Awaitable[int]] | None = None,
+        brain_upkeep: Callable[[], Awaitable[object]] | None = None,
         background_work: BackgroundWorkCoordinator | None = None,
         config_manager: ConfigManager | None = None,
         interval_seconds: float = 300.0,
@@ -43,6 +44,7 @@ class ApplicationMaintenanceScheduler:
         self.artifact_retention_writer = artifact_retention_writer
         self.project_file_cleanup = project_file_cleanup
         self.web_cache_cleanup = web_cache_cleanup
+        self.brain_upkeep = brain_upkeep
         self.background_work = background_work
         self._config_manager = config_manager
         self.interval_seconds = float(interval_seconds)
@@ -155,6 +157,13 @@ class ApplicationMaintenanceScheduler:
                         raise
                     except Exception:
                         logger.exception("Web page cache cleanup failed")
+                if self.brain_upkeep is not None:
+                    try:
+                        await self.brain_upkeep()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Brain upkeep failed")
                 try:
                     await self.run_once()
                 except asyncio.CancelledError:
