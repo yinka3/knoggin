@@ -145,7 +145,7 @@ The language model is the exception. By default Knoggin uses OpenRouter, so this
 - web search queries, when web tools are enabled;
 - JEV requests, when JEV is enabled (it is off by default).
 
-To keep everything on your machine, point Knoggin at a local model server (see below).
+To keep everything on your machine, point Knoggin at a local model server (see below). A model server you run yourself on another machine works the same way; see [Using a remote model server](#using-a-remote-model-server).
 
 ## Using a local model
 
@@ -215,6 +215,30 @@ Without a GPU, the Compose Ollama runs models on the CPU. To give it an NVIDIA G
    ```bash
    docker compose --profile ollama -f docker-compose.yml -f docker-compose.gpu.yml up -d
    ```
+
+## Using a remote model server
+
+The model server can run on another machine, such as a GPU server or cloud VM, while Knoggin and your memory stay on yours. Set `base_url` to the server's address, and if it asks for a key, put that in `LLM_SERVER_API_KEY`. Your `OPENROUTER_API_KEY` is never sent to it.
+
+How to reach the server depends on how you run Knoggin:
+
+| Connection | Knoggin run directly | Knoggin's API in Compose |
+|---|---|---|
+| HTTPS address, e.g. `https://models.example.com/v1` | Works | Works |
+| VPN such as WireGuard or Tailscale, e.g. `http://10.0.0.5:11434/v1` | Works | Works |
+| SSH tunnel to `localhost`, e.g. `ssh -N -L 11434:localhost:11434 you@server` | Works | Doesn't work: rootless Docker keeps containers off your machine's `127.0.0.1` |
+
+For the API in Compose, set the address with `KNOGGIN_DOCKER_LLM_BASE_URL` in `.env` (see [Using a local model](#using-a-local-model)).
+
+Don't expose an unprotected model server to the internet. Ollama has no logins, so reach it over a VPN or SSH, or put it behind HTTPS with a key.
+
+An SSH tunnel stops when your machine sleeps or changes networks. `autossh` restarts it:
+
+```bash
+autossh -M 0 -N -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L 11434:localhost:11434 you@server
+```
+
+To check the setup, `POST /v1/settings/llm/check` reports whether Knoggin can reach the server, whether it accepts the key, whether your three models are there, and their context sizes.
 
 ## Configuration
 
