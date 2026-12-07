@@ -1558,6 +1558,7 @@ class AgentExecutor:
             return
         try:
             store = BrainStore(postgres, user_name=self.ctx.user_name, agent_id=agent_id)
+            await self._guess_question_type(store)
             items = await store.active_items()
             if not items:
                 return
@@ -1566,13 +1567,40 @@ class AgentExecutor:
             )
             memory = select_working_memory(
                 items, query=self.ctx.user_query, project_id=self.ctx.project_id,
-                projects=projects,
+                projects=projects, question_type=self.ctx.question_type_guess,
             )
         except Exception:
             logger.exception("AgentExecutor: could not load working memory")
             return
         self.ctx.working_memory = memory.text()
         self.ctx.brain_items_shown = memory.shown_item_ids
+
+    async def _guess_question_type(self, store: BrainStore) -> None:
+        """Embed the question once and guess its type from similar past ones.
+
+        The vector is kept for the end of the run, when the agent's own label
+        turns this question into an example for later guesses.
+        """
+
+        retrieval = getattr(self.tools, "knowledge_retrieval", None)
+        embedder = getattr(retrieval, "embedding_service", None)
+        if embedder is None:
+            return
+        try:
+            embedding = await embedder.encode_query(self.ctx.user_query)
+            fingerprint = embedder.configuration_fingerprint
+        except Exception:
+            logger.exception("AgentExecutor: could not embed the question")
+            return
+        self.ctx.question_embedding = list(embedding)
+        self.ctx.embedding_fingerprint = fingerprint
+        try:
+            self.ctx.question_type_guess = await store.guess_question_type(
+                embedding, fingerprint=fingerprint
+            )
+        except Exception:
+            # Without a guess, working memory shows the best tools across kinds.
+            logger.exception("AgentExecutor: could not guess the question type")
 
     def _open_loops_text(self) -> str:
         if not self.ctx.open_loops:

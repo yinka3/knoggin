@@ -490,6 +490,11 @@ class AgentRun:
     # The agent's working memory for this question, and the Brain items in it.
     working_memory: str = ""
     brain_items_shown: List[str] = field(default_factory=list)
+    # The question embedded once at the start, the configuration that made the
+    # vector, and the question type guessed from similar past questions.
+    question_embedding: Optional[List[float]] = None
+    embedding_fingerprint: Optional[str] = None
+    question_type_guess: Optional[str] = None
     # The agent's active vocabulary, loaded at the first search (None until
     # then), and which learned rewordings each search applied: first as
     # (tool, query, item key) from the tool, then as (call id, item key) once

@@ -21,7 +21,17 @@ import json
 from typing import Any, Dict, List, Sequence
 
 from common.scoping import require_scope_value
-from core.agent.brain_outcomes import BrainOutcome, tool_key, vocabulary_key
+from core.agent.brain_outcomes import (
+    GUESS_KEY,
+    BrainOutcome,
+    tool_key,
+    vocabulary_key,
+    vote_question_type,
+)
+
+# Each agent keeps this many recent labelled questions to guess from.
+MAX_QUESTION_EXAMPLES = 300
+_NEIGHBOURS = 7
 
 _RESCORE = """
     UPDATE public.brain_items AS item
@@ -158,6 +168,52 @@ class BrainStore:
                     """,
                     self._params(item_ids=list(outcome.shown_item_ids)),
                 )
+            if outcome.question_example is not None:
+                example = outcome.question_example
+                await cursor.execute(
+                    """
+                    INSERT INTO public.brain_question_examples (
+                        user_name, agent_id, project_id, user_message_id,
+                        question_type, embedding, embedding_fingerprint
+                    )
+                    SELECT %(user_name)s, agent.agent_id, %(project_id)s, %(message_id)s,
+                           %(question_type)s, %(embedding)s::vector, %(fingerprint)s
+                    FROM public.agents AS agent
+                    WHERE agent.agent_id = %(agent_id)s AND agent.user_name = %(user_name)s
+                    """,
+                    self._params(
+                        project_id=project_id, message_id=support_message_id,
+                        question_type=example.question_type,
+                        embedding=json.dumps(list(example.embedding)),
+                        fingerprint=example.fingerprint,
+                    ),
+                )
+                await cursor.execute(
+                    """
+                    DELETE FROM public.brain_question_examples
+                    WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+                      AND example_id NOT IN (
+                          SELECT example_id FROM public.brain_question_examples
+                          WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+                          ORDER BY created_at DESC, example_id
+                          LIMIT %(keep)s
+                      )
+                    """,
+                    self._params(keep=MAX_QUESTION_EXAMPLES),
+                )
+            if outcome.guess_matched is not None:
+                # How often the guessed type matched the agent's own label.
+                await cursor.execute(
+                    _UPSERT,
+                    self._params(
+                        layer="track_record", key=GUESS_KEY,
+                        payload=json.dumps({"kind": "question_guess"}),
+                        project_id=project_id, uses=1,
+                        successes=int(outcome.guess_matched), failures=0,
+                        confirmed=False,
+                    ),
+                )
+                touched.append(GUESS_KEY)
             if supported and support_message_id is not None:
                 await cursor.execute(
                     """
@@ -394,6 +450,28 @@ class BrainStore:
             for row in rows
         }
 
+    async def guess_question_type(
+        self, embedding: Sequence[float], *, fingerprint: str
+    ) -> str | None:
+        """The type of this agent's nearest past questions, when they agree."""
+        rows = await self.client.fetch_all(
+            """
+            SELECT question_type, 1 - (embedding <=> %(embedding)s::vector) AS similarity
+            FROM public.brain_question_examples
+            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+              AND embedding_fingerprint = %(fingerprint)s
+            ORDER BY embedding <=> %(embedding)s::vector
+            LIMIT %(limit)s
+            """,
+            self._params(
+                embedding=json.dumps(list(embedding)), fingerprint=fingerprint,
+                limit=_NEIGHBOURS,
+            ),
+        )
+        return vote_question_type(
+            (row["question_type"], float(row["similarity"])) for row in rows
+        )
+
     async def active_vocabulary(self) -> Sequence[Dict[str, Any]]:
         """Active rewordings, strongest first, with the projects they came from."""
         rows = await self.client.fetch_all(
@@ -484,13 +562,14 @@ async def forget_messages_in_brain(cursor, *, project_id: str, message_ids: Sequ
     """Forgotten messages no longer support anything the Brain learned."""
     if not message_ids:
         return
-    await cursor.execute(
-        """
-        DELETE FROM public.brain_item_exposures
-        WHERE project_id = %(project_id)s AND user_message_id = ANY(%(message_ids)s)
-        """,
-        {"project_id": project_id, "message_ids": list(message_ids)},
-    )
+    for table in ("brain_item_exposures", "brain_question_examples"):
+        await cursor.execute(
+            f"""
+            DELETE FROM public.{table}
+            WHERE project_id = %(project_id)s AND user_message_id = ANY(%(message_ids)s)
+            """,
+            {"project_id": project_id, "message_ids": list(message_ids)},
+        )
     await _drop_supports(
         cursor,
         """

@@ -79,8 +79,13 @@ def select_working_memory(
     query: str,
     project_id: str | None,
     projects: Dict[str, Dict[str, str]],
+    question_type: str | None = None,
 ) -> WorkingMemory:
-    """The relevant active items, rendered one per line."""
+    """The relevant active items, rendered one per line.
+
+    With a guessed ``question_type``, only the best tool for that kind of
+    question is shown; without one, the best tools across kinds.
+    """
 
     words = set(content_words(query))
     memory = WorkingMemory()
@@ -135,7 +140,12 @@ def select_working_memory(
             question = payload["question_type"]
             if question not in best_tools or item["strength"] > best_tools[question]["strength"]:
                 best_tools[question] = item
-    for item in sorted(best_tools.values(), key=lambda item: -item["strength"])[:_MAX_TOOL_LINES]:
+    tool_lines = (
+        [best_tools[question_type]]
+        if question_type in best_tools
+        else sorted(best_tools.values(), key=lambda item: -item["strength"])[:_MAX_TOOL_LINES]
+    )
+    for item in tool_lines:
         payload = item["payload"]
         question = _QUESTION_LABELS.get(payload["question_type"], payload["question_type"])
         add(

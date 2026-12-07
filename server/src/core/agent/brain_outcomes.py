@@ -84,6 +84,39 @@ class VocabularyResult:
     cited: bool
 
 
+@dataclass(frozen=True)
+class QuestionExample:
+    """This run's question, embedded, with the type the agent gave it."""
+
+    embedding: tuple[float, ...]
+    fingerprint: str
+    question_type: str
+
+
+# A guess needs this many close past questions, mostly of one type.
+GUESS_MIN_NEIGHBOURS = 3
+GUESS_MIN_SIMILARITY = 0.75
+GUESS_MIN_SHARE = 0.6
+GUESS_KEY = "tools:question-guess"
+
+
+def vote_question_type(neighbours: Iterable[tuple[str, float]]) -> str | None:
+    """The type most close past questions agree on, or None when unclear.
+
+    ``neighbours`` are (question type, similarity) pairs, nearest first.
+    """
+
+    close = [kind for kind, similarity in neighbours if similarity >= GUESS_MIN_SIMILARITY]
+    if len(close) < GUESS_MIN_NEIGHBOURS:
+        return None
+    counts: dict[str, int] = {}
+    for kind in close:
+        counts[kind] = counts.get(kind, 0) + 1
+    kind, votes = max(counts.items(), key=lambda pair: pair[1])
+    tied = sum(1 for count in counts.values() if count == votes) > 1
+    return None if tied or votes / len(close) < GUESS_MIN_SHARE else kind
+
+
 @dataclass
 class BrainOutcome:
     tool_uses: list[ToolUse] = field(default_factory=list)
@@ -91,11 +124,16 @@ class BrainOutcome:
     vocabulary_results: list[VocabularyResult] = field(default_factory=list)
     # Items shown in working memory; the brain stage judges them later.
     shown_item_ids: list[str] = field(default_factory=list)
+    # The question with the agent's label, to guess later questions' types,
+    # and whether this run's guess matched that label (None: no guess).
+    question_example: QuestionExample | None = None
+    guess_matched: bool | None = None
 
     def is_empty(self) -> bool:
         return not (
             self.tool_uses or self.rewordings or self.vocabulary_results
-            or self.shown_item_ids
+            or self.shown_item_ids or self.question_example
+            or self.guess_matched is not None
         )
 
 
@@ -178,7 +216,17 @@ def derive_outcome(run: "AgentRun") -> BrainOutcome:
         for call_id, key in run.vocabulary_applied
         if call_id in calls_by_id
     ]
+    embedding = getattr(run, "question_embedding", None)
+    fingerprint = getattr(run, "embedding_fingerprint", None)
+    labelled = run.question_type
+    example = (
+        QuestionExample(tuple(embedding), fingerprint, labelled)
+        if embedding and fingerprint and labelled else None
+    )
+    guess = getattr(run, "question_type_guess", None)
     return BrainOutcome(
+        question_example=example,
+        guess_matched=(guess == labelled) if guess and labelled else None,
         tool_uses=[
             ToolUse(question_type, tool, calls, cited)
             for tool, (calls, cited) in sorted(counts.items())

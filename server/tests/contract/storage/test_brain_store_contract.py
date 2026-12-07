@@ -326,3 +326,66 @@ async def test_upkeep_lets_unconfirmed_and_unused_items_fade(real_postgres_clien
         "tools:web:search_web": "candidate",
         "bobs": "candidate",
     }
+
+
+def _vector(*weights):
+    """A 768-dimensional vector with the given leading weights."""
+    return tuple(list(weights) + [0.0] * (768 - len(weights)))
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_past_questions_guess_a_new_ones_type_and_are_kept_and_forgotten(
+    real_postgres_client, monkeypatch,
+):
+    from core.agent import brain_store
+    from core.agent.brain_outcomes import GUESS_KEY, QuestionExample
+    from core.agent.brain_store import forget_messages_in_brain
+
+    client = real_postgres_client
+    await _seed(client)
+    await _seed_conversation(client)
+    store = _store(client)
+    examples = [
+        (101, "past_conversations", _vector(1.0, 0.05)),
+        (103, "past_conversations", _vector(1.0, 0.10)),
+        (None, "past_conversations", _vector(1.0, 0.15)),
+        (None, "web", _vector(0.0, 1.0)),
+    ]
+    for message_id, kind, vector in examples:
+        await store.record(
+            BrainOutcome(question_example=QuestionExample(vector, "fp-1", kind)),
+            project_id="p1", support_message_id=message_id,
+        )
+
+    assert await store.guess_question_type(_vector(1.0, 0.1), fingerprint="fp-1") == (
+        "past_conversations"
+    )
+    # Vectors from another embedding configuration are never compared.
+    assert await store.guess_question_type(_vector(1.0, 0.1), fingerprint="fp-2") is None
+    assert await _store(client, user_name="bob", agent_id="agent-2").guess_question_type(
+        _vector(1.0, 0.1), fingerprint="fp-1"
+    ) is None
+
+    # The guess's record: matched once, missed once.
+    await store.record(BrainOutcome(guess_matched=True), project_id="p1")
+    await store.record(BrainOutcome(guess_matched=False), project_id="p1")
+    guess = await _item(client, GUESS_KEY)
+    assert (guess["uses"], guess["successes"]) == (2, 1)
+
+    # Forgetting a question's message forgets it; then too few agree.
+    async with client.transaction() as cursor:
+        await forget_messages_in_brain(cursor, project_id="p1", message_ids=[101])
+    assert await store.guess_question_type(_vector(1.0, 0.1), fingerprint="fp-1") is None
+
+    # Each agent keeps only its newest examples.
+    monkeypatch.setattr(brain_store, "MAX_QUESTION_EXAMPLES", 2)
+    await store.record(
+        BrainOutcome(question_example=QuestionExample(_vector(0.5, 0.5), "fp-1", "advice")),
+        project_id="p1",
+    )
+    kinds = await client.fetch_all(
+        "SELECT question_type FROM public.brain_question_examples ORDER BY created_at"
+    )
+    assert [row["question_type"] for row in kinds] == ["web", "advice"]

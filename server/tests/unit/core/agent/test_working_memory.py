@@ -125,7 +125,7 @@ async def test_the_executor_loads_working_memory_and_never_fails_on_it(monkeypat
         instance.ctx = SimpleNamespace(
             user_name="ada", project_id="knoggin", user_query="hi", is_community=False,
             agent=SimpleNamespace(config=SimpleNamespace(id=agent_id)),
-            working_memory="", brain_items_shown=[],
+            working_memory="", brain_items_shown=[], question_type_guess=None,
         )
         return instance
 
