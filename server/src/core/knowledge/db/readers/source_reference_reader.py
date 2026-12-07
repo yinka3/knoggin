@@ -10,6 +10,10 @@ from common.schema.source.references import (
 )
 from common.scoping import require_scope_value
 
+# Shown in place of pasted text from a forgotten message until the erase job
+# replaces the stored excerpt.
+FORGOTTEN_EXCERPT = "[Forgotten at the user’s request.]"
+
 
 class SourceReferenceReader:
     """Reads source references only through owned message or episode scope."""
@@ -93,18 +97,26 @@ class SourceReferenceReader:
                 ref.created_at,
                 ref.cited,
                 document.status AS document_status,
-                document.content_hash AS document_content_hash
+                document.content_hash AS document_content_hash,
+                COALESCE(pasted.lifecycle_state = 'forgotten', false) AS cites_forgotten
             FROM public.message_source_refs AS ref
             JOIN public.messages AS message
               ON message.message_id = ref.message_id
              AND message.project_id = ref.project_id
              AND message.session_id = ref.session_id
+             -- A forgotten answer shows no sources.
+             AND message.lifecycle_state <> 'forgotten'
             JOIN public.sessions AS session
               ON session.session_id = message.session_id
              AND session.project_id = message.project_id
             LEFT JOIN public.project_documents AS document
               ON document.document_id = ref.document_id
              AND document.project_id = ref.source_project_id
+            -- Pasted text from a message since forgotten is not shown, though
+            -- its text stays stored until the erase job runs.
+            LEFT JOIN public.messages AS pasted
+              ON pasted.message_id = ref.source_message_id
+             AND pasted.project_id = ref.project_id
             WHERE ref.message_id = %s
               AND ref.project_id = %s
               AND ref.session_id = %s
@@ -152,11 +164,19 @@ class SourceReferenceReader:
             JOIN public.sessions AS session
               ON session.session_id = message.session_id
              AND session.project_id = message.project_id
+            -- Pasted text from a message since forgotten is not shown, though
+            -- its text stays stored until the erase job runs.
+            LEFT JOIN public.messages AS pasted
+              ON pasted.message_id = ref.source_message_id
+             AND pasted.project_id = ref.project_id
             WHERE ref.source_ref_id = %s
               AND ref.project_id = %s
               AND ref.session_id = %s
               AND message.role = 'assistant'
               AND session.user_name = %s
+              -- Promoting it would put forgotten text back into Context.
+              AND message.lifecycle_state <> 'forgotten'
+              AND (pasted.message_id IS NULL OR pasted.lifecycle_state <> 'forgotten')
             """,
             (source_ref_id.strip(), project_id, session_id, user_name),
         )
@@ -179,7 +199,8 @@ class SourceReferenceReader:
             SELECT
                 ref.*,
                 document.status AS document_status,
-                document.content_hash AS document_content_hash
+                document.content_hash AS document_content_hash,
+                COALESCE(pasted.lifecycle_state = 'forgotten', false) AS cites_forgotten
             FROM public.episode_messages attachment
             JOIN public.episodes episode
               ON episode.episode_id = attachment.episode_id
@@ -197,6 +218,11 @@ class SourceReferenceReader:
             LEFT JOIN public.project_documents AS document
               ON document.document_id = ref.document_id
              AND document.project_id = ref.source_project_id
+            -- Pasted text from a message since forgotten is not shown, though
+            -- its text stays stored until the erase job runs.
+            LEFT JOIN public.messages AS pasted
+              ON pasted.message_id = ref.source_message_id
+             AND pasted.project_id = ref.project_id
             WHERE attachment.episode_id = %s AND episode.project_id = %s
               AND project.user_name = %s
             ORDER BY attachment.message_position, ref.created_at,
@@ -238,6 +264,8 @@ class SourceReferenceReader:
         payload = dict(row)
         payload.pop("document_status", None)
         payload.pop("document_content_hash", None)
+        if payload.pop("cites_forgotten", False):
+            payload["excerpt"] = FORGOTTEN_EXCERPT
         for field in ("source_ref_id", "document_id", "parse_snapshot_id"):
             if payload.get(field) is not None:
                 payload[field] = str(payload[field])

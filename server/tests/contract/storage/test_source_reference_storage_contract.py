@@ -6,7 +6,10 @@ from psycopg.errors import CheckViolation
 
 from common.exceptions import SavedWebLinkAlreadyExistsError
 from common.schema.source.references import SourceReferenceCandidate
-from core.knowledge.db.readers.source_reference_reader import SourceReferenceReader
+from core.knowledge.db.readers.source_reference_reader import (
+    FORGOTTEN_EXCERPT,
+    SourceReferenceReader,
+)
 from core.knowledge.db.writers.document_writer import DocumentWriter
 from core.knowledge.db.writers.project_deletion_writer import ProjectDeletionWriter
 from core.knowledge.db.writers.session_deletion_writer import SessionDeletionWriter
@@ -1429,3 +1432,53 @@ async def test_real_postgres_enforces_source_shape_without_source_document_fk(
     assert await real_postgres_client.fetch_one(
         "SELECT count(*) AS count FROM public.message_source_refs"
     ) == {"count": 0}
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_forgotten_messages_leave_no_text_in_sources_before_erasure(real_postgres_client):
+    client = real_postgres_client  # project-1 for ada is seeded
+    await client.execute(
+        "INSERT INTO public.sessions (session_id, user_name, project_id) "
+        "VALUES ('session-1', 'ada', 'project-1')"
+    )
+    await client.execute(
+        "INSERT INTO public.messages (user_name, session_id, message_id, project_id, role, content) "
+        "VALUES ('ada', 'session-1', 102, 'project-1', 'user', 'See: pasted source text'), "
+        "('ada', 'session-1', 103, 'project-1', 'assistant', 'Answer quoting it'), "
+        "('ada', 'session-1', 104, 'project-1', 'assistant', 'Answer from the web')"
+    )
+    writer = SourceReferenceWriter(client)
+    scope = {"user_name": "ada", "project_id": "project-1", "session_id": "session-1",
+             "readable_project_ids": ["project-1"]}
+    pasted, quoted_page = await writer.write_for_assistant_message(
+        103, [pasted_text_candidate(), web_page_candidate()], **scope
+    )
+    [page] = await writer.write_for_assistant_message(
+        104, [web_page_candidate(agent_run_id="run-other")], **scope
+    )
+    reader = SourceReferenceReader(client)
+    read = {"user_name": "ada", "project_id": "project-1", "session_id": "session-1"}
+
+    async def forget(message_id):
+        await client.execute(
+            "UPDATE public.messages SET lifecycle_state = 'forgotten', forgotten_at = now() "
+            "WHERE message_id = %s",
+            (message_id,),
+        )
+
+    # The user forgets the message they pasted text into.
+    await forget(102)
+    excerpts = {
+        ref.source_kind: ref.excerpt for ref in await reader.get_message_source_refs(103, **read)
+    }
+    assert excerpts == {"user_pasted_text": FORGOTTEN_EXCERPT, "web_page": quoted_page.excerpt}
+    assert await reader.get_source_reference(str(pasted.source_ref_id), **read) is None
+    assert await reader.get_source_reference(str(quoted_page.source_ref_id), **read) is not None
+
+    # The user forgets an answer: its sources go with it.
+    assert len(await reader.get_message_source_refs(104, **read)) == 1
+    await forget(104)
+    assert await reader.get_message_source_refs(104, **read) == []
+    assert await reader.get_source_reference(str(page.source_ref_id), **read) is None
