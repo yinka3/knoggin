@@ -616,9 +616,10 @@ async def test_runtime_resources_shutdown_retains_failed_owners_and_dependencies
         "background",
         "model_work",
         "executor",
+        # In-flight LLM requests record their spend before PostgreSQL closes.
+        "llm",
         "postgres",
         "embedding",
-        "llm",
     ]
     assert resources._shutdown_complete
     assert resources.postgres is None
