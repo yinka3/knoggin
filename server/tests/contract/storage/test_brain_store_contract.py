@@ -162,7 +162,7 @@ async def test_forgetting_the_messages_an_item_was_learned_from_forgets_it(
     )
     # Still supported by another message, but its evidence changed.
     assert await _supports(client) == ["103"]
-    assert (await _item(client, _DB))["status"] == "stale"
+    assert (await _item(client, _DB))["status"] == "suspended"
     assert await store.active_vocabulary() == ()
 
     await writer.forget_messages(
@@ -174,7 +174,7 @@ async def test_forgetting_the_messages_an_item_was_learned_from_forgets_it(
 @pytest.mark.storage
 @pytest.mark.requires_postgres
 @pytest.mark.no_network
-async def test_an_edited_message_makes_what_it_taught_stale(real_postgres_client):
+async def test_an_edited_message_suspends_what_it_taught(real_postgres_client):
     from core.agent.brain_store import mark_messages_changed_in_brain
 
     client = real_postgres_client
@@ -191,7 +191,7 @@ async def test_an_edited_message_makes_what_it_taught_stale(real_postgres_client
     assert (await _item(client, _DB))["status"] == "active"  # not its message
     async with client.transaction() as cursor:
         await mark_messages_changed_in_brain(cursor, project_id="p1", message_ids=[101])
-    assert (await _item(client, _DB))["status"] == "stale"
+    assert (await _item(client, _DB))["status"] == "suspended"
 
     # New evidence for the same meaning brings it back.
     await store.record(seen, project_id="p1", support_message_id=103)

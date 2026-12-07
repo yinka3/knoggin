@@ -200,7 +200,7 @@ _UPSERT = """
 
 
 async def _drop_supports(cursor, sql: str, params: Dict[str, Any]) -> None:
-    """Delete supports, then the items left with none; the rest go stale."""
+    """Delete supports, then the items left with none; the rest are suspended."""
     await cursor.execute(sql + " RETURNING item_id", params)
     item_ids = list({row["item_id"] for row in await cursor.fetchall()})
     if not item_ids:
@@ -216,14 +216,14 @@ async def _drop_supports(cursor, sql: str, params: Dict[str, Any]) -> None:
         """,
         {"item_ids": item_ids},
     )
-    await _mark_stale(cursor, item_ids)
+    await _suspend(cursor, item_ids)
 
 
-async def _mark_stale(cursor, item_ids: List[Any]) -> None:
+async def _suspend(cursor, item_ids: List[Any]) -> None:
     await cursor.execute(
         """
         UPDATE public.brain_items
-        SET status = 'stale', updated_at = now()
+        SET status = 'suspended', updated_at = now()
         WHERE item_id = ANY(%(item_ids)s) AND status <> 'retired'
         """,
         {"item_ids": item_ids},
@@ -261,7 +261,7 @@ async def mark_messages_changed_in_brain(
     )
     item_ids = [row["item_id"] for row in await cursor.fetchall()]
     if item_ids:
-        await _mark_stale(cursor, item_ids)
+        await _suspend(cursor, item_ids)
 
 
 async def forget_project_in_brain(cursor, *, user_name: str, project_id: str) -> None:
