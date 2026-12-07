@@ -31,6 +31,10 @@ if TYPE_CHECKING:
 # Containers that stay up between commands: services and their network holder.
 _SERVICE_ROLES = frozenset({"service", "holder"})
 
+# The private /tmp of a network command, under each project's .sandbox folder.
+# No other container mounts it.
+NETWORK_TMP = "network-tmp"
+
 # Rootless Docker maps root in a container to the host user, so files a
 # container writes stay the user's and it has no more rights than they do.
 CONTAINER_USER = "0:0"
@@ -868,25 +872,41 @@ class SandboxManager:
                 project_id, project["workspaces"], labels,
                 image=await self._project_image(project),
             )
+            # Offline commands write the home without approval, so this
+            # container must not run or read anything from it: its /tmp, HOME
+            # and working folder are an empty folder no other container sees,
+            # nothing from the home is on PYTHONPATH, and git ignores user and
+            # system config. The templates start Python isolated (-I).
+            await self._reset_network_temporary(project_id)
             config["HostConfig"]["Binds"] = [
                 bind for bind in config["HostConfig"]["Binds"]
-                if ":/home/sandbox:" in bind or ":/tmp:" in bind
+                if ":/home/sandbox:" in bind
+            ] + [
+                f"{self._host_library_root() / project_id / '.sandbox' / NETWORK_TMP}:/tmp:rw",
             ]
             config["HostConfig"].pop("NetworkMode")  # runtime default, only for this helper
-            config["WorkingDir"] = "/home/sandbox"
+            config["Env"] = [
+                "HOME=/tmp/home",
+                "PYTHONNOUSERSITE=1",
+                "GIT_CONFIG_NOSYSTEM=1",
+                "GIT_CONFIG_GLOBAL=/dev/null",
+                "GIT_CEILING_DIRECTORIES=/",
+                "npm_config_userconfig=/dev/null",
+            ]
+            config["WorkingDir"] = "/tmp"
             runtime = self._runtime
             container_id = await runtime.create_container(f"knoggin-install-{uuid4().hex}", config)
             try:
                 await runtime.start(container_id)
                 return await self._exec_locked(
-                    container_id, argv, workdir="/home/sandbox",
+                    container_id, argv, workdir="/tmp",
                     timeout_seconds=timeout_seconds, on_event=on_event, env=env,
                 )
             finally:
                 try:
                     await runtime.remove(container_id, force=True)
                 finally:
-                    await self._clear_temporary_storage(project_id)
+                    await self._reset_network_temporary(project_id, recreate=False)
 
     async def _warm_project_image(
         self, project_id: str, on_event: Callable[[str, dict], None] | None,
@@ -1008,6 +1028,24 @@ class SandboxManager:
             temporary.mkdir()
 
         task = asyncio.create_task(asyncio.to_thread(clear))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+
+    async def _reset_network_temporary(self, project_id: str, *, recreate: bool = True) -> None:
+        """Empty the network command's private /tmp, and make its HOME."""
+
+        def reset() -> None:
+            temporary = self.library_root / project_id / ".sandbox" / NETWORK_TMP
+            if temporary.is_symlink():
+                raise ValueError("Sandbox temporary storage must not be a symlink")
+            shutil.rmtree(temporary, ignore_errors=True)
+            if recreate:
+                (temporary / "home").mkdir(parents=True, exist_ok=True)
+
+        task = asyncio.create_task(asyncio.to_thread(reset))
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:

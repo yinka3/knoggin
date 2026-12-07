@@ -3,8 +3,14 @@
 The normal command container has no network, so these templates are the only
 way an agent reaches the internet from the sandbox. Each runs in a temporary
 container that has network access but cannot see any workspace; only the
-sandbox home (/home/sandbox) is mounted, so nothing from the project can leave
-through them, and what they fetch is there for later commands.
+sandbox home (/home/sandbox) is mounted, and what they fetch is there for
+later commands.
+
+Offline commands can write that home without approval, so nothing here may
+run or read code or config from it: Python starts isolated (-I), git and npm
+ignore user config, and HOME and /tmp are an empty folder made for each run.
+Otherwise a planted sitecustomize.py or .gitconfig would run with network
+access and could send out workspace files copied into the home.
 
 A template is an argument list, not a shell string. Each ``{name}`` element
 is replaced whole by a validated argument, so an argument can never become a
@@ -143,6 +149,16 @@ fi
 exec git clone --depth 1 -- "$1" "/home/sandbox/repos/$2"
 """
 
+# npm installs into an empty folder and only its node_modules is copied to
+# the sandbox home: npm reads .npmrc and package.json from its prefix, which
+# offline commands can write, and either could send data out.
+_NPM_SCRIPT = """set -e
+rm -rf /tmp/knoggin-npm-install
+mkdir -p /tmp/knoggin-npm-install /home/sandbox/node/node_modules
+npm install --prefix /tmp/knoggin-npm-install --no-audit --no-fund --ignore-scripts -- "$1"
+cp -a --remove-destination /tmp/knoggin-npm-install/node_modules/. /home/sandbox/node/node_modules/
+"""
+
 # The package lands in a complete copy of the import folder that is swapped
 # in with two renames, so a kill leaves the old folder or the new one, never a
 # half-copied package. The copy hard-links unchanged files (no extra disk), and
@@ -150,7 +166,7 @@ exec git clone --depth 1 -- "$1" "/home/sandbox/repos/$2"
 # SandboxManager finishes or undoes a swap cut off between the renames.
 _PIP_SCRIPT = r"""set -e
 home=/home/sandbox
-python -m pip --isolated install --no-input --disable-pip-version-check \
+python -I -m pip --isolated install --no-input --disable-pip-version-check \
     --no-cache-dir --index-url https://pypi.org/simple \
     --target /tmp/knoggin-python-install "$1"
 rm -rf "$home/.python-next" "$home/.python-old"
@@ -215,7 +231,7 @@ NETWORK_COMMANDS: tuple[CommandTemplate, ...] = (
         "download_file",
         "Download one https file (up to 500 MiB) to /home/sandbox/downloads/<filename>.",
         "download {url} to /home/sandbox/downloads/{filename}",
-        ("python", "-c", _DOWNLOAD_SCRIPT, "{url}", "{filename}"),
+        ("python", "-I", "-c", _DOWNLOAD_SCRIPT, "{url}", "{filename}"),
         {"url": _https_url, "filename": _FILE_NAME},
     ),
     CommandTemplate(
@@ -232,7 +248,7 @@ NETWORK_COMMANDS: tuple[CommandTemplate, ...] = (
         "20 GiB) to /home/sandbox/downloads/huggingface/<repo>/<file>. Gated or "
         "private repositories need the project to allow the Hugging Face login.",
         "download {file} from huggingface.co/{repo}",
-        ("python", "-c", _HF_SCRIPT, "{repo}", "{file}"),
+        ("python", "-I", "-c", _HF_SCRIPT, "{repo}", "{file}"),
         {"repo": _HF_REPO, "file": _REPO_FILE}, connection="huggingface",
     ),
     CommandTemplate(
@@ -240,7 +256,7 @@ NETWORK_COMMANDS: tuple[CommandTemplate, ...] = (
         "Download a Kaggle dataset (up to 20 GiB) and unpack it to "
         "/home/sandbox/datasets/kaggle/<owner>/<name>. Needs the Kaggle login.",
         "download the Kaggle dataset {dataset}",
-        ("python", "-c", _KAGGLE_SCRIPT, "{dataset}"),
+        ("python", "-I", "-c", _KAGGLE_SCRIPT, "{dataset}"),
         {"dataset": _REPO}, connection="kaggle", connection_required=True,
     ),
     CommandTemplate(
@@ -250,8 +266,7 @@ NETWORK_COMMANDS: tuple[CommandTemplate, ...] = (
         "npm install {package}",
         (
             "sh", "-c",
-            'mkdir -p /home/sandbox/node && exec npm install --prefix /home/sandbox/node '
-            '--no-audit --no-fund --ignore-scripts -- "$1"',
+            _NPM_SCRIPT,
             "npm", "{package}",
         ),
         {"package": _NPM_PACKAGE}, needs="npm",

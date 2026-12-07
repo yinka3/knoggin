@@ -395,20 +395,41 @@ async def test_real_approved_style_python_install_is_persistent_and_offline(tmp_
         assert missing["exit_code"] != 0
         check = await manager.run_command(project_id, "api", "test ! -e /home/sandbox/python")
         assert check["exit_code"] == 0
+        # An offline command plants code and config the network container
+        # would run if it read the home: none of it may run there.
+        plant = await manager.run_command(
+            project_id, "api",
+            "mkdir -p /home/sandbox/python && "
+            "printf 'open(\"/home/sandbox/ran-sitecustomize\", \"w\").close()\n' "
+            "> /home/sandbox/python/sitecustomize.py && "
+            "cp /home/sandbox/python/sitecustomize.py /home/sandbox/json.py",
+        )
+        assert plant["exit_code"] == 0, plant["stderr"]
         install_argv, _ = pip_install.build({"package": "colorama==0.4.6"})
         install = await manager.run_approved(
             project_id, install_argv, timeout_seconds=90,
         )
         assert install["exit_code"] == 0, install["stderr"]
-        assert not any((tmp_path / project_id / ".sandbox" / "tmp").iterdir())
+        assert not (tmp_path / project_id / ".sandbox" / "home" / "ran-sitecustomize").exists()
+        assert not (tmp_path / project_id / ".sandbox" / "network-tmp").exists()
         assert len(install_configs) == 2
         for config in install_configs:
             assert config["HostConfig"].get("NetworkMode") is None
             assert config["HostConfig"]["Binds"] == [
                 f"{tmp_path}/{project_id}/.sandbox/home:/home/sandbox:rw",
-                f"{tmp_path}/{project_id}/.sandbox/tmp:/tmp:rw",
+                f"{tmp_path}/{project_id}/.sandbox/network-tmp:/tmp:rw",
             ]
+            assert "PYTHONPATH=/home/sandbox/python" not in config["Env"]
             assert config["HostConfig"]["ReadonlyRootfs"] is True
+        # The plant itself works: an offline command does load it.
+        await manager.run_command(project_id, "api", "python -c pass")
+        marker = tmp_path / project_id / ".sandbox" / "home" / "ran-sitecustomize"
+        assert marker.exists()
+        await manager.run_command(
+            project_id, "api",
+            "rm /home/sandbox/python/sitecustomize.py /home/sandbox/json.py "
+            "/home/sandbox/ran-sitecustomize",
+        )
         result = await manager.run_command(
             project_id, "api", "python -c 'import colorama; print(colorama.__version__)'",
         )

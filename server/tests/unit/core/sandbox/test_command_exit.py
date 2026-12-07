@@ -222,3 +222,29 @@ async def test_a_network_command_runs_in_a_helper_without_workspaces(tmp_path):
     assert "NetworkMode" not in config["HostConfig"]
     assert runtime.envs == [{"HF_TOKEN": "t"}] and runtime.removed == ["helper-1"]
     assert result["exit_code"] == 0 and result["stdout"] == "installed\n"
+    # Offline commands write the home and the shared /tmp without approval,
+    # so the network helper takes nothing from either that could run code.
+    assert config["HostConfig"]["Binds"] == [
+        f"{tmp_path}/p1/.sandbox/home:/home/sandbox:rw",
+        f"{tmp_path}/p1/.sandbox/network-tmp:/tmp:rw",
+    ]
+    assert config["Env"] == [
+        "HOME=/tmp/home", "PYTHONNOUSERSITE=1", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CEILING_DIRECTORIES=/",
+        "npm_config_userconfig=/dev/null",
+    ]
+    assert config["WorkingDir"] == "/tmp"
+    assert not (tmp_path / "p1" / ".sandbox" / "network-tmp").exists()
+
+
+def test_network_templates_take_no_code_or_config_from_the_home():
+    from core.sandbox.approved_commands import APPROVED_COMMANDS
+
+    for template in APPROVED_COMMANDS.values():
+        argv = list(template.argv)
+        if argv[0] == "python":
+            assert argv[1] == "-I", template.name
+        else:
+            script = argv[2]
+            assert "python -m" not in script, template.name
+            assert "--prefix /home/sandbox" not in script, template.name
