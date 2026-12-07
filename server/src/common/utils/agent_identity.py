@@ -3,9 +3,12 @@ from typing import Dict, Mapping, Optional
 
 EDITABLE_BRAIN_SECTIONS = (
     "Behavioral Directives",
-    "Project Context",
     "User Preferences & Lessons Learned",
 )
+# Sections Brains used to have. A Brain belongs to the agent and travels
+# across projects, so knowledge about one project belongs in that project's
+# Context instead; older Brains drop these sections when read.
+RETIRED_BRAIN_SECTIONS = ("Project Context",)
 SELF_CONCEPTION_SECTION = "Self-Conception"
 REQUIRED_BRAIN_SECTIONS = (SELF_CONCEPTION_SECTION, *EDITABLE_BRAIN_SECTIONS)
 MAX_BRAIN_SECTION_CHARS = 4000
@@ -86,6 +89,7 @@ def normalize_agent_brain_for_read(markdown: str, persona: str = "") -> str:
         body,
         count=1,
     )
+    body = _drop_retired_sections(body)
     headings = re.findall(r"(?m)^#\s+(.+?)\s*$", body)
     if all(section in headings for section in REQUIRED_BRAIN_SECTIONS):
         return body
@@ -96,9 +100,17 @@ def normalize_agent_brain_for_read(markdown: str, persona: str = "") -> str:
         "You are a personal intelligence agent responsible for helping the user "
         "understand, organize, and act on accumulated knowledge.\n\n"
         f"# Behavioral Directives\n{directives}\n\n"
-        "# Project Context\n- [Empty]\n\n"
         "# User Preferences & Lessons Learned\n- [Empty]"
     )
+
+
+def _drop_retired_sections(markdown: str) -> str:
+    """Remove retired top-level sections, heading and body."""
+    for section in RETIRED_BRAIN_SECTIONS:
+        markdown = re.sub(
+            rf"(?ms)^#\s+{re.escape(section)}\s*$.*?(?=^#\s|\Z)", "", markdown
+        )
+    return re.sub(r"\n{3,}", "\n\n", markdown).strip()
 
 
 def _validate_brain_structure(markdown: str) -> str:

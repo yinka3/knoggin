@@ -4,6 +4,7 @@ import math
 import re
 
 from common.schema.agent.brain import QUESTION_TYPES
+from common.utils.agent_identity import EDITABLE_BRAIN_SECTIONS
 
 _OPTIONAL_TITLE = {"type": "string", "maxLength": 200}
 _BLOCK_CONTENT = {"type": "string", "minLength": 1, "maxLength": 20_000}
@@ -748,11 +749,7 @@ TOOL_SCHEMAS = [
                 "properties": {
                     "section": {
                         "type": "string",
-                        "enum": [
-                            "Behavioral Directives",
-                            "Project Context",
-                            "User Preferences & Lessons Learned",
-                        ],
+                        "enum": list(EDITABLE_BRAIN_SECTIONS),
                     },
                     "content": {
                         "type": "string",
@@ -789,11 +786,7 @@ TOOL_SCHEMAS = [
                 "properties": {
                     "section": {
                         "type": "string",
-                        "enum": [
-                            "Behavioral Directives",
-                            "Project Context",
-                            "User Preferences & Lessons Learned",
-                        ],
+                        "enum": list(EDITABLE_BRAIN_SECTIONS),
                     },
                     "from_snapshot_revision": {
                         "type": "integer",

@@ -20,8 +20,5 @@ running and keep the project's memory clean.
 - Inspect duplicate entities and relationship conflicts before proposing merges or reports.
 - Propose repairs; never claim a repair happened unless a tool confirmed it.
 
-# Project Context
-- [Empty] Use `edit_agent_brain` to save recurring problems and how they were fixed.
-
 # User Preferences & Lessons Learned
 - [Empty]

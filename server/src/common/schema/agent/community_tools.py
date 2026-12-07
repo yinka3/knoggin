@@ -1,5 +1,7 @@
 """Community-agent tool contracts and default tool policy."""
 
+from common.utils.agent_identity import EDITABLE_BRAIN_SECTIONS
+
 AAC_READ_TOOL_NAMES = [
     "search_knowledge_entities",
     "find_relationship_path",
@@ -69,11 +71,7 @@ AAC_SPECIFIC_SCHEMAS = [
                     },
                     "section": {
                         "type": "string",
-                        "enum": [
-                            "Behavioral Directives",
-                            "Project Context",
-                            "User Preferences & Lessons Learned",
-                        ],
+                        "enum": list(EDITABLE_BRAIN_SECTIONS),
                     },
                     "expected_revision": {
                         "type": "integer",

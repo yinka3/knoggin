@@ -44,4 +44,18 @@ def test_normalized_brain_still_accepts_a_bounded_section_edit():
     updated = replace_brain_section(brain, "Behavioral Directives", "Check citations")
 
     assert "# Behavioral Directives\nCheck citations" in updated
-    assert "# Project Context\nProject facts" in updated
+    assert "# User Preferences & Lessons Learned\nUser preferences" in updated
+
+
+def test_the_retired_project_context_section_is_dropped_and_cannot_be_written():
+    """Project knowledge belongs in the project's Context, not a Brain that
+    travels across projects."""
+    brain = normalize_agent_brain(_sectioned_brain())
+
+    assert "Project Context" not in brain and "Project facts" not in brain
+    assert "\n\n\n" not in brain
+    assert "# User Preferences & Lessons Learned\nUser preferences" in brain
+    with pytest.raises(ValueError, match="not agent-editable"):
+        replace_brain_section(brain, "Project Context", "Anything")
+    # A Brain that never had sections gets the current ones only.
+    assert "Project Context" not in normalize_agent_brain("loose notes")

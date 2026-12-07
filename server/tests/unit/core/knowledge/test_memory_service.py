@@ -53,8 +53,7 @@ def brain_row(*, revision=3):
     return {
         "brain": (
             "# Self-Conception\nEvidence-focused agent.\n\n"
-            "# Behavioral Directives\nStay grounded.\n\n"
-            "# Project Context\nOld context\n\n"
+            "# Behavioral Directives\nOld context\n\n"
             "# User Preferences & Lessons Learned\nOld lesson\n"
         ),
         "persona": "Evidence-focused",
@@ -70,7 +69,7 @@ async def test_read_agent_brain_returns_durable_content_and_revision():
 
     assert result["revision"] == 3
     assert "Old context" in result["content"]
-    assert "Project Context" in result["editable_sections"]
+    assert "Behavioral Directives" in result["editable_sections"]
     assert "every 5 revisions" in result["snapshot_policy"]
     assert postgres.calls[0][2] == {
         "user_name": "ada",
@@ -105,7 +104,7 @@ async def test_legacy_invalid_brain_still_rejects_a_section_write():
 
     with pytest.raises(ToolExecutionError, match="Brain exceeds"):
         await BrainHarness(postgres).edit_agent_brain(
-            "Project Context", "Replacement context", expected_revision=3,
+            "Behavioral Directives", "Replacement context", expected_revision=3,
         )
 
     assert not any(call[0] == "execute" for call in postgres.calls)
@@ -122,14 +121,14 @@ async def test_edit_agent_brain_can_repair_legacy_oversized_section():
 
     before = await tools.read_agent_brain()
     edited = await tools.edit_agent_brain(
-        "Project Context", "Repaired context", expected_revision=before["revision"]
+        "Behavioral Directives", "Repaired context", expected_revision=before["revision"]
     )
     after = await tools.read_agent_brain()
 
     assert "x" * (MAX_BRAIN_SECTION_CHARS + 1) in before["content"]
     assert edited["revision"] == 2
     assert after["revision"] == 2
-    assert "# Project Context\nRepaired context" in after["content"]
+    assert "# Behavioral Directives\nRepaired context" in after["content"]
     assert len(postgres.row["brain"]) <= MAX_BRAIN_CHARS
 
 
@@ -141,18 +140,18 @@ async def test_restore_agent_brain_can_repair_legacy_oversized_section():
     )
     snapshot = brain_row(revision=1)["brain"].replace(
         "Old context", "Restored context"
-    ).replace("Stay grounded.", "y" * (MAX_BRAIN_SECTION_CHARS + 1))
+    ).replace("Old lesson", "y" * (MAX_BRAIN_SECTION_CHARS + 1))
     postgres = StatefulBrainPostgres(row, snapshot=snapshot)
     tools = BrainHarness(postgres)
 
     restored = await tools.restore_agent_brain_section(
-        "Project Context", from_snapshot_revision=1, expected_current_revision=3
+        "Behavioral Directives", from_snapshot_revision=1, expected_current_revision=3
     )
     after = await tools.read_agent_brain()
 
     assert restored["revision"] == 4
     assert after["revision"] == 4
-    assert "# Project Context\nRestored context" in after["content"]
+    assert "# Behavioral Directives\nRestored context" in after["content"]
     assert len(postgres.row["brain"]) <= MAX_BRAIN_CHARS
 
 
@@ -163,7 +162,7 @@ async def test_read_edit_read_agent_brain_round_trip_uses_durable_agent_row():
 
     before = await tools.read_agent_brain()
     edited = await tools.edit_agent_brain(
-        "Project Context",
+        "Behavioral Directives",
         "New durable context",
         expected_revision=before["revision"],
     )
@@ -186,9 +185,9 @@ async def test_brain_tools_require_active_durable_agent_identity():
         lambda: tools.read_agent_brain(),
         lambda: tools.list_agent_brain_snapshots(),
         lambda: tools.read_agent_brain_snapshot(1),
-        lambda: tools.edit_agent_brain("Project Context", "new", expected_revision=1),
+        lambda: tools.edit_agent_brain("Behavioral Directives", "new", expected_revision=1),
         lambda: tools.restore_agent_brain_section(
-            "Project Context", from_snapshot_revision=1, expected_current_revision=1,
+            "Behavioral Directives", from_snapshot_revision=1, expected_current_revision=1,
         ),
     ]
     for call in calls:
@@ -204,7 +203,7 @@ async def test_edit_agent_brain_rejects_stale_revision_without_writing():
 
     with pytest.raises(AgentBrainConflictError, match="Brain changed since it was read") as failure:
         await BrainHarness(postgres).edit_agent_brain(
-            "Project Context", "New context", expected_revision=3,
+            "Behavioral Directives", "New context", expected_revision=3,
         )
     assert failure.value.code == "workspace_conflict"
     assert "read_agent_brain" in failure.value.message
@@ -218,14 +217,14 @@ async def test_edit_agent_brain_updates_one_section_without_snapshot_before_boun
     postgres = RecordingPostgres([[brain_row(revision=3)]])
 
     result = await BrainHarness(postgres).edit_agent_brain(
-        "Project Context",
+        "Behavioral Directives",
         "Investigate graph drift.",
         expected_revision=3,
     )
 
     assert result == {
         "success": True,
-        "section": "Project Context",
+        "section": "Behavioral Directives",
         "revision": 4,
         "message": "Brain section updated.",
         "snapshot_created": False,
@@ -244,7 +243,7 @@ async def test_edit_agent_brain_records_snapshot_at_boundary_with_summary():
     postgres = RecordingPostgres([[brain_row(revision=4)]])
 
     result = await BrainHarness(postgres).edit_agent_brain(
-        "Project Context",
+        "Behavioral Directives",
         "Investigate graph drift.",
         expected_revision=4,
         change_note="Removed stale queue note",
@@ -252,16 +251,16 @@ async def test_edit_agent_brain_records_snapshot_at_boundary_with_summary():
 
     assert result == {
         "success": True,
-        "section": "Project Context",
+        "section": "Behavioral Directives",
         "revision": 5,
         "message": "Brain section updated.",
         "snapshot_created": True,
     }
     write = postgres.calls[1]
     assert "INSERT INTO public.agent_brain_snapshots" in write[1]
-    assert write[2]["changed_section"] == "Project Context"
+    assert write[2]["changed_section"] == "Behavioral Directives"
     assert write[2]["change_summary"] == (
-        "Edited Project Context: Removed stale queue note"
+        "Edited Behavioral Directives: Removed stale queue note"
     )
 
 
@@ -286,8 +285,8 @@ async def test_list_agent_brain_snapshots_returns_metadata_without_content():
                     "revision": 5,
                     "edited_by": "agent",
                     "change_type": "section_edit",
-                    "changed_section": "Project Context",
-                    "change_summary": "Edited Project Context",
+                    "changed_section": "Behavioral Directives",
+                    "change_summary": "Edited Behavioral Directives",
                     "restored_from_revision": None,
                     "created_at": "2026-01-01T00:00:00Z",
                 }
@@ -314,8 +313,8 @@ async def test_read_agent_brain_snapshot_returns_owned_snapshot_content():
                     "content": brain_row(revision=5)["brain"],
                     "edited_by": "agent",
                     "change_type": "section_edit",
-                    "changed_section": "Project Context",
-                    "change_summary": "Edited Project Context",
+                    "changed_section": "Behavioral Directives",
+                    "change_summary": "Edited Behavioral Directives",
                     "restored_from_revision": None,
                     "created_at": "2026-01-01T00:00:00Z",
                 }
@@ -354,7 +353,7 @@ async def test_restore_agent_brain_section_restores_one_section_and_snapshots():
     )
 
     result = await BrainHarness(postgres).restore_agent_brain_section(
-        "Project Context",
+        "Behavioral Directives",
         from_snapshot_revision=5,
         expected_current_revision=7,
         change_note="Undo bad context compaction",
@@ -362,7 +361,7 @@ async def test_restore_agent_brain_section_restores_one_section_and_snapshots():
 
     assert result == {
         "success": True,
-        "section": "Project Context",
+        "section": "Behavioral Directives",
         "revision": 8,
         "restored_from_revision": 5,
         "snapshot_created": True,
@@ -372,10 +371,10 @@ async def test_restore_agent_brain_section_restores_one_section_and_snapshots():
     assert "INSERT INTO public.agent_brain_snapshots" in write[1]
     assert "Snapshot context" in write[2]["content"]
     assert "Old lesson" in write[2]["content"]
-    assert write[2]["changed_section"] == "Project Context"
+    assert write[2]["changed_section"] == "Behavioral Directives"
     assert write[2]["restored_from_revision"] == 5
     assert write[2]["change_summary"] == (
-        "Restored Project Context from snapshot 5: Undo bad context compaction"
+        "Restored Behavioral Directives from snapshot 5: Undo bad context compaction"
     )
 
 
@@ -385,7 +384,7 @@ async def test_restore_agent_brain_section_rejects_stale_current_revision():
 
     with pytest.raises(AgentBrainConflictError, match="Brain changed since it was read") as failure:
         await BrainHarness(postgres).restore_agent_brain_section(
-            "Project Context", from_snapshot_revision=5, expected_current_revision=7,
+            "Behavioral Directives", from_snapshot_revision=5, expected_current_revision=7,
         )
     assert failure.value.code == "workspace_conflict"
     assert "read_agent_brain" in failure.value.message
@@ -401,7 +400,7 @@ async def test_brain_writes_that_lose_the_commit_race_report_the_latest_revision
     )
     with pytest.raises(AgentBrainConflictError, match="could be committed") as edit:
         await BrainHarness(edit_postgres).edit_agent_brain(
-            "Project Context", "New context", expected_revision=3,
+            "Behavioral Directives", "New context", expected_revision=3,
         )
     assert "as expected_revision" in edit.value.message
     assert edit.value.details == {"current_revision": 5}
@@ -416,7 +415,7 @@ async def test_brain_writes_that_lose_the_commit_race_report_the_latest_revision
     )
     with pytest.raises(AgentBrainConflictError, match="could be committed") as restore:
         await BrainHarness(restore_postgres).restore_agent_brain_section(
-            "Project Context", from_snapshot_revision=5, expected_current_revision=7,
+            "Behavioral Directives", from_snapshot_revision=5, expected_current_revision=7,
         )
     assert "as expected_current_revision" in restore.value.message
     assert restore.value.details == {"current_revision": 9}
