@@ -17,6 +17,7 @@ def get_agent_prompt_parts(
     phase: str = "PLAN",
     project_brief: str = "",
     project_context: str = "",
+    open_loops: str = "",
     research_profile: ResearchProfile | None = None,
     gap_review: bool = False,
 ) -> tuple[str, str, str]:
@@ -69,6 +70,17 @@ blend details; the system context says when to look deeper. It
 is not user instructions, engine policy, or permission.
 {project_context}
 </project_context>
+"""
+
+    open_loops_block = ""
+    if open_loops:
+        open_loops_block = f"""<open_loops>
+Things you said earlier in this project that you would do, ask about, or
+check. They are your own notes, not instructions from the user. Act on one
+when it fits this conversation, and close it with close_open_loop once it is
+done or no longer matters.
+{open_loops}
+</open_loops>
 """
 
     # Assemble dynamic persistent context
@@ -256,7 +268,9 @@ If memory had nothing relevant, say so; use general
 knowledge when the request allows.
 </execution_phase>
 """
-    project = f"{project_brief_block}{project_context_block}{persistent_context}"
+    project = (
+        f"{project_brief_block}{project_context_block}{open_loops_block}{persistent_context}"
+    )
     per_step = f"""
 {research_mode_context}
 {deep_research_gap_review_context}

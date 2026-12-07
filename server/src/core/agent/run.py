@@ -481,6 +481,10 @@ class AgentRun:
     # The user message this run answers; what the Brain learns here cites it,
     # so editing or forgetting that message reaches the learned items.
     user_message_id: Optional[int] = None
+    # Open loops that fired at the start of this run, and the short handles
+    # (L1, L2) the agent uses for loops shown or opened in it.
+    open_loops: List[Dict[str, Any]] = field(default_factory=list)
+    open_loop_handles: Dict[str, str] = field(default_factory=dict)
     # The agent's active vocabulary, loaded at the first search (None until
     # then), and which learned rewordings each search applied: first as
     # (tool, query, item key) from the tool, then as (call id, item key) once

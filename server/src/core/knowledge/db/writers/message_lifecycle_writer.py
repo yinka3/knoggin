@@ -17,6 +17,7 @@ from core.agent.brain_store import (
     mark_messages_changed_in_brain,
 )
 from core.knowledge.db.writers.message_writer import MessageWriter
+from core.project.open_loops import forget_messages_in_open_loops
 from infrastructure.postgres_client import PostgresClient
 
 _ASSISTANT_EXCHANGE_OUTCOMES = frozenset({"assistant_final", "clarification"})
@@ -154,8 +155,12 @@ class MessageLifecycleWriter:
                     """,
                     (project_id, forgotten),
                 )
-                # What the agent learned only from these messages goes too.
+                # What the agent learned only from these messages goes too,
+                # and so do loops it opened while answering them.
                 await forget_messages_in_brain(
+                    cur, project_id=project_id, message_ids=forgotten
+                )
+                await forget_messages_in_open_loops(
                     cur, project_id=project_id, message_ids=forgotten
                 )
             await cur.execute(

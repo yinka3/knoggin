@@ -16,6 +16,7 @@ from core.agent.tools.health import HealthTools
 from core.agent.tools.jobs import BackgroundTaskTools
 from core.agent.tools.maintenance import MaintenanceTools
 from core.agent.tools.memory import MemoryTools
+from core.agent.tools.open_loops import OpenLoopTools
 from core.agent.tools.search import SearchTools
 from core.agent.tools.sources import AnswerSourceTools
 from core.agent.tools.workspace import ProjectFileTools
@@ -291,6 +292,8 @@ TOOL_DEFINITIONS = {
         runtime_instruction=_LIST_EVENTS_RUNTIME_INSTRUCTION,
     ),
     "list_answer_sources": _definition("list_answer_sources", default_limit=3),
+    "add_open_loop": _definition("add_open_loop", default_limit=3),
+    "close_open_loop": _definition("close_open_loop", default_limit=5),
     "grep_project_files": _definition("grep_project_files", default_limit=6),
     "read_agent_brain": _definition(
         "read_agent_brain",
@@ -690,6 +693,7 @@ class Tools(
     ResearchFindingTools,
     AnswerSourceTools,
     BrainVocabularyTools,
+    OpenLoopTools,
 ):
     def __init__(
         self,

@@ -73,6 +73,7 @@ from core.agent.tools.registry import (
     install_tool_runtime,
 )
 from core.knowledge.context.render import render_context_model_input
+from core.project.open_loops import OpenLoopStore
 from infrastructure.llm_client import LLMService
 
 PUBLIC_AGENT_FAILURE_MESSAGE = (
@@ -254,6 +255,7 @@ class AgentExecutor:
         project_brief = ""
         project_context = ""
         documents_context = ""
+        await self._load_open_loops()
 
         last_result = None
 
@@ -864,6 +866,7 @@ class AgentExecutor:
                 documents_context=documents_context,
                 document_focus_context=document_focus_context,
                 agent_brain=self.ctx.brain, project_brief=project_brief,
+                open_loops=self._open_loops_text(),
                 project_context=context, runtime_instructions=runtime_instructions,
                 is_community=self.ctx.is_community,
                 participants=self.ctx.current_participants, phase=phase,
@@ -1517,6 +1520,43 @@ class AgentExecutor:
                 "AgentExecutor: failed to record successful turn for {}",
                 self.ctx.agent.config.id,
             )
+
+    async def _load_open_loops(self) -> None:
+        """Fire this project's open loops for this run. Never fails the run.
+
+        Every run checks them, even a quick conversational turn that skips the
+        Project briefing: a follow-up owed in the next chat must come back on
+        its first turn.
+        """
+
+        postgres = getattr(self.tools, "postgres", None)
+        if postgres is None or self.ctx.is_community:
+            return
+        try:
+            fired = await OpenLoopStore(
+                postgres, user_name=self.ctx.user_name, project_id=self.ctx.project_id
+            ).fire(query=self.ctx.user_query, session_id=self.ctx.session_id)
+        except Exception:
+            logger.exception("AgentExecutor: could not load open loops")
+            return
+        self.ctx.open_loops = fired
+        for index, loop in enumerate(fired, start=1):
+            self.ctx.open_loop_handles[f"L{index}"] = str(loop["loop_id"])
+
+    def _open_loops_text(self) -> str:
+        if not self.ctx.open_loops:
+            return ""
+        handles = {loop_id: handle for handle, loop_id in self.ctx.open_loop_handles.items()}
+        now = get_now()
+        lines = []
+        for loop in self.ctx.open_loops:
+            age = (now - loop["created_at"]).days if loop.get("created_at") else None
+            when = "today" if age == 0 else f"{age} days ago" if age else "earlier"
+            kind = loop["kind"].replace("_", "-")
+            lines.append(
+                f"- {handles[str(loop['loop_id'])]} ({kind}, {when}): {loop['statement']}"
+            )
+        return "\n".join(lines)
 
     async def _record_brain_outcome(self) -> None:
         """Teach the agent's Brain from this answered run. Never fails the run."""

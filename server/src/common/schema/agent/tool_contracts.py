@@ -525,6 +525,76 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "add_open_loop",
+            "description": (
+                "Note something you owe this project for a later chat: a commitment "
+                "you made, a follow-up to ask about, or a hypothesis to check. It comes "
+                "back at the start of a later run when it is due, when the user "
+                "mentions one of its terms, or in the next chat. Use it only for "
+                "something you said you would do or that is waiting on someone; facts "
+                "about the project belong in Context."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["commitment", "follow_up", "hypothesis"],
+                    },
+                    "statement": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 500,
+                        "description": (
+                            "What to do or ask, written so it makes sense in a later "
+                            "chat: 'Ask whether Sarah's feedback on chapter 3 came.'"
+                        ),
+                    },
+                    "due_at": {
+                        "type": "string",
+                        "description": "When it is due, as an ISO 8601 date or time.",
+                    },
+                    "mention_terms": {
+                        "type": "array",
+                        "maxItems": 5,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 80},
+                        "description": "Names or words whose mention brings it back.",
+                    },
+                    "at_next_session": {
+                        "type": "boolean",
+                        "description": "Bring it back in the user's next chat in this project.",
+                    },
+                },
+                "required": ["kind", "statement"],
+                "additionalProperties": False,
+            },
+            "tags": ["core"],
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_open_loop",
+            "description": (
+                "Close an open loop (shown as L1, L2, and so on) once it is done, or "
+                "drop it when it no longer matters."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "loop": {"type": "string", "minLength": 1},
+                    "outcome": {"type": "string", "enum": ["done", "dropped"]},
+                    "note": {"type": "string", "maxLength": 500},
+                },
+                "required": ["loop", "outcome"],
+                "additionalProperties": False,
+            },
+            "tags": ["core"],
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "list_events",
             "description": (
                 "List things the user reported doing, by when they happened: trips, "
@@ -1877,6 +1947,8 @@ _TOOL_CAPABILITIES = {
     "delete_project_file": REVERSIBLE_WRITE_CAPABILITY,
     "create_project_folder": REVERSIBLE_WRITE_CAPABILITY,
     "save_findings": REVERSIBLE_WRITE_CAPABILITY,
+    "add_open_loop": REVERSIBLE_WRITE_CAPABILITY,
+    "close_open_loop": REVERSIBLE_WRITE_CAPABILITY,
     # They start or stop work, so they are audited like other writes.
     # Research runs and background jobs already exclude them by name.
     "start_background_task": REVERSIBLE_WRITE_CAPABILITY,
