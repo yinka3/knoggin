@@ -349,6 +349,14 @@ class RuntimeResources:
             else:
                 return tuple(failures)
 
+        # Closing the LLM client waits for in-flight requests, which record
+        # their spend in PostgreSQL, so it also closes first. Otherwise their
+        # reservations stay active until they expire.
+        llm_service = self.llm_service
+        if llm_service is not None:
+            if await attempt("LLM client", llm_service.close):
+                self.llm_service = None
+
         postgres = self.postgres
         if postgres is not None:
             if await attempt("PostgreSQL", postgres.close):
@@ -358,11 +366,6 @@ class RuntimeResources:
         if embedding is not None:
             if await attempt("embedding", embedding.cleanup):
                 self.embedding = None
-
-        llm_service = self.llm_service
-        if llm_service is not None:
-            if await attempt("LLM client", llm_service.close):
-                self.llm_service = None
 
         if failures:
             return tuple(failures)

@@ -33,6 +33,7 @@ async def test_resource_manager_cleans_every_partial_startup_stage(
         llm=[],
         embedding=[],
         postgres=[],
+        closed=[],  # close order
     )
 
     class FakeExecutor:
@@ -85,6 +86,7 @@ async def test_resource_manager_cleans_every_partial_startup_stage(
 
         async def close(self):
             self.closed = True
+            created.closed.append("llm")
 
     class FakeEmbedding:
         def __init__(self, **_kwargs):
@@ -116,6 +118,7 @@ async def test_resource_manager_cleans_every_partial_startup_stage(
 
         async def close(self):
             self.closed = True
+            created.closed.append("postgres")
 
     class FakeProcessor:
         def add_pipe(self, _name):
@@ -170,6 +173,9 @@ async def test_resource_manager_cleans_every_partial_startup_stage(
     assert all(resource.cleaned for resource in created.embedding)
     assert all(resource.closed for resource in created.postgres)
     assert all(executor.shutdown_calls == [True] for executor in created.executors)
+    if {"llm", "postgres"} <= set(created.closed):
+        # In-flight LLM requests record their spend before the database closes.
+        assert created.closed.index("llm") < created.closed.index("postgres")
 
 
 @pytest.mark.no_network

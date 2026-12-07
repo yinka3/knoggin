@@ -326,6 +326,8 @@ class AgentRunLimits:
             max_calls=settings.max_tool_calls,
             tool_timeout=settings.tool_timeout,
             max_attempts=settings.max_attempts,
+            # No turn cap for chats: the session loads recent history within
+            # a token budget, so any count at least that large never binds.
             max_history_turns=(memory_budget or PromptMemoryBudget()).input_tokens,
             max_accumulated_messages=settings.max_accumulated_messages,
             max_accumulated_profiles=settings.max_accumulated_profiles,
