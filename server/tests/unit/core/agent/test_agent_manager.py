@@ -411,3 +411,22 @@ async def test_agent_manager_rejects_unknown_tools_before_persistence(manager):
         )
 
     assert resources.postgres.agents == {}
+
+
+@pytest.mark.no_network
+async def test_wiping_a_brain_goes_through_the_manager_for_its_user(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    async def wipe(client, *, user_name, agent_id):
+        calls.append((client, user_name, agent_id))
+        return {"items": 2} if agent_id == "agent-1" else None
+
+    monkeypatch.setattr("core.agent.agent_manager.wipe_brain", wipe)
+    postgres = object()
+    manager = AgentManager(SimpleNamespace(postgres=postgres), "ada")
+
+    assert await manager.wipe_brain("agent-1") == {"items": 2}
+    assert await manager.wipe_brain("missing") is None
+    assert calls == [(postgres, "ada", "agent-1"), (postgres, "ada", "missing")]

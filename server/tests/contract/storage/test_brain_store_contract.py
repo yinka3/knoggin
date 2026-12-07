@@ -389,3 +389,67 @@ async def test_past_questions_guess_a_new_ones_type_and_are_kept_and_forgotten(
         "SELECT question_type FROM public.brain_question_examples ORDER BY created_at"
     )
     assert [row["question_type"] for row in kinds] == ["web", "advice"]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_wiping_a_brain_forgets_everything_learned_and_keeps_the_identity(
+    real_postgres_client,
+):
+    from core.agent.brain_outcomes import QuestionExample
+    from core.agent.brain_store import wipe_brain
+    from core.project.open_loops import OpenLoopStore
+
+    client = real_postgres_client
+    await _seed(client)
+    await _seed_conversation(client)
+    await client.execute(
+        "UPDATE public.agents SET persona = 'Careful', brain_revision = 4, brain = %s "
+        "WHERE agent_id = 'agent-1'",
+        ("# Self-Conception\nI am Researcher.\n\n# Behavioral Directives\nCheck dates.\n\n"
+         "# Project Context\nThesis facts\n\n# User Preferences & Lessons Learned\nBrief",),
+    )
+    await client.execute(
+        "INSERT INTO public.agent_brain_snapshots (agent_id, revision, user_name, content) "
+        "VALUES ('agent-1', 1, 'ada', 'old brain')"
+    )
+    store = _store(client)
+    seen = BrainOutcome(rewordings=[Rewording("db", "postgres")])
+    await store.record(seen, project_id="p1", support_message_id=101)
+    await store.record(
+        BrainOutcome(question_example=QuestionExample(_vector(1.0), "fp", "web")),
+        project_id="p1",
+    )
+    await OpenLoopStore(client, user_name="ada", project_id="p1").open(
+        kind="follow_up", statement="Ask again.", session_id="s1", at_next_session=True,
+    )
+    other = _store(client, user_name="bob", agent_id="agent-2")
+    await client.execute(
+        "INSERT INTO public.brain_items (item_id, user_name, agent_id, layer, item_key, "
+        "payload) VALUES (gen_random_uuid(), 'bob', 'agent-2', 'user_model', 'b', '{}')"
+    )
+
+    assert await wipe_brain(client, user_name="bob", agent_id="agent-1") is None
+    counts = await wipe_brain(client, user_name="ada", agent_id="agent-1")
+
+    assert counts == {"items": 1, "question_examples": 1, "snapshots": 1}
+    agent = await client.fetch_one(
+        "SELECT brain, persona, brain_revision FROM public.agents WHERE agent_id = 'agent-1'"
+    )
+    assert agent["brain"] == (
+        "# Self-Conception\nI am Researcher.\n\n# Behavioral Directives\n- [Empty]\n\n"
+        "# User Preferences & Lessons Learned\n- [Empty]"
+    )
+    assert (agent["persona"], agent["brain_revision"]) == ("Careful", 5)
+    for table in ("brain_items", "brain_item_supports", "brain_question_examples"):
+        rows = await client.fetch_all(f"SELECT agent_id FROM public.{table}"
+                                      if table != "brain_item_supports"
+                                      else "SELECT item_id FROM public.brain_item_supports")
+        assert rows == ([] if table != "brain_items" else [{"agent_id": "agent-2"}])
+    assert await store.active_vocabulary() == ()
+    assert await other.active_items() == []  # bob's candidate is untouched, not active
+    # The follow-up owed in the project stays with the project.
+    assert await client.fetch_one(
+        "SELECT count(*) AS count FROM public.project_open_loops"
+    ) == {"count": 1}

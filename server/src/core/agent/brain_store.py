@@ -21,6 +21,12 @@ import json
 from typing import Any, Dict, List, Sequence
 
 from common.scoping import require_scope_value
+from common.utils.agent_identity import (
+    EDITABLE_BRAIN_SECTIONS,
+    normalize_agent_brain,
+    normalize_agent_brain_for_read,
+    replace_brain_section,
+)
 from core.agent.brain_outcomes import (
     GUESS_KEY,
     BrainOutcome,
@@ -690,4 +696,56 @@ async def upkeep_brain(client, *, user_name: str) -> Dict[str, int]:
             params,
         )
         counts["exposures_deleted"] = cursor.rowcount
+    return counts
+
+
+async def wipe_brain(client, *, user_name: str, agent_id: str) -> Dict[str, int] | None:
+    """Permanently forget everything an agent learned; None if no such agent.
+
+    Deletes its learned items (with their supports and exposures), its
+    labelled past questions, and every Brain snapshot, so nothing can restore
+    them, and empties its editable Brain sections. Its identity stays: the
+    Self-Conception section, persona, and settings. Open loops stay too: they
+    belong to the projects, as things owed there.
+    """
+    user_name = require_scope_value(user_name, "user_name", "wipe_brain")
+    agent_id = require_scope_value(agent_id, "agent_id", "wipe_brain")
+    scope = {"user_name": user_name, "agent_id": agent_id}
+    async with client.transaction() as cursor:
+        await cursor.execute(
+            """
+            SELECT brain, persona FROM public.agents
+            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+            FOR UPDATE
+            """,
+            scope,
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        persona = row["persona"] or ""
+        brain = normalize_agent_brain_for_read(row["brain"] or "", persona)
+        for section in EDITABLE_BRAIN_SECTIONS:
+            brain = replace_brain_section(brain, section, "- [Empty]")
+        brain = normalize_agent_brain(brain, persona)
+        counts: Dict[str, int] = {}
+        for table, name in (
+            ("brain_items", "items"),
+            ("brain_question_examples", "question_examples"),
+            ("agent_brain_snapshots", "snapshots"),
+        ):
+            await cursor.execute(
+                f"DELETE FROM public.{table} "
+                "WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s",
+                scope,
+            )
+            counts[name] = cursor.rowcount
+        await cursor.execute(
+            """
+            UPDATE public.agents
+            SET brain = %(brain)s, brain_revision = brain_revision + 1, updated_at = now()
+            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+            """,
+            {**scope, "brain": brain},
+        )
     return counts

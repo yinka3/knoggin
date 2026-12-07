@@ -1,7 +1,7 @@
 import asyncio
 import json
 import uuid
-from typing import List, Mapping, Optional, Union
+from typing import Dict, List, Mapping, Optional, Union
 
 from loguru import logger
 
@@ -14,6 +14,7 @@ from common.utils.agent_identity import (
     should_snapshot_brain_revision,
 )
 from common.utils.time_utils import get_now, parse_iso_time
+from core.agent.brain_store import wipe_brain
 from core.agent.tools.registry import get_registered_tool_names
 
 _UNSET = object()
@@ -587,6 +588,17 @@ class AgentManager:
             {"user_name": self.user_name, "agent_id": agent_id, "last_turn_at": get_now()},
         )
         return bool(updated)
+
+    async def wipe_brain(self, agent_id: str) -> Optional[Dict[str, int]]:
+        """Permanently forget what this agent learned; None if no such agent.
+
+        There is no undo: Brain snapshots go too. The agent keeps its identity.
+        """
+        async with self._lifecycle_lock:
+            counts = await wipe_brain(self.pg, user_name=self.user_name, agent_id=agent_id)
+        if counts is not None:
+            logger.info(f"Wiped the Brain of agent {agent_id}: {counts}")
+        return counts
 
     async def delete_agent(self, agent_id: str) -> bool:
         """Delete an agent. Returns False if not found or is default."""

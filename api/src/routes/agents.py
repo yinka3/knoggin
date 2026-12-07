@@ -109,6 +109,15 @@ async def delete_agent(request):
     return JSONResponse({"agent_id": agent_id, "deleted": True})
 
 
+async def wipe_brain(request):
+    """Permanently forget what an agent learned. There is no restore."""
+    agent_id = request.path_params["agent_id"]
+    counts = await request.app.state.runtime.agent_manager.wipe_brain(agent_id)
+    if counts is None:
+        return _error("agent_not_found", "Agent not found", 404)
+    return JSONResponse({"agent_id": agent_id, "wiped": True, "deleted": counts})
+
+
 async def set_aac_participation(request):
     agent_id = request.path_params["agent_id"]
     try:
@@ -131,5 +140,6 @@ routes = [
     Route("/v1/agents/{agent_id}/persona", replace_persona, methods=["PUT"]),
     Route("/v1/agents/{agent_id}", delete_agent, methods=["DELETE"]),
     Route("/v1/agents/{agent_id}/default", set_default_agent, methods=["POST"]),
+    Route("/v1/agents/{agent_id}/brain", wipe_brain, methods=["DELETE"]),
     Route("/v1/agents/{agent_id}/aac-participation", set_aac_participation, methods=["PUT"]),
 ]

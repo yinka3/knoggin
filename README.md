@@ -97,6 +97,8 @@ Knoggin stores your memory locally: the database, your project files, search ind
 
 Web pages the assistant reads are kept in the database for 7 days, per project, so it can re-read them without fetching them again. Only the page text is kept. Set `developer_settings.web_cache.ttl_days` to change how long (`0` turns this off), and `DELETE /v1/projects/{project_id}/web-cache` clears a project's copies.
 
+Each agent also keeps a Brain: what it has learned about working with you across projects, such as how you like answers, words you use for things, which tools tend to help, and its past questions. You don't edit it directly; correcting or forgetting your messages, Context, or graph reaches it, and items fade unless they keep being confirmed. `DELETE /v1/agents/{agent_id}/brain` wipes an agent's Brain permanently: there is no undo, because its snapshots are deleted too. The agent keeps its identity and persona, and the follow-ups it owes in each project stay with those projects.
+
 The language model is the exception. By default Knoggin uses OpenRouter, so this text is sent to the model provider you configure:
 
 - each agent step: the system prompt, Project Context, retrieved results, and recent conversation;
