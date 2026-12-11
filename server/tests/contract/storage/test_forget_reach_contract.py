@@ -321,3 +321,41 @@ async def test_migration_moves_quotes_out_of_stored_message_text(real_postgres_c
     assert [(row["message_id"], row["content"]) for row in rows] == [
         (6, "Fix this"), (7, "Typed by hand\n\nmore"),
     ]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_a_jev_verdict_is_kept_without_message_text(real_postgres_client):
+    client = real_postgres_client
+    await _seed(client)
+    await _forget(client, 1)
+    [row] = await RelationshipObservationReader(client).get_notes_with_forgotten_support(
+        user_name="ada", project_id="project-1",
+    )
+    verdict = {"jev_choice": "shown", "jev_confidence": 0.93,
+               "jev_probabilities": {"shown": 0.9, "not_shown": 0.05,
+                                     "insufficient_evidence": 0.05},
+               "kept": True}
+
+    assert await GraphWriter(client).rewrite_relationship_note(
+        user_name="ada", project_id="project-1", observation_id=row["observation_id"],
+        expected_context=NOTE, note=None, supported=True, forgotten_message_ids=[1],
+        jev_decision=verdict,
+    )
+
+    [stored] = await client.fetch_all(
+        "SELECT * FROM public.project_jev_relationship_support_decisions"
+    )
+    assert (stored["observation_id"], stored["relationship_id"]) == (
+        row["observation_id"], "project-1:2:4:visits",
+    )
+    assert (stored["model_supported"], stored["jev_choice"], stored["kept"]) == (
+        False, "shown", True,
+    )
+    assert "lupus" not in json.dumps(stored, default=str)
+    # Kept, so the relationship stays with its remaining evidence.
+    [relationship] = await EntityReader(client).get_related_entities(
+        [2], visible_project_ids=["project-1"],
+    )
+    assert [ref["message_id"] for ref in relationship["evidence_refs"]] == [3]

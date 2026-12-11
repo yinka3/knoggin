@@ -1,3 +1,4 @@
+import json
 from contextlib import asynccontextmanager
 from functools import wraps
 from typing import Dict, List, Optional, Sequence
@@ -202,9 +203,12 @@ class GraphWriter:
     async def rewrite_relationship_note(
         self, *, user_name: str, project_id: str, observation_id: int,
         expected_context: str | None, note: str | None, supported: bool,
-        forgotten_message_ids: List[int],
+        forgotten_message_ids: List[int], jev_decision: dict | None = None,
     ) -> bool:
         """Replace a note written partly from forgotten messages.
+
+        `jev_decision` is JEV's verdict when it was asked; it is kept with
+        what was done, without message text.
 
         A supported observation keeps the new note and stops citing the
         forgotten messages; an unsupported one is deleted, with its
@@ -226,6 +230,17 @@ class GraphWriter:
                 return True  # already gone
             if row["context"] != expected_context:
                 return False
+            if jev_decision is not None:
+                await cur.execute(
+                    """INSERT INTO project_jev_relationship_support_decisions
+                       (project_id, user_name, observation_id, relationship_id,
+                        model_supported, jev_choice, jev_confidence,
+                        jev_probabilities, kept)
+                       VALUES (%s, %s, %s, %s, false, %s, %s, %s::jsonb, %s)""",
+                    (project_id, user_name, observation_id, row["relationship_id"],
+                     jev_decision["jev_choice"], jev_decision["jev_confidence"],
+                     json.dumps(jev_decision["jev_probabilities"]), jev_decision["kept"]),
+                )
             if not supported:
                 await cur.execute(
                     "DELETE FROM relationship_observations WHERE observation_id = %s AND project_id = %s",

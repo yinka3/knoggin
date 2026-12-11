@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from common.schema.ingestion.extraction import RelationshipNoteRewrites
+from common.schema.jev import ChoiceAnswer, ChoiceQuestion, JevPolicy
 from common.utils.prompt_loader import load_named_prompt
 
 # Per relationship: the newest remaining messages, each already cut to 2,000
@@ -18,6 +19,14 @@ from common.utils.prompt_loader import load_named_prompt
 MAX_MESSAGES_PER_NOTE = 8
 MAX_NOTE_CHARS = 1000
 NOTES_PER_CALL = 10
+# What JEV may read about one relationship; the request limit is 24 KB.
+JEV_MESSAGE_CHARS = 12_000
+
+SUPPORT_CRITERIA = {
+    "shown": "The messages state the relationship or show it through a shared action",
+    "not_shown": "The messages do not state or show the relationship",
+    "insufficient_evidence": "The messages cannot settle whether the relationship holds",
+}
 
 
 async def rewrite_notes(
@@ -65,3 +74,52 @@ def without_forgotten_values(note: str | None, values: list[str] | None) -> str 
     if any(value and value.casefold() in lowered for value in values or ()):
         return None
     return note
+
+
+async def jev_keeps(
+    jev_client: Any, *, policy: JevPolicy, work_budget: Any, row: dict,
+) -> dict | None:
+    """JEV's verdict on a relationship the model would delete, or None.
+
+    The relationship is kept only on a confident "shown"; any other answer,
+    or no answer, leaves the model's decision standing.
+    """
+
+    messages, used = [], 0
+    for message in reversed(row["messages"] or []):
+        text = message["content"][: JEV_MESSAGE_CHARS - used]
+        if not text:
+            break
+        messages.append({"role": message["role"], "text": text})
+        used += len(text)
+    relationship = f"{row['source']} {row['label']} {row['target']}"
+    result = await jev_client.evaluate(
+        state={"relationship": relationship, "messages": list(reversed(messages))},
+        questions={"relationship": ChoiceQuestion(
+            instructions=(
+                f"Do these messages, and nothing else, show that {relationship}? "
+                "Naming both is not enough."
+            ),
+            criteria=SUPPORT_CRITERIA,
+        )},
+        capability="relationship_support",
+        policy=policy,
+        work_budget=work_budget,
+    )
+    answer = (
+        result.response.answers.get("relationship")
+        if result.outcome == "available" and result.response is not None else None
+    )
+    if not isinstance(answer, ChoiceAnswer) or answer.choice not in SUPPORT_CRITERIA:
+        return None
+    return {
+        "jev_choice": answer.choice,
+        "jev_confidence": answer.confidence,
+        "jev_probabilities": dict(answer.probabilities),
+        "kept": (
+            answer.choice == "shown"
+            and answer.confidence >= policy.relationship_support_min_choice_confidence
+            and answer.probabilities.get("shown", 0)
+            >= policy.relationship_support_min_choice_probability
+        ),
+    }

@@ -320,6 +320,7 @@ class ProjectRuntimeFactory:
             exchange_embedding_service=resources.embedding,
             settings=developer_settings.ingestion,
             capture_semantic_policy=runtime.capture_semantic_policy,
+            jev_client=getattr(resources, "jev_client", None),
             context_updater=ContextUpdater(
                 llm=resources.llm_service,
                 model=developer_settings.ingestion.context.update_model,

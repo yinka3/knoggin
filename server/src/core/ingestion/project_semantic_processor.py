@@ -30,6 +30,7 @@ from core.ingestion.policy import IngestionPolicy
 from core.ingestion.relationship_extractor import RelationshipExtractor
 from core.ingestion.relationship_notes import (
     NOTES_PER_CALL,
+    jev_keeps,
     rewrite_notes,
     without_forgotten_values,
 )
@@ -59,6 +60,7 @@ from core.knowledge.episodes.embedding import (
 )
 from core.knowledge.episodes.generator import EpisodeGenerator
 from core.knowledge.episodes.policy import EpisodeGenerationPolicy
+from infrastructure.jev_client import JevWorkBudget
 from infrastructure.job.base import BaseJob, JobContext, JobResult
 
 
@@ -234,6 +236,7 @@ class ProjectSemanticProcessor(BaseJob):
         now_ms: Callable[[], int] | None = None,
         context_maintainer: ContextMaintainer | None = None,
         brain_consolidator: Any = None,
+        jev_client: Any = None,
     ) -> None:
         if not callable(capture_semantic_policy):
             raise TypeError("ProjectSemanticProcessor requires a semantic policy callback")
@@ -262,6 +265,8 @@ class ProjectSemanticProcessor(BaseJob):
         self._context_updater = context_updater
         # Runs each agent's Brain pass after a window completes; optional.
         self._brain_consolidator = brain_consolidator
+        # Optional: may keep a relationship the forget cleanup would delete.
+        self._jev_client = jev_client
         self._context_maintainer = context_maintainer
         self._context_projection = context_projection
         self._entity_builder = entity_builder
@@ -912,6 +917,12 @@ class ProjectSemanticProcessor(BaseJob):
                         llm, user_name=ctx.user_name,
                         observations=ask[start:start + NOTES_PER_CALL],
                     ))
+            verdicts = await self._jev_relationship_vetoes(
+                [row for row in ask if not decisions[row["observation_id"]][0]]
+            )
+            for observation_id, verdict in verdicts.items():
+                if verdict["kept"]:
+                    decisions[observation_id] = (True, None)
             for row in rows:
                 supported, note = decisions[row["observation_id"]]
                 stored = await self.knowledge_store.rewrite_relationship_note(
@@ -922,12 +933,37 @@ class ProjectSemanticProcessor(BaseJob):
                     note=without_forgotten_values(note, row["forgotten_values"]),
                     supported=supported,
                     forgotten_message_ids=list(row["forgotten_ids"]),
+                    jev_decision=verdicts.get(row["observation_id"]),
                 )
                 stale += not stored
             if stale:
                 raise RuntimeError(
                     f"{stale} relationship notes changed while forgetting; retrying"
                 )
+
+    async def _jev_relationship_vetoes(self, rows: list[dict]) -> dict[int, dict]:
+        """JEV verdicts on relationships the model would delete.
+
+        Only a confident "shown" keeps one; without JEV the model decides.
+        """
+
+        if not rows or getattr(self, "_jev_client", None) is None:
+            return {}
+        policy = (await self._capture_semantic_policy()).jev
+        if policy.relationship_support_mode != "active":
+            return {}
+        budget = JevWorkBudget(
+            max_calls=policy.max_calls_per_window,
+            max_elapsed_seconds=policy.max_elapsed_seconds_per_window,
+        )
+        verdicts = {}
+        for row in rows:
+            verdict = await jev_keeps(
+                self._jev_client, policy=policy, work_budget=budget, row=row,
+            )
+            if verdict is not None:
+                verdicts[row["observation_id"]] = verdict
+        return verdicts
 
     async def _maintain_context(
         self,

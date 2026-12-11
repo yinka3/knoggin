@@ -13,7 +13,7 @@ from pydantic import (
     model_validator,
 )
 
-Capability = Literal["identity", "classification", "board"]
+Capability = Literal["identity", "classification", "board", "relationship_support"]
 Mode = Literal["disabled", "observe", "active"]
 Probability = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
 
@@ -28,6 +28,13 @@ class JevPolicy(JevModel):
     identity_mode: Mode = "disabled"
     classification_mode: Mode = "disabled"
     board_mode: Mode = "observe"
+    # Forget cleanup: when the model finds a relationship's remaining messages
+    # no longer show it, a confident JEV "shown" keeps it. JEV can only stop a
+    # deletion, never cause one, so a wrong answer costs little and there is
+    # no observe stage: disabled, or active.
+    relationship_support_mode: Literal["disabled", "active"] = "disabled"
+    relationship_support_min_choice_confidence: Probability = 0.85
+    relationship_support_min_choice_probability: Probability = 0.8
     model: str = Field(
         "jev-1.13.0",
         pattern=r"^(?:jev-\d+\.\d+\.\d+|typesafe/jev-\d+\.\d+)$",
@@ -69,7 +76,7 @@ class JevPolicy(JevModel):
         return self
 
     def mode_for(self, capability: Capability) -> Mode:
-        if capability not in {"identity", "classification", "board"}:
+        if capability not in {"identity", "classification", "board", "relationship_support"}:
             raise ValueError("Unknown JEV capability")
         return getattr(self, f"{capability}_mode")
 
