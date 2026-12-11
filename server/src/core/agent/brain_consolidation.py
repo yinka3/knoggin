@@ -348,5 +348,5 @@ def _allowed(kind: str, verdict: str) -> bool:
     return verdict in {
         "shown": {"held_up", "pushed_back"},
         "suspended": {"confirm", "retire"},
-        "current": {"retire"},
+        "current": {"confirm", "retire"},
     }[kind]

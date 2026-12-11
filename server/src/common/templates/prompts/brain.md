@@ -31,7 +31,10 @@ rather than guess.
     Leave out items whose effect is unclear.
   - SUSPENDED: their evidence changed. confirm only when this window's
     messages still support them; otherwise retire.
-  - CURRENT: retire only when this window clearly contradicts one.
+  - CURRENT: confirm one when this window shows it again, citing the
+    messages; retire one only when this window clearly contradicts it.
+- When the window supports an item already listed with a B handle, confirm
+  that item instead of proposing it again in other words.
 - open_loops: a commitment the agent made, or something the user is waiting
   on, that is not already listed under OPEN LOOPS. Use at_next_session unless
   a name the user will mention clearly fits.

@@ -385,10 +385,12 @@ class BrainStore:
               AND status IN ('active', 'candidate')
               AND layer = ANY(%(layers)s)
               AND item_key NOT LIKE 'tools:%%'
+              AND NOT (item_id = ANY(%(listed)s::uuid[]))
             ORDER BY strength DESC, updated_at DESC
             LIMIT 30
             """,
-            params,
+            # Items already listed as shown are judged there, not again here.
+            {**params, "listed": [str(row["item_id"]) for row in shown]},
         )
 
         def rows(found) -> List[Dict[str, Any]]:
