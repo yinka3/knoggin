@@ -225,8 +225,8 @@ async def test_a_network_command_runs_in_a_helper_without_workspaces(tmp_path):
     # Offline commands write the home and the shared /tmp without approval,
     # so the network helper takes nothing from either that could run code.
     assert config["HostConfig"]["Binds"] == [
-        f"{tmp_path}/p1/.sandbox/home:/home/sandbox:rw",
-        f"{tmp_path}/p1/.sandbox/network-tmp:/tmp:rw",
+        f"{tmp_path / 'p1' / '.sandbox' / 'home'}:/home/sandbox:rw",
+        f"{tmp_path / 'p1' / '.sandbox' / 'network-tmp'}:/tmp:rw",
     ]
     assert config["Env"] == [
         "HOME=/tmp/home", "PYTHONNOUSERSITE=1", "GIT_CONFIG_NOSYSTEM=1",
