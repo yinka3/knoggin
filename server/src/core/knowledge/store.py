@@ -39,6 +39,9 @@ from core.knowledge.db.readers.graph_reader import GraphReader
 from core.knowledge.db.readers.knowledge_query_reader import KnowledgeQueryReader
 from core.knowledge.db.readers.message_reader import MessageReader
 from core.knowledge.db.readers.project_context_reader import ProjectContextReader
+from core.knowledge.db.readers.relationship_observation_reader import (
+    RelationshipObservationReader,
+)
 from core.knowledge.db.readers.semantic_window_reader import SemanticWindowReader
 from core.knowledge.db.readers.source_reference_reader import SourceReferenceReader
 from core.knowledge.db.writers.artifact_writer import ArtifactWriter
@@ -92,6 +95,9 @@ class KnowledgeStore:
         self._postgres_client = postgres_client
         self._id_allocator = IdAllocator(self._postgres_client)
         self._graph_writer = GraphWriter(self._postgres_client)
+        self._relationship_observation_reader = RelationshipObservationReader(
+            self._postgres_client
+        )
         self._forget_writer = ForgetWriter(self._postgres_client)
         self._entity_reclassification_writer = EntityReclassificationWriter(
             self._postgres_client
@@ -175,6 +181,14 @@ class KnowledgeStore:
 
     async def forget_graph(self, **kwargs) -> list[int]:
         return await self._graph_writer.forget_graph(**kwargs)
+
+    async def get_notes_with_forgotten_support(self, **kwargs) -> list[dict]:
+        return await self._relationship_observation_reader.get_notes_with_forgotten_support(
+            **kwargs
+        )
+
+    async def rewrite_relationship_note(self, **kwargs) -> bool:
+        return await self._graph_writer.rewrite_relationship_note(**kwargs)
 
     async def forget_messages(self, **kwargs) -> list[int]:
         return await self._message_lifecycle_writer.forget_messages(**kwargs)

@@ -6,6 +6,7 @@ from typing import Any
 
 from common.scoping import require_scope_value
 from core.knowledge.conflict.conflicts import ConflictDiscoveryCursor
+from core.knowledge.db.readers.forgotten_notes import forgotten_support_sql
 
 
 class ConflictDiscoveryReader:
@@ -157,7 +158,8 @@ class ConflictDiscoveryReader:
                 target_context.entity_type AS target_type,
                 observation.observed_relationship_label,
                 observation.interpretation_source,
-                observation.context,
+                CASE WHEN {forgotten_support_sql("observation")}
+                     THEN NULL ELSE observation.context END AS context,
                 observation.observed_at_ms,
                 CASE WHEN EXISTS (
                     SELECT 1

@@ -1,10 +1,36 @@
 """Physical erasure of one completed forget request, in one transaction."""
 
+import json
+
 from common.scoping import require_scope_value
 from core.knowledge.context.render import context_block_hash
 from infrastructure.postgres_client import PostgresClient
 
 ERASED_CONTEXT = '[Erased at the user’s request.]'
+
+
+def _without_quotes_of(metadata: dict, erased: set[int]) -> dict:
+    """Metadata with every excerpt of an erased message emptied."""
+
+    erased_keys = {str(message_id) for message_id in erased}
+
+    def blank(annotations):
+        if not isinstance(annotations, list):
+            return annotations
+        return [
+            {**item, 'quote': ''}
+            if isinstance(item, dict) and str(item.get('message_id')) in erased_keys
+            else item
+            for item in annotations
+        ]
+
+    metadata = dict(metadata)
+    if 'response_annotations' in metadata:
+        metadata['response_annotations'] = blank(metadata['response_annotations'])
+    steer = metadata.get('run_steer')
+    if isinstance(steer, dict) and 'response_annotations' in steer:
+        metadata['run_steer'] = {**steer, 'response_annotations': blank(steer['response_annotations'])}
+    return metadata
 
 
 class ForgetWriter:
@@ -82,6 +108,29 @@ class ForgetWriter:
                    RETURNING message_id""", (project_id, user_name, record['message_ids']),
             )
             erased_ids = [row['message_id'] for row in await cur.fetchall()]
+            # A message that quoted an erased one keeps its own words, but not
+            # the quote; readers show it as forgotten.
+            await cur.execute(
+                """SELECT message_id, metadata FROM messages AS message
+                   WHERE project_id = %s AND user_name = %s
+                     AND EXISTS (
+                         SELECT 1 FROM jsonb_array_elements(
+                             CASE WHEN jsonb_typeof(metadata -> 'response_annotations') = 'array'
+                                  THEN metadata -> 'response_annotations' ELSE '[]'::jsonb END
+                             || CASE WHEN jsonb_typeof(metadata -> 'run_steer' -> 'response_annotations') = 'array'
+                                  THEN metadata -> 'run_steer' -> 'response_annotations' ELSE '[]'::jsonb END
+                         ) AS annotation
+                         WHERE annotation ->> 'message_id' = ANY(%s::text[])
+                     )
+                   FOR UPDATE""",
+                (project_id, user_name, [str(value) for value in erased_ids]),
+            )
+            for row in await cur.fetchall():
+                metadata = _without_quotes_of(row['metadata'], set(erased_ids))
+                await cur.execute(
+                    'UPDATE messages SET metadata = %s::jsonb WHERE project_id = %s AND message_id = %s',
+                    (json.dumps(metadata), project_id, row['message_id']),
+                )
             # search_tsvector is GENERATED from content and is updated by Postgres.
             await cur.execute(
                 """UPDATE message_revisions SET content = ''

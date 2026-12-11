@@ -341,7 +341,9 @@ def test_start_run_passes_selected_notebook_without_changing_query():
             ],
         }
         assert (await start_run(Request())).media_type == "text/event-stream"
-        assert "selected text: two" in calls[-1][0].content
+        # The stored message is what the user typed; the session adds the
+        # excerpt for the agent when the run starts.
+        assert calls[-1][0].content == "Explain"
         assert calls[-1][0].metadata["response_annotations"][0]["message_id"] == 12
         await Request.app.state.run_events.close()
 

@@ -7,6 +7,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from common.exceptions import SessionBusyError
+from common.response_annotations import redact_forgotten
 from common.schema.source.references import SourceConsulted
 from contracts.sessions import (
     CreateSession,
@@ -34,6 +35,8 @@ def _public_history_message(row):
     metadata = row.get("metadata")
     metadata = metadata if isinstance(metadata, dict) else {}
     public_metadata = {}
+    # Excerpts of messages the user forgot since are shown as forgotten.
+    forgotten = set(row.get("forgotten_quote_ids") or ())
 
     usage = metadata.get("usage")
     if isinstance(usage, dict):
@@ -51,7 +54,7 @@ def _public_history_message(row):
     if metadata.get("origin") == "import":
         public_metadata["origin"] = "import"
 
-    annotations = metadata.get("response_annotations")
+    annotations = redact_forgotten(metadata.get("response_annotations"), forgotten)
     if isinstance(annotations, list):
         public_metadata["response_annotations"] = [
             {key: item[key] for key in ("message_id", "start", "end", "quote")}
@@ -70,7 +73,8 @@ def _public_history_message(row):
     steer = metadata.get("run_steer")
     if isinstance(steer, dict):
         public_metadata["run_steer"] = {
-            key: steer[key]
+            key: redact_forgotten(steer[key], forgotten)
+            if key == "response_annotations" else steer[key]
             for key in ("steer_id", "instruction", "state", "response_annotations")
             if key in steer
         }

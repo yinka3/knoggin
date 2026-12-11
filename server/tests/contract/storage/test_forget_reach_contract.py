@@ -2,18 +2,30 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from core.knowledge.db.readers.entity_reader import EntityReader
+from core.knowledge.db.readers.forgotten_notes import NOTE_WITHHELD
 from core.knowledge.db.readers.message_reader import MessageReader
+from core.knowledge.db.readers.relationship_observation_reader import (
+    RelationshipObservationReader,
+)
 from core.knowledge.db.readers.semantic_window_reader import SemanticWindowReader
 from core.knowledge.db.writers.forget_writer import ForgetWriter
+from core.knowledge.db.writers.graph_writer import GraphWriter
 from core.knowledge.db.writers.message_lifecycle_writer import MessageLifecycleWriter
 
 SECRET = "my diagnosis is lupus"
 STEER = "mention the lupus result"
+NOTE = "Ada sees the clinic about lupus."
+MIGRATION = (
+    Path(__file__).parents[3] / "src" / "infrastructure" / "migrations"
+    / "0024_quotes_out_of_message_text.sql"
+)
+QUOTE = {"message_id": 2, "start": 0, "end": 5, "quote": "lupus"}
 
 
 async def _seed(client):
@@ -31,7 +43,8 @@ async def _seed(client):
     for message_id, role, content, user_msg_id, metadata in (
         (1, "user", f"Note: {SECRET}.", None, {}),
         (2, "assistant", "Noted the lupus diagnosis.", 1, {}),
-        (3, "user", "What is on my calendar?", None, {"run_steer": steer}),
+        (3, "user", "What is on my calendar?", None,
+         {"run_steer": steer, "response_annotations": [QUOTE]}),
         (4, "assistant", "A dentist visit.", 3, {}),
         (5, "user", STEER, None, {"origin": "steer", "run_steer": steer}),
     ):
@@ -89,11 +102,11 @@ async def _seed(client):
         """INSERT INTO public.relationship_observations
            (relationship_id, project_id, user_name, semantic_window_id,
             source_entity_id, target_entity_id, observed_relationship_label,
-            support_key, observed_at_ms)
+            support_key, observed_at_ms, context)
            VALUES ('project-1:2:4:visits', 'project-1', 'ada', %s,
-                   2, 4, 'VISITS', %s, 1000)
+                   2, 4, 'VISITS', %s, 1000, %s)
            RETURNING observation_id""",
-        (window_id, "f" * 32),
+        (window_id, "f" * 32, NOTE),
     )
     for message_id in (1, 3):
         await client.execute(
@@ -134,6 +147,9 @@ async def test_forgotten_messages_leave_every_reader_before_erasure(real_postgre
     assert history[0]["metadata"]["run_steer"] == {"steer_id": "steer-1", "state": "applied"}
     assert all(SECRET not in json.dumps(row, default=str) for row in history)
     assert all(STEER not in json.dumps(row, default=str) for row in history)
+    # Message 3 keeps its own words; the answer it quoted is shown as forgotten.
+    assert history[0]["content"] == "What is on my calendar?"
+    assert history[0]["forgotten_quote_ids"] == [2]
 
     pending = await messages.get_exchanges_without_embeddings(
         user_name="ada", project_id="project-1", limit=50,
@@ -144,6 +160,8 @@ async def test_forgotten_messages_leave_every_reader_before_erasure(real_postgre
         [2], visible_project_ids=["project-1"],
     )
     assert [ref["message_id"] for ref in relationship["evidence_refs"]] == [3]
+    # Its note may quote the forgotten message, so it is withheld until rewritten.
+    assert [ref["context"] for ref in relationship["observation_refs"]] == [NOTE_WITHHELD]
 
     remaining = await client.fetch_all(
         "SELECT occurrence_key FROM public.project_jev_identity_decisions"
@@ -186,3 +204,120 @@ async def test_erasure_removes_forgotten_text_from_message_metadata(real_postgre
     assert row["metadata"] == {
         "origin": "steer", "run_steer": {"steer_id": "steer-1", "state": "applied"},
     }
+
+
+async def _complete_cleanup(client):
+    await MessageLifecycleWriter(client, None).complete_forget_cleanup(
+        user_name="ada", project_id="project-1",
+    )
+    row = await client.fetch_one(
+        "SELECT cleanup_completed_at FROM public.project_forget_records"
+    )
+    return row["cleanup_completed_at"] is not None
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_a_note_is_written_again_before_erasure_may_start(real_postgres_client):
+    client = real_postgres_client
+    await _seed(client)
+    await _forget(client, 1)
+
+    [row] = await RelationshipObservationReader(client).get_notes_with_forgotten_support(
+        user_name="ada", project_id="project-1",
+    )
+    assert row["context"] == NOTE and row["forgotten_ids"] == [1]
+    assert [message["message_id"] for message in row["messages"]] == [3]
+    assert not await _complete_cleanup(client)  # the note still draws on message 1
+
+    writer = GraphWriter(client)
+    write = dict(user_name="ada", project_id="project-1",
+                 observation_id=row["observation_id"], supported=True,
+                 note="Ada goes to the clinic.", forgotten_message_ids=[1])
+    assert not await writer.rewrite_relationship_note(expected_context="stale", **write)
+    assert await writer.rewrite_relationship_note(expected_context=NOTE, **write)
+
+    [relationship] = await EntityReader(client).get_related_entities(
+        [2], visible_project_ids=["project-1"],
+    )
+    assert [ref["context"] for ref in relationship["observation_refs"]] == [
+        "Ada goes to the clinic."
+    ]
+    links = await client.fetch_all(
+        "SELECT message_id FROM public.relationship_observation_messages"
+    )
+    assert [link["message_id"] for link in links] == [3]
+    assert await _complete_cleanup(client)
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_a_relationship_the_remaining_messages_do_not_show_goes(real_postgres_client):
+    client = real_postgres_client
+    await _seed(client)
+    await _forget(client, 1)
+    [row] = await RelationshipObservationReader(client).get_notes_with_forgotten_support(
+        user_name="ada", project_id="project-1",
+    )
+
+    assert await GraphWriter(client).rewrite_relationship_note(
+        user_name="ada", project_id="project-1", observation_id=row["observation_id"],
+        expected_context=NOTE, note=None, supported=False, forgotten_message_ids=[1],
+    )
+
+    assert await client.fetch_all("SELECT 1 FROM public.relationship_observations") == []
+    assert await client.fetch_all("SELECT 1 FROM public.relationships") == []
+    assert await _complete_cleanup(client)
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_erasure_empties_quotes_of_an_erased_answer(real_postgres_client):
+    client = real_postgres_client
+    await _seed(client)
+    await _forget(client, 1)
+    await client.execute("UPDATE public.project_forget_records SET cleanup_completed_at = now()")
+    record = await client.fetch_one("SELECT forget_id FROM public.project_forget_records")
+
+    assert await ForgetWriter(client).erase_forget_record(
+        record["forget_id"], user_name="ada", project_id="project-1",
+        cutoff=datetime.now(timezone.utc) + timedelta(seconds=1),
+    )
+
+    row = await client.fetch_one("SELECT content, metadata FROM public.messages WHERE message_id = 3")
+    assert row["content"] == "What is on my calendar?"
+    assert row["metadata"]["response_annotations"] == [{**QUOTE, "quote": ""}]
+    assert row["metadata"]["run_steer"]["response_annotations"] == [{**QUOTE, "quote": ""}]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_migration_moves_quotes_out_of_stored_message_text(real_postgres_client):
+    client = real_postgres_client
+    await client.execute(
+        "INSERT INTO public.sessions (session_id, project_id, user_name) "
+        "VALUES ('chat-1', 'project-1', 'ada')"
+    )
+    appended = "\n\n**Response excerpts I am referring to:**\nAssistant message 2, selected text: lupus"
+    for message_id, content in ((6, "Fix this" + appended), (7, "Typed by hand" + "\n\nmore")):
+        await client.execute(
+            """INSERT INTO public.messages
+               (user_name, session_id, project_id, message_id, role, content, metadata,
+                timestamp_ms, exchange_state, exchange_outcome, exchange_closed_at_ms)
+               VALUES ('ada', 'chat-1', 'project-1', %s, 'user', %s, %s::jsonb, 1,
+                       'closed', 'user_only', 1)""",
+            (message_id, content, json.dumps({"response_annotations": [QUOTE]})),
+        )
+
+    await client.execute(MIGRATION.read_text(encoding="utf-8"))
+
+    rows = await client.fetch_all(
+        "SELECT message_id, content FROM public.messages ORDER BY message_id"
+    )
+    assert [(row["message_id"], row["content"]) for row in rows] == [
+        (6, "Fix this"), (7, "Typed by hand\n\nmore"),
+    ]

@@ -1,6 +1,5 @@
 """Resolve selected response text before it becomes a user instruction."""
 
-from common.response_annotations import with_annotations  # noqa: F401  (re-exported)
 from contracts.sessions import ResponseAnnotation
 
 

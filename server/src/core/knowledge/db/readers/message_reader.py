@@ -44,7 +44,25 @@ class MessageReader:
             raise ValueError("up_to_msg_id must be a non-negative integer")
         query = """
             SELECT message.message_id, message.role, message.content,
-                   message.timestamp_ms AS timestamp, message.user_msg_id, message.metadata
+                   message.timestamp_ms AS timestamp, message.user_msg_id, message.metadata,
+                   -- Messages this one quotes (its own excerpts or its steer's)
+                   -- that the user has since forgotten.
+                   ARRAY(
+                       SELECT DISTINCT quoted.message_id
+                       FROM jsonb_array_elements(
+                           CASE WHEN jsonb_typeof(message.metadata -> 'response_annotations') = 'array'
+                                THEN message.metadata -> 'response_annotations' ELSE '[]'::jsonb END
+                           || CASE WHEN jsonb_typeof(message.metadata -> 'run_steer' -> 'response_annotations') = 'array'
+                                THEN message.metadata -> 'run_steer' -> 'response_annotations' ELSE '[]'::jsonb END
+                       ) AS annotation
+                       JOIN public.messages AS quoted
+                         ON quoted.project_id = message.project_id
+                        AND quoted.user_name = message.user_name
+                        AND quoted.message_id = CASE
+                            WHEN annotation ->> 'message_id' ~ '^[0-9]{1,18}$'
+                            THEN (annotation ->> 'message_id')::bigint END
+                        AND quoted.lifecycle_state = 'forgotten'
+                   ) AS forgotten_quote_ids
             FROM public.messages AS message
             JOIN public.sessions AS session
               ON session.session_id = message.session_id

@@ -219,7 +219,17 @@ class MessageLifecycleWriter:
         await self.client.execute(
             """UPDATE project_forget_records SET cleanup_completed_at = now()
                WHERE project_id = %s AND user_name = %s AND cleanup_completed_at IS NULL
-                 AND episode_ids <@ rewritten_episode_ids""", (project_id, user_name),
+                 AND episode_ids <@ rewritten_episode_ids
+                 -- Every note written partly from forgotten messages is
+                 -- written again or removed before erasure may start.
+                 AND NOT EXISTS (
+                     SELECT 1 FROM relationship_observation_messages support
+                     JOIN messages message
+                       ON message.message_id = support.message_id
+                      AND message.project_id = support.project_id
+                     WHERE support.project_id = %s
+                       AND message.lifecycle_state = 'forgotten')""",
+            (project_id, user_name, project_id),
         )
 
     async def record_run_steer(

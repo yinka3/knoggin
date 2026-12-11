@@ -172,6 +172,9 @@ class _ContextStore:
         self.__dict__.setdefault("forget_calls", []).append(kwargs)
         return []
 
+    async def get_notes_with_forgotten_support(self, **kwargs):
+        return []
+
     async def get_episodes_with_forgotten_sources(self, **kwargs):
         return self.__dict__.get("forgotten_episodes", [])
 

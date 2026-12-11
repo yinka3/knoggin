@@ -126,3 +126,29 @@ class EpisodeRelationshipExtraction(StructuredLLMOutput):
     @classmethod
     def keep_valid_connections(cls, values: object) -> object:
         return _keep_valid(values, _RELATIONSHIP_MENTION, "relationship")
+
+
+class RelationshipNoteRewrite(BaseModel):
+    """One relationship note written again from its remaining messages."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    relationship: str
+    supported: bool
+    note: Optional[str] = None
+
+    @field_validator("relationship")
+    @classmethod
+    def validate_handle(cls, value: str) -> str:
+        return normalize_required_text(value, field_name="relationship")
+
+    @field_validator("note")
+    @classmethod
+    def validate_note(cls, value: Optional[str]) -> Optional[str]:
+        return normalize_optional_text(value, field_name="note")
+
+
+class RelationshipNoteRewrites(StructuredLLMOutput):
+    """Notes for relationships some of whose evidence the user forgot."""
+
+    notes: List[RelationshipNoteRewrite] = Field(default_factory=list)

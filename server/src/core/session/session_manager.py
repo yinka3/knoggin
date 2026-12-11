@@ -452,7 +452,10 @@ class SessionManager:
             user_name=self.user_name, session_id=session_id, limit=limit
         )
         return [
-            {key: turn[key] for key in ("message_id", "role", "content", "timestamp")}
+            {key: turn.get(key) for key in (
+                "message_id", "role", "content", "timestamp", "user_msg_id",
+                "metadata", "forgotten_quote_ids",
+            )}
             for turn in turns
         ]
 

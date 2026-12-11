@@ -10,6 +10,10 @@ from common.scoping import (
     require_scope_value,
     require_visible_project_ids,
 )
+from core.knowledge.db.readers.forgotten_notes import (
+    NOTE_WITHHELD,
+    forgotten_support_sql,
+)
 from infrastructure.postgres_client import PostgresClient
 
 _MAX_QUERY_LIMIT = 100
@@ -733,7 +737,7 @@ class EntityReader:
         if not entity_ids:
             return []
 
-        query = """
+        query = f"""
         SELECT
             relationship.project_id,
             relationship.entity_a_id AS source_entity_id,
@@ -763,7 +767,9 @@ class EntityReader:
                         'observed_relationship_label', observation.observed_relationship_label,
                         'relationship_type', relationship.relationship_type,
                         'observed_at_ms', observation.observed_at_ms,
-                        'context', left(COALESCE(observation.context, ''), 600)
+                        'context', CASE WHEN {forgotten_support_sql("observation")}
+                            THEN '{NOTE_WITHHELD}'
+                            ELSE left(COALESCE(observation.context, ''), 600) END
                     )
                 ) FILTER (WHERE observation.observation_id IS NOT NULL),
                 '[]'::jsonb

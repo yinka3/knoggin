@@ -280,7 +280,6 @@ class SessionRuntime:
         query = query.strip()
         if not query or len(query) > 100_000:
             raise ValueError("Follow-up query must contain 1 to 100000 characters")
-        query = with_annotations(query, annotations)
         async with self._agent_run_lock:
             if self._agent_runs_closed or self._closed:
                 return None
@@ -780,7 +779,12 @@ class SessionRuntime:
             ) if self._tool_handoffs is not None else None
             try:
                 async for event in orchestrator.run_stream(
-                    user_query=accepted.content.strip(),
+                    # The stored message is what the user typed; the
+                    # excerpts it refers to are added for the agent here.
+                    user_query=with_annotations(
+                        accepted.content.strip(),
+                        accepted.metadata.get("response_annotations"),
+                    ),
                     context=self,
                     user_timezone=user_timezone,
                     model=model,
@@ -1127,6 +1131,11 @@ class SessionRuntime:
             }
         payload = {
             "query": message.content.strip(),
+            **(
+                {"response_annotations": annotations}
+                if (annotations := message.metadata.get("response_annotations"))
+                else {}
+            ),
             "user_timezone": user_timezone,
             "model": model,
             "agent_id": agent_id,
@@ -1622,14 +1631,20 @@ class SessionRuntime:
                 metadata.get("run_steer") or {}
             ).get("state") != "applied":
                 continue
+            # Excerpts of messages forgotten since are shown as forgotten.
+            forgotten = set(turn.get("forgotten_quote_ids") or ())
             content = turn["content"]
+            if turn["role"] == "user" and metadata.get("origin") != "steer":
+                content = with_annotations(
+                    content, metadata.get("response_annotations"), forgotten
+                )
             steer = (turn.get("metadata") or {}).get("run_steer")
             if (turn["role"] == "user" and (turn.get("metadata") or {}).get("origin") != "steer"
                     and isinstance(steer, dict)
                     and steer.get("state") == "applied"
                     and isinstance(steer.get("instruction"), str)):
                 instruction = with_annotations(
-                    steer["instruction"], steer.get("response_annotations")
+                    steer["instruction"], steer.get("response_annotations"), forgotten
                 )
                 content = f"{content}\n\nUser instruction during this run: {instruction}"
             role_label = "USER" if turn["role"] == "user" else "AGENT"

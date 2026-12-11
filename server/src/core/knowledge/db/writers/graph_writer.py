@@ -198,6 +198,64 @@ class GraphWriter:
         return identity
 
 
+    @_storage_write("rewrite_relationship_note")
+    async def rewrite_relationship_note(
+        self, *, user_name: str, project_id: str, observation_id: int,
+        expected_context: str | None, note: str | None, supported: bool,
+        forgotten_message_ids: List[int],
+    ) -> bool:
+        """Replace a note written partly from forgotten messages.
+
+        A supported observation keeps the new note and stops citing the
+        forgotten messages; an unsupported one is deleted, with its
+        relationship when nothing else observes it. False when the note
+        changed since it was read.
+        """
+
+        user_name = require_scope_value(user_name, "user_name", "rewrite_relationship_note")
+        project_id = require_scope_value(project_id, "project_id", "rewrite_relationship_note")
+        async with self.client.transaction() as cur:
+            await cur.execute(
+                """SELECT context, relationship_id FROM relationship_observations
+                   WHERE observation_id = %s AND project_id = %s AND user_name = %s
+                   FOR UPDATE""",
+                (observation_id, project_id, user_name),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return True  # already gone
+            if row["context"] != expected_context:
+                return False
+            if not supported:
+                await cur.execute(
+                    "DELETE FROM relationship_observations WHERE observation_id = %s AND project_id = %s",
+                    (observation_id, project_id),
+                )
+                await cur.execute(
+                    """DELETE FROM relationships relationship
+                       WHERE project_id = %s AND relationship_id = %s
+                         AND NOT EXISTS (SELECT 1 FROM relationship_observations observation
+                             WHERE observation.relationship_id = relationship.relationship_id)""",
+                    (project_id, row["relationship_id"]),
+                )
+                return True
+            await cur.execute(
+                """UPDATE relationship_observations SET context = %s
+                   WHERE observation_id = %s AND project_id = %s""",
+                (note, observation_id, project_id),
+            )
+            await cur.execute(
+                """DELETE FROM relationship_observation_messages support
+                   USING messages message
+                   WHERE support.observation_id = %s AND support.project_id = %s
+                     AND message.message_id = support.message_id
+                     AND message.project_id = support.project_id
+                     AND message.lifecycle_state = 'forgotten'
+                     AND support.message_id = ANY(%s)""",
+                (observation_id, project_id, forgotten_message_ids),
+            )
+        return True
+
     @_storage_write("forget_graph")
     async def forget_graph(self, *, user_name: str, project_id: str) -> list[int]:
         """Remove unsupported graph evidence and retain names atomically for retries."""

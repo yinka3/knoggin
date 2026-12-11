@@ -22,7 +22,7 @@ from common.utils.streams import ClosingAsyncIterator
 from core.project.notebook_store import NotebookConflict
 
 from contracts.sessions import QueueFollowUp, StartRun, SteerRun
-from annotations import resolve_annotations, with_annotations
+from annotations import resolve_annotations
 from runtime.session_runtime import FollowUpQueueFull, SteerQueueFull
 from routes.project_settings import _error, _json, _project_error
 
@@ -200,7 +200,7 @@ async def start_run(request):
         run_id = str(uuid4())
         annotations = await resolve_annotations(runtime, session_id, metadata["project_id"], body.annotations)
         raw = await session.open_agent_run_stream(
-            Message(content=with_annotations(body.query, annotations), metadata={"response_annotations": annotations}), model=body.model, agent_id=body.agent_id,
+            Message(content=body.query, metadata={"response_annotations": annotations}), model=body.model, agent_id=body.agent_id,
             enabled_tools=body.enabled_tools, document_focus=focus,
             idempotency_key=body.idempotency_key,
             research_mode=body.research_mode,

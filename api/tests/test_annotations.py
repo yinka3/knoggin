@@ -3,7 +3,8 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from annotations import resolve_annotations, with_annotations
+from annotations import resolve_annotations
+from common.response_annotations import with_annotations
 from contracts.sessions import ResponseAnnotation, StartRun
 
 

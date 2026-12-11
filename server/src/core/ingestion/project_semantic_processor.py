@@ -28,6 +28,11 @@ from core.ingestion.batch import EpisodeEvidence, EvidenceMessage, SemanticWindo
 from core.ingestion.entity_build import EntityBuildService
 from core.ingestion.policy import IngestionPolicy
 from core.ingestion.relationship_extractor import RelationshipExtractor
+from core.ingestion.relationship_notes import (
+    NOTES_PER_CALL,
+    rewrite_notes,
+    without_forgotten_values,
+)
 from core.ingestion.semantic_window_admission import SemanticWindowAdmission
 from core.knowledge.context.maintainer import (
     ContextMaintainer,
@@ -867,6 +872,7 @@ class ProjectSemanticProcessor(BaseJob):
             stale += not stored
         if stale:
             raise RuntimeError(f"{stale} Episodes changed while forgetting; retrying")
+        await self._forget_in_relationship_notes(ctx)
         deleted_ids = await self.knowledge_store.forget_graph(
             user_name=ctx.user_name, project_id=ctx.project_id,
         )
@@ -875,6 +881,53 @@ class ProjectSemanticProcessor(BaseJob):
         await self.knowledge_store.complete_forget_cleanup(
             user_name=ctx.user_name, project_id=ctx.project_id,
         )
+
+    async def _forget_in_relationship_notes(self, ctx: JobContext) -> None:
+        """Write again every relationship note drawn partly from forgotten
+        messages, from the messages that remain. Readers hide those notes
+        meanwhile; erasure waits until none is left.
+        """
+
+        stale = 0
+        for _ in range(20):  # 50 a page; the next window finishes the rest
+            rows = await self.knowledge_store.get_notes_with_forgotten_support(
+                user_name=ctx.user_name, project_id=ctx.project_id, limit=50,
+            )
+            if not rows:
+                return
+            # A retired observation is never shown and one without a note has
+            # nothing to write; both just stop citing the forgotten messages.
+            decisions = {
+                row["observation_id"]: (True, None)
+                for row in rows
+                if row["retired"] or not (row["context"] or "").strip()
+            }
+            ask = [row for row in rows if row["observation_id"] not in decisions]
+            if ask:
+                llm = getattr(self.episode_generator, "llm", None)
+                if llm is None:
+                    raise RuntimeError("Rewriting relationship notes requires an LLM")
+                for start in range(0, len(ask), NOTES_PER_CALL):
+                    decisions.update(await rewrite_notes(
+                        llm, user_name=ctx.user_name,
+                        observations=ask[start:start + NOTES_PER_CALL],
+                    ))
+            for row in rows:
+                supported, note = decisions[row["observation_id"]]
+                stored = await self.knowledge_store.rewrite_relationship_note(
+                    user_name=ctx.user_name,
+                    project_id=ctx.project_id,
+                    observation_id=row["observation_id"],
+                    expected_context=row["context"],
+                    note=without_forgotten_values(note, row["forgotten_values"]),
+                    supported=supported,
+                    forgotten_message_ids=list(row["forgotten_ids"]),
+                )
+                stale += not stored
+            if stale:
+                raise RuntimeError(
+                    f"{stale} relationship notes changed while forgetting; retrying"
+                )
 
     async def _maintain_context(
         self,

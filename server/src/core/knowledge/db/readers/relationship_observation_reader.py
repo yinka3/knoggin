@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from common.scoping import require_scope_value
+from core.knowledge.db.readers.forgotten_notes import forgotten_support_sql
 from core.knowledge.db.writers.maintenance_review_writer import MaintenanceReviewWriter
 from core.knowledge.maintenance.maintenance_reviews import RelationshipAdvisoryPlan
 from core.knowledge.relationship_advisories import (
@@ -38,7 +39,7 @@ class RelationshipObservationReader:
             "get_unrecognized_relationship_observations",
         )
         return await self.client.fetch_all(
-            """
+            f"""
             SELECT
                 relationship_observations.observation_id,
                 relationship_observations.relationship_id,
@@ -51,7 +52,8 @@ class RelationshipObservationReader:
                 relationship_observations.interpretation_source,
                 source_context.entity_type AS source_type,
                 target_context.entity_type AS target_type,
-                relationship_observations.context,
+                CASE WHEN {forgotten_support_sql("relationship_observations")}
+                     THEN NULL ELSE relationship_observations.context END AS context,
                 relationship_observations.observed_at_ms,
                 CASE WHEN EXISTS (
                     SELECT 1
@@ -74,6 +76,83 @@ class RelationshipObservationReader:
                      relationship_observations.observation_id
             """,
             (user_name, project_id),
+        )
+
+    async def get_notes_with_forgotten_support(
+        self, *, user_name: str, project_id: str, limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Observations citing both forgotten and remaining messages, with
+        the remaining messages their note can be written again from.
+
+        Observations citing only forgotten messages are not listed:
+        forget_graph deletes them.
+        """
+
+        user_name = require_scope_value(user_name, "user_name", "get_notes_with_forgotten_support")
+        project_id = require_scope_value(project_id, "project_id", "get_notes_with_forgotten_support")
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        return await self.client.fetch_all(
+            """
+            WITH affected AS (
+                SELECT observation.observation_id
+                FROM public.relationship_observations AS observation
+                WHERE observation.user_name = %(user_name)s
+                  AND observation.project_id = %(project_id)s
+                  AND EXISTS (
+                      SELECT 1 FROM public.relationship_observation_messages AS support
+                      JOIN public.messages AS message
+                        ON message.message_id = support.message_id
+                       AND message.project_id = support.project_id
+                      WHERE support.observation_id = observation.observation_id
+                        AND support.project_id = observation.project_id
+                        AND message.lifecycle_state = 'forgotten')
+                  AND EXISTS (
+                      SELECT 1 FROM public.relationship_observation_messages AS support
+                      JOIN public.messages AS message
+                        ON message.message_id = support.message_id
+                       AND message.project_id = support.project_id
+                      WHERE support.observation_id = observation.observation_id
+                        AND support.project_id = observation.project_id
+                        AND message.lifecycle_state <> 'forgotten')
+                ORDER BY observation.observation_id
+                LIMIT %(limit)s
+            )
+            SELECT observation.observation_id,
+                   observation.context,
+                   observation.retired_at IS NOT NULL AS retired,
+                   observation.observed_relationship_label AS label,
+                   source.canonical_name AS source,
+                   target.canonical_name AS target,
+                   array_agg(message.message_id ORDER BY message.message_id)
+                       FILTER (WHERE message.lifecycle_state = 'forgotten') AS forgotten_ids,
+                   jsonb_agg(jsonb_build_object(
+                       'message_id', message.message_id,
+                       'role', message.role,
+                       'content', left(message.content, 2000)
+                   ) ORDER BY message.message_id)
+                       FILTER (WHERE message.lifecycle_state <> 'forgotten') AS messages,
+                   -- Phrases the user asked to forget; a new note must not repeat one.
+                   (SELECT array_agg(DISTINCT value)
+                    FROM public.project_forget_records AS record, unnest(record.values) AS value
+                    WHERE record.project_id = %(project_id)s
+                      AND record.user_name = %(user_name)s) AS forgotten_values
+            FROM affected
+            JOIN public.relationship_observations AS observation USING (observation_id)
+            JOIN public.entities AS source ON source.entity_id = observation.source_entity_id
+            JOIN public.entities AS target ON target.entity_id = observation.target_entity_id
+            JOIN public.relationship_observation_messages AS support
+              ON support.observation_id = observation.observation_id
+             AND support.project_id = observation.project_id
+            JOIN public.messages AS message
+              ON message.message_id = support.message_id
+             AND message.project_id = support.project_id
+            GROUP BY observation.observation_id, observation.context, observation.retired_at,
+                     observation.observed_relationship_label, source.canonical_name,
+                     target.canonical_name
+            ORDER BY observation.observation_id
+            """,
+            {"user_name": user_name, "project_id": project_id, "limit": limit},
         )
 
     async def get_advisories(

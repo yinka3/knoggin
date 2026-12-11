@@ -32,6 +32,11 @@ PIPELINE_PROMPTS: Dict[str, PromptDefinition] = {
         "Extract Relationships",
         frozenset({"user_name"}),
     ),
+    "rewrite_relationship_notes": PromptDefinition(
+        "prompts/extraction.md",
+        "Rewrite Relationship Notes",
+        frozenset({"user_name"}),
+    ),
     "generate_episode": PromptDefinition(
         "prompts/episode.md",
         "Generate Episode",
