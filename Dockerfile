@@ -1,5 +1,5 @@
 # Knoggin API and engine, CPU build. docker-compose.yml runs it with Postgres.
-FROM python:3.12-slim@sha256:12316debbfb86890f6b2d825820612741ba527ad5a44e3902759141d572bfe8f
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 # opencv (used by Docling's OCR) needs libGL and glib at import time.
 RUN apt-get update && apt-get install -y --no-install-recommends \
