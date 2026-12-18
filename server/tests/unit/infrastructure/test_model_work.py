@@ -174,3 +174,57 @@ async def test_model_work_records_terminal_state_and_parent_summary(model_work):
     assert snapshot["in_flight"] == 0
     assert snapshot["completed"] == 1
     assert snapshot["work_by_name"]["embedding"]["queued"] == 0
+
+
+@pytest.mark.no_network
+async def test_model_work_worker_cancel_is_not_swallowed(model_work):
+    started = asyncio.Event()
+
+    async def block():
+        started.set()
+        await asyncio.Event().wait()
+
+    submitted = asyncio.create_task(
+        model_work.submit(block, priority=ModelWorkPriority.FOREGROUND, name="block")
+    )
+    await asyncio.wait_for(started.wait(), 2)
+    workers = list(model_work._workers)
+
+    for worker in workers:
+        worker.cancel()
+    await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True), 2)
+
+    assert all(worker.cancelled() for worker in workers)
+    submitted.cancel()
+    await asyncio.gather(submitted, return_exceptions=True)
+
+
+@pytest.mark.no_network
+async def test_model_work_shutdown_is_bounded_when_work_ignores_cancel():
+    executor = ThreadPoolExecutor(max_workers=1)
+    coordinator = ModelWorkCoordinator(executor, foreground_timeout_seconds=None)
+    coordinator.SHUTDOWN_TIMEOUT_SECONDS = 0.2
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stubborn():
+        started.set()
+        while not release.is_set():
+            try:
+                await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                pass
+
+    submitted = asyncio.create_task(
+        coordinator.submit(
+            stubborn, priority=ModelWorkPriority.FOREGROUND, name="stubborn"
+        )
+    )
+    await asyncio.wait_for(started.wait(), 2)
+
+    await asyncio.wait_for(coordinator.shutdown(), 3)
+
+    release.set()
+    submitted.cancel()
+    await asyncio.gather(submitted, return_exceptions=True)
+    executor.shutdown(wait=True)

@@ -175,6 +175,10 @@ class Scheduler:
         active_tasks = [
             task for task in self._running_tasks.values() if not task.done()
         ]
+        # Waiters only shield queued work, so cancel the work itself first.
+        await self._cancel_background_work(
+            [name for name, task in self._running_tasks.items() if not task.done()]
+        )
         if active_tasks:
             _, pending = await asyncio.wait(
                 active_tasks,
@@ -192,6 +196,22 @@ class Scheduler:
         self._requested_jobs.clear()
         await self._safe_emit(self.project_id, "job", "scheduler_stopped", {})
         logger.info("Scheduler stopped")
+
+    def _job_owner(self, job_name: str) -> str:
+        return f"project:{self.project_id}:{job_name}"
+
+    async def _cancel_background_work(self, job_names: list[str]) -> None:
+        if self.background_work is None:
+            return
+        for job_name in job_names:
+            try:
+                await self.background_work.cancel_owner(self._job_owner(job_name))
+            except Exception as exc:
+                logger.error(
+                    "Could not cancel background work for job {}: {}",
+                    job_name,
+                    type(exc).__name__,
+                )
 
     async def _check_jobs(self) -> None:
         """Evaluate all jobs against their local trigger and cadence policy."""
@@ -241,6 +261,8 @@ class Scheduler:
                 logger.debug("Skipping {}: previous run still active", job_name)
                 return
             if not job.enabled:
+                # A wake for a disabled job would otherwise stay queued forever.
+                self._requested_jobs.discard(job_name)
                 return
 
             requested = job_name in self._requested_jobs
@@ -284,6 +306,7 @@ class Scheduler:
                     ctx.project_id,
                     lambda: self._execute_job_now(job, ctx, policy=policy),
                     name=job.name,
+                    owner=self._job_owner(job.name),
                     coalesce_key=f"job:{job.name}",
                 )
             except BackgroundWorkRejected as exc:

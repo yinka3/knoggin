@@ -181,3 +181,38 @@ async def test_logs_keep_the_end_of_both_streams_and_report_errors():
                 await runtime.logs(name, max_bytes=100)
     finally:
         await runtime.close()
+
+
+@pytest.mark.parametrize("info", ["not json", {"SecurityOptions": None}, []])
+async def test_discover_skips_a_socket_with_unusable_info(monkeypatch, info):
+    closed = []
+    created = []
+
+    class FakeRuntime(ContainerRuntime):
+        def __init__(self, socket_path):
+            def respond(request):
+                if request.url.path == "/_ping":
+                    return httpx.Response(200, text="OK")
+                if isinstance(info, str):
+                    return httpx.Response(200, text=info)
+                return httpx.Response(200, json=info)
+
+            super().__init__(socket_path, httpx.MockTransport(respond))
+            created.append(socket_path)
+
+        async def close(self):
+            closed.append(self.socket_path if hasattr(self, "socket_path") else None)
+            await super().close()
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1")
+    monkeypatch.setattr("infrastructure.container_runtime.ContainerRuntime", FakeRuntime)
+
+    runtime = await discover()
+
+    if isinstance(info, str):
+        assert runtime is None
+        assert len(created) == 2 and len(closed) == 2
+    else:
+        assert runtime is not None
+        assert runtime.rootless is False
+        await runtime.close()

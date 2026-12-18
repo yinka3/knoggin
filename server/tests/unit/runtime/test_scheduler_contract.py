@@ -170,7 +170,9 @@ async def test_scheduler_rejects_background_admission_without_leases(monkeypatch
     events = capture_events(monkeypatch)
 
     class RejectingBackgroundWork:
-        async def submit(self, project_id, operation, *, name, coalesce_key=None):
+        async def submit(
+            self, project_id, operation, *, name, owner=None, coalesce_key=None
+        ):
             raise BackgroundWorkRejected(
                 project_id=project_id,
                 name=name,

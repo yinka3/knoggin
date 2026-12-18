@@ -154,20 +154,21 @@ class ProjectRuntimeFactory:
             config_manager=config_manager,
             background_work=resources.background_work,
         )
-        project_semantic_processor = self._create_project_semantic_processor(
-            runtime,
-            resources=resources,
-            developer_settings=developer_settings,
-            config_manager=config_manager,
-        )
-        runtime.project_semantic_processor = project_semantic_processor
-        conflict_discovery_job = self._create_conflict_discovery_job(
-            resources=resources,
-            developer_settings=developer_settings,
-        )
-        runtime.conflict_discovery_job = conflict_discovery_job
-
         try:
+            # Creating the processor subscribes to config, so it must be inside
+            # the cleanup that unsubscribes on failure.
+            project_semantic_processor = self._create_project_semantic_processor(
+                runtime,
+                resources=resources,
+                developer_settings=developer_settings,
+                config_manager=config_manager,
+            )
+            runtime.project_semantic_processor = project_semantic_processor
+            conflict_discovery_job = self._create_conflict_discovery_job(
+                resources=resources,
+                developer_settings=developer_settings,
+            )
+            runtime.conflict_discovery_job = conflict_discovery_job
             await project_semantic_processor.synchronize_context_file(
                 JobContext(user_name=self.user_name, project_id=project_id),
                 allow_user_edit=True,

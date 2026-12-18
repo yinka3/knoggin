@@ -669,3 +669,72 @@ async def test_bootstrap_cleanup_failure_preserves_original_startup_error(monkey
             project_id="project-1",
             readable_project_ids=["project-1"],
         )
+
+
+@pytest.mark.runtime
+@pytest.mark.no_network
+async def test_bootstrap_failure_creating_processor_runs_runtime_cleanup(monkeypatch):
+    resources = SimpleNamespace(
+        postgres=object(),
+        embedding=object(),
+        knowledge_store=object(),
+        llm_service=object(),
+        executor=object(),
+        background_work=None,
+        model_work=object(),
+        spacy=object(),
+        require_ready=lambda: resources,
+    )
+    factory = ProjectRuntimeFactory(
+        resources=resources,
+        user_name="ada",
+        config_manager=RecordingConfigManager(),
+    )
+    shutdowns = []
+
+    class DomainStore:
+        def __init__(self, _postgres):
+            pass
+
+        async def load(self, _user_name, _project_id):
+            return make_domain_config()
+
+    class Loop:
+        async def run_in_executor(self, _executor, _operation):
+            return object()
+
+    class CleanupRuntime(RecordingStartupRuntime):
+        async def shutdown(self):
+            shutdowns.append(True)
+
+    async def verify_user_entity(_entities):
+        return None
+
+    def fail_processor(*_args, **_kwargs):
+        raise ValueError("processor failed")
+
+    monkeypatch.setattr("runtime.project_factory.DomainConfigStore", DomainStore)
+    monkeypatch.setattr(
+        "runtime.project_factory.EntityResolver",
+        lambda **_kwargs: RecordingStartupEntities(),
+    )
+    monkeypatch.setattr(
+        "runtime.project_factory.KnowledgeRetrieval", lambda **_kwargs: object()
+    )
+    monkeypatch.setattr("runtime.project_factory.ProjectRuntime", CleanupRuntime)
+    monkeypatch.setattr("runtime.project_factory.Scheduler", RecordingStartupScheduler)
+    monkeypatch.setattr(
+        "runtime.project_factory.asyncio.get_running_loop", lambda: Loop()
+    )
+    monkeypatch.setattr(factory, "_verify_user_entity", verify_user_entity)
+    monkeypatch.setattr(
+        factory,
+        "_create_document_service",
+        lambda *_args, **_kwargs: SimpleNamespace(indexer=object()),
+    )
+    monkeypatch.setattr(factory, "_create_project_semantic_processor", fail_processor)
+
+    with pytest.raises(ValueError, match="processor failed"):
+        await factory.create(project_id="project-1", readable_project_ids=["project-1"])
+
+    assert shutdowns == [True]

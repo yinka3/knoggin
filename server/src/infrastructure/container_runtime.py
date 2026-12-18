@@ -67,7 +67,9 @@ class ContainerRuntime:
 
     async def identify(self) -> None:
         info = (await self._request("GET", "/info")).json()
-        self.rootless = "name=rootless" in info.get("SecurityOptions", [])
+        # A proxy or odd daemon may return null or non-object JSON here.
+        options = info.get("SecurityOptions") if isinstance(info, dict) else None
+        self.rootless = "name=rootless" in (options or [])
 
     async def image_exists(self, ref: str) -> bool:
         try:
@@ -240,7 +242,7 @@ async def discover(configured_socket: str | None = None) -> ContainerRuntime | N
             if await runtime.ping():
                 await runtime.identify()
                 return runtime
-        except ContainerRuntimeError:
+        except (ContainerRuntimeError, ValueError, TypeError):
             pass
         await runtime.close()
     return None

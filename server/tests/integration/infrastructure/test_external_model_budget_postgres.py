@@ -238,3 +238,38 @@ def test_failed_commit_can_retry_without_double_charging(budget_database_url):
             assert (await ledger.snapshot())["spent_usd"] == pytest.approx(0.0001)
 
     run(check())
+
+
+def test_late_record_of_an_expired_reservation_charges_the_actual_cost(
+    budget_database_url,
+):
+    async def check():
+        async with open_ledger(budget_database_url, settings("late")) as ledger:
+            old = await reserve(ledger)  # estimate 100 tokens = 0.0001
+            async with ledger._postgres.transaction() as cur:
+                await cur.execute(
+                    "UPDATE public.llm_budget_reservations SET expires_at = now() - interval '1 second' WHERE reservation_id = %s",
+                    (old.token,),
+                )
+            await reserve(ledger)  # admission expires the old reservation
+            async with ledger._postgres.transaction() as cur:
+                await cur.execute(
+                    "SELECT status FROM public.llm_budget_reservations WHERE reservation_id = %s",
+                    (old.token,),
+                )
+                assert (await cur.fetchone())["status"] == "expired"
+            assert (await ledger.snapshot())["request_count"] == 0
+
+            await ledger.record(
+                old,
+                model="synthetic",
+                prompt_tokens=300,
+                completion_tokens=0,
+                approximate_usage=False,
+                failed=False,
+            )
+            snapshot = await ledger.snapshot()
+            assert snapshot["spent_usd"] == pytest.approx(0.0003)
+            assert snapshot["request_count"] == 1
+
+    run(check())

@@ -255,7 +255,9 @@ async def test_scheduler_submits_stable_project_owned_coalesce_key(monkeypatch):
         def __init__(self):
             self.calls = []
 
-        async def submit(self, project_id, operation, *, name, coalesce_key=None):
+        async def submit(
+            self, project_id, operation, *, name, owner=None, coalesce_key=None
+        ):
             self.calls.append((project_id, name, coalesce_key))
             return await operation()
 
@@ -359,3 +361,120 @@ async def test_scheduler_task_cleanup_does_not_log_exception_content():
     assert scheduler.snapshot_for_health()["recent_outcomes"][-1]["state"] == "failed"
     assert any("RuntimeError" in record for record in logged)
     assert all(private_text not in record for record in logged)
+
+
+class _StubJob:
+    enabled = True
+
+    def __init__(self, name, execute):
+        self.name = name
+        self._execute = execute
+
+    async def should_run(self, _ctx):
+        return False
+
+    async def execute(self, ctx):
+        return await self._execute(ctx)
+
+
+@pytest.mark.no_network
+async def test_scheduler_stop_cancels_background_work_without_waiting(monkeypatch):
+    async def ignore_events(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr("infrastructure.job.scheduler.emit", ignore_events)
+    started = asyncio.Event()
+
+    async def block(_ctx):
+        started.set()
+        await asyncio.Event().wait()
+
+    coordinator = BackgroundWorkCoordinator(max_concurrency=1)
+    scheduler = Scheduler("ada", "project-a", background_work=coordinator)
+    scheduler.SHUTDOWN_TIMEOUT = 30
+    job = _StubJob("blocked", block)
+    scheduler.register(job)
+    scheduler._is_running = True
+    scheduler.wake_job("blocked")
+    ctx = JobContext(user_name="ada", project_id="project-a")
+    try:
+        await scheduler._schedule_if_due("blocked", job, ctx)
+        await asyncio.wait_for(started.wait(), 2)
+
+        await asyncio.wait_for(scheduler.stop(), 5)
+
+        run = scheduler.snapshot_for_health()
+        assert coordinator.snapshot()["active_by_owner"] == {}
+        assert scheduler._job_runs["blocked"]["state"] == "cancelled"
+        assert run is not None
+    finally:
+        await coordinator.shutdown()
+
+
+@pytest.mark.no_network
+async def test_wake_for_disabled_job_is_discarded(monkeypatch):
+    scheduler = Scheduler("ada", "project-a")
+
+    async def run_job(_ctx):
+        return JobResult(success=True, summary="")
+
+    job = _StubJob("off", run_job)
+    job.enabled = False
+    scheduler.register(job)
+    scheduler._is_running = True
+    assert scheduler.wake_job("off") is True
+
+    await scheduler._schedule_if_due(
+        "off", job, JobContext(user_name="ada", project_id="project-a")
+    )
+
+    assert scheduler._requested_jobs == set()
+
+
+@pytest.mark.no_network
+async def test_background_work_survives_a_synchronous_operation_failure():
+    coordinator = BackgroundWorkCoordinator(max_concurrency=1)
+
+    def raises_immediately():
+        raise ValueError("boom")
+
+    def not_awaitable():
+        return 5
+
+    async def fine():
+        return "ok"
+
+    try:
+        with pytest.raises(ValueError, match="boom"):
+            await asyncio.wait_for(
+                coordinator.submit("p", raises_immediately, name="sync-raise"), 2
+            )
+        with pytest.raises(TypeError):
+            await asyncio.wait_for(
+                coordinator.submit("p", not_awaitable, name="sync-bad"), 2
+            )
+        assert await asyncio.wait_for(coordinator.submit("p", fine, name="fine"), 2) == "ok"
+    finally:
+        await coordinator.shutdown()
+
+
+@pytest.mark.no_network
+async def test_background_worker_cancel_is_not_swallowed():
+    coordinator = BackgroundWorkCoordinator(max_concurrency=1)
+    started = asyncio.Event()
+
+    async def block():
+        started.set()
+        await asyncio.Event().wait()
+
+    submitted = asyncio.create_task(coordinator.submit("p", block, name="block"))
+    await asyncio.wait_for(started.wait(), 2)
+    worker = coordinator._workers[0]
+
+    worker.cancel()
+    await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), 2)
+
+    assert worker.cancelled()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(submitted, 2)
+    await coordinator.shutdown()

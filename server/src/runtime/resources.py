@@ -336,7 +336,7 @@ class RuntimeResources:
 
         executor = self.executor
         if executor is not None:
-            if await attempt("executor", lambda: executor.shutdown(wait=wait)):
+            if await attempt("executor", lambda: self._shutdown_executor(executor, wait)):
                 self.executor = None
         if self.executor is not None:
             return tuple(failures)
@@ -385,6 +385,23 @@ class RuntimeResources:
             ),
             "model_work": self.model_work.snapshot() if self.model_work else None,
         }
+
+    EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 30.0
+
+    async def _shutdown_executor(self, executor: ThreadPoolExecutor, wait: bool) -> None:
+        """Stop the executor without blocking the event loop."""
+
+        if not wait:
+            executor.shutdown(wait=False)
+            return
+        # Running threads cannot be interrupted, so only wait a bounded time.
+        joiner = asyncio.create_task(asyncio.to_thread(executor.shutdown, wait=True))
+        done, _ = await asyncio.wait({joiner}, timeout=self.EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS)
+        if not done:
+            logger.warning(
+                "Executor threads still running after {}s; continuing shutdown",
+                self.EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS,
+            )
 
     async def shutdown(self) -> None:
         """Serialize cleanup, retaining unsuccessful owners for a later retry."""

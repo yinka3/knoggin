@@ -8,6 +8,8 @@ from enum import IntEnum
 from time import perf_counter
 from typing import Awaitable, Callable, Optional, TypeVar
 
+from loguru import logger
+
 from common.exceptions import EngineError
 from common.schema.health import sanitize_health_details
 from infrastructure.work_record import WorkRecord
@@ -59,6 +61,8 @@ class ModelWorkCoordinator:
     The foreground lane is reserved for interactive agent requests.  Background
     work therefore cannot occupy its slot, even while it is running.
     """
+
+    SHUTDOWN_TIMEOUT_SECONDS = 30.0
 
     def __init__(
         self,
@@ -263,6 +267,12 @@ class ModelWorkCoordinator:
                     self._attach_child_summary(task)
                 if not task.future.done():
                     task.future.set_exception(exc)
+                if (
+                    isinstance(exc, asyncio.CancelledError)
+                    and asyncio.current_task().cancelling()
+                ):
+                    # The worker itself was cancelled, not just the operation.
+                    raise
             else:
                 self._completed += 1
                 metrics["completed"] += 1
@@ -365,5 +375,18 @@ class ModelWorkCoordinator:
                     )
                 )
         if self._workers:
-            await asyncio.gather(*self._workers, return_exceptions=True)
+            _, pending = await asyncio.wait(
+                self._workers, timeout=self.SHUTDOWN_TIMEOUT_SECONDS
+            )
+            if pending:
+                running = dict(self._in_flight_by_priority)
+                logger.warning(
+                    "Model work shutdown timed out with {} workers still running "
+                    "(in flight by priority: {})",
+                    len(pending),
+                    running,
+                )
+                for worker in pending:
+                    worker.cancel()
+                await asyncio.wait(pending, timeout=self.SHUTDOWN_TIMEOUT_SECONDS)
         self._workers.clear()

@@ -625,3 +625,41 @@ async def test_runtime_resources_shutdown_retains_failed_owners_and_dependencies
     assert resources.postgres is None
     await resources.shutdown()
     assert model_work.close_calls == postgres.close_calls == llm.close_calls == 1
+
+
+async def test_executor_shutdown_does_not_block_the_loop_or_wait_forever():
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    class StuckExecutor:
+        def shutdown(self, wait=True):
+            entered.set()
+            release.wait(5)
+
+    owner = SimpleNamespace(EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS=0.2)
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    tick_task = asyncio.create_task(ticker())
+    try:
+        await asyncio.wait_for(
+            resources_module.RuntimeResources._shutdown_executor(
+                owner, StuckExecutor(), True
+            ),
+            3,
+        )
+    finally:
+        release.set()
+        tick_task.cancel()
+
+    assert entered.is_set()
+    assert ticks > 3

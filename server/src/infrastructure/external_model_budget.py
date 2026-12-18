@@ -234,7 +234,7 @@ class ExternalModelSpendingLedger:
             await cur.execute(
                 # Unsettled work may already have reached the provider. Charge
                 # its estimate once rather than silently refunding it on expiry.
-                """WITH expired AS (UPDATE public.llm_budget_reservations SET status = 'recorded', recorded_at = now() WHERE reset_key = %s AND status = 'active' AND expires_at <= now() RETURNING reserved_usd) UPDATE public.llm_budget_windows SET reserved_usd = GREATEST(0, reserved_usd - COALESCE((SELECT sum(reserved_usd) FROM expired), 0)), spent_usd = spent_usd + COALESCE((SELECT sum(reserved_usd) FROM expired), 0), updated_at = now() WHERE reset_key = %s""",
+                """WITH expired AS (UPDATE public.llm_budget_reservations SET status = 'expired' WHERE reset_key = %s AND status = 'active' AND expires_at <= now() RETURNING reserved_usd) UPDATE public.llm_budget_windows SET reserved_usd = GREATEST(0, reserved_usd - COALESCE((SELECT sum(reserved_usd) FROM expired), 0)), spent_usd = spent_usd + COALESCE((SELECT sum(reserved_usd) FROM expired), 0), updated_at = now() WHERE reset_key = %s""",
                 (reset_key, reset_key),
             )
             await cur.execute(
@@ -284,7 +284,7 @@ class ExternalModelSpendingLedger:
                 (reservation.reset_key,),
             )
             await cur.execute(
-                "SELECT reset_key, reserved_usd FROM public.llm_budget_reservations WHERE reservation_id = %s AND status = 'active' FOR UPDATE",
+                "SELECT reset_key, reserved_usd, status FROM public.llm_budget_reservations WHERE reservation_id = %s AND status IN ('active', 'expired') FOR UPDATE",
                 (reservation.token,),
             )
             row = await cur.fetchone()
@@ -294,6 +294,13 @@ class ExternalModelSpendingLedger:
                 "UPDATE public.llm_budget_reservations SET status = 'recorded', recorded_at = now() WHERE reservation_id = %s",
                 (reservation.token,),
             )
+            if row["status"] == "expired":
+                # Expiry already charged the estimate; swap it for the real cost.
+                await cur.execute(
+                    "UPDATE public.llm_budget_windows SET spent_usd = GREATEST(0, spent_usd - %s + %s), updated_at = now() WHERE reset_key = %s",
+                    (float(row["reserved_usd"]), actual, row["reset_key"]),
+                )
+                return
             await cur.execute(
                 "UPDATE public.llm_budget_windows SET reserved_usd = GREATEST(0, reserved_usd - %s), spent_usd = spent_usd + %s, updated_at = now() WHERE reset_key = %s",
                 (float(row["reserved_usd"]), actual, row["reset_key"]),

@@ -174,8 +174,10 @@ class BackgroundWorkCoordinator:
             work = await self._next_work()
             if work is None:
                 return
+            # Calling the operation inside the task sends a synchronous raise
+            # or a non-awaitable result to the submitter instead of the worker.
             operation_task = asyncio.create_task(
-                work.operation(),
+                self._run_operation(work),
                 name=f"background-operation:{work.project_id}:{work.name}",
             )
             self._active_operations[operation_task] = work
@@ -188,6 +190,9 @@ class BackgroundWorkCoordinator:
                 self._cancelled += 1
                 if not work.future.done():
                     work.future.cancel()
+                if asyncio.current_task().cancelling():
+                    # The worker itself was cancelled, not just the operation.
+                    raise
             except Exception as exc:
                 self._failed += 1
                 if not work.future.done():
@@ -199,6 +204,10 @@ class BackgroundWorkCoordinator:
             finally:
                 self._active_operations.pop(operation_task, None)
                 self._clear_coalesced_future(work)
+
+    @staticmethod
+    async def _run_operation(work: QueuedBackgroundWork):
+        return await work.operation()
 
     def _clear_coalesced_future(self, work: QueuedBackgroundWork) -> None:
         if work.coalesce_key is None:
