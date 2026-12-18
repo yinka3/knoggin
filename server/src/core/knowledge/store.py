@@ -1250,6 +1250,17 @@ class KnowledgeStore:
             visible_project_ids=visible_project_ids,
         )
 
+    async def entity_salience(
+        self, entity_ids: List[int], *, user_name: str, project_id: str
+    ) -> Dict[int, float]:
+        """Each entity's current salience in one project; unscored ones are left out."""
+        from core.project.salience import SalienceStore
+
+        rows = await SalienceStore(
+            self._postgres_client, user_name=user_name, project_id=project_id
+        ).scores(entity_ids=entity_ids)
+        return {int(row["entity_id"]): float(row["score"]) for row in rows}
+
     async def get_hot_topic_context_with_messages(
         self,
         hot_topic_names: List[str],

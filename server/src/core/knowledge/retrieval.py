@@ -143,12 +143,14 @@ class KnowledgeRetrieval:
             "search_entities limit",
             default=self._search_settings.default_entity_limit,
         )
+        # Name matches come most recently mentioned first; a wider pool lets
+        # what this project focuses on rise above a passing recent mention.
         results = await self.knowledge_store.search_entity(
             query,
             visible_project_ids=self.readable_project_ids,
-            limit=limit,
+            limit=min(max(limit * 4, 20), 100),
         )
-        results = results or []
+        results = (await self._by_salience(results or []))[:limit]
         names = [query, *(name for row in results for name in
                          [row.get("canonical_name", ""), *(row.get("aliases") or [])])]
         notes = await self.knowledge_store.forgotten_name_notes(
@@ -167,6 +169,25 @@ class KnowledgeRetrieval:
                        for note in notes if note["name"] not in matched
                        and note["name"].strip().lower() == query.strip().lower())
         return results
+
+    async def _by_salience(self, results: List[Dict]) -> List[Dict]:
+        """Order entities by salience in this project; ties keep their order."""
+
+        entity_ids = [
+            int(row["entity_id"]) for row in results if row.get("entity_id") is not None
+        ]
+        if not entity_ids:
+            return results
+        try:
+            scores = await self.knowledge_store.entity_salience(
+                entity_ids, user_name=self.user_name, project_id=self.project_id
+            )
+        except Exception as exc:
+            logger.warning("Entity salience unavailable; ordering by recency: {}", exc)
+            return results
+        return sorted(
+            results, key=lambda row: -scores.get(int(row.get("entity_id") or 0), 0.0)
+        )
 
     async def get_connections(
         self,

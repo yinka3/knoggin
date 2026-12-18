@@ -18,6 +18,7 @@ def get_agent_prompt_parts(
     project_brief: str = "",
     project_context: str = "",
     open_loops: str = "",
+    project_focus: str = "",
     working_memory: str = "",
     research_profile: ResearchProfile | None = None,
     gap_review: bool = False,
@@ -82,6 +83,16 @@ when it fits this conversation, and close it with close_open_loop once it is
 done or no longer matters.
 {open_loops}
 </open_loops>
+"""
+
+    project_focus_block = ""
+    if project_focus:
+        project_focus_block = f"""<project_focus>
+What this project has been about lately, from what the user mentioned, what
+answers cited, and the Context. Use it to choose where to look first; it is
+not evidence and says nothing about what is true.
+{project_focus}
+</project_focus>
 """
 
     working_memory_block = ""
@@ -280,8 +291,8 @@ knowledge when the request allows.
 </execution_phase>
 """
     project = (
-        f"{project_brief_block}{project_context_block}{working_memory_block}"
-        f"{open_loops_block}{persistent_context}"
+        f"{project_brief_block}{project_context_block}{project_focus_block}"
+        f"{working_memory_block}{open_loops_block}{persistent_context}"
     )
     per_step = f"""
 {research_mode_context}

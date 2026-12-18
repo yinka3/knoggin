@@ -487,6 +487,8 @@ class AgentRun:
     # (L1, L2) the agent uses for loops shown or opened in it.
     open_loops: List[Dict[str, Any]] = field(default_factory=list)
     open_loop_handles: Dict[str, str] = field(default_factory=dict)
+    # What this project has been about lately (salience), for the prompt.
+    project_focus: str = ""
     # The agent's working memory for this question, and the Brain items in it.
     working_memory: str = ""
     brain_items_shown: List[str] = field(default_factory=list)

@@ -87,7 +87,12 @@ async def test_aac_search_policy_changes_only_on_context_refresh():
         raise AssertionError("Internal retrieval must not consume web settings")
 
     config.config.search.model_dump = forbid_web_settings
-    resources.knowledge_store.search_entity = AsyncMock(return_value=[])
+    # More name matches than any limit: the search trims to the limit.
+    resources.knowledge_store.search_entity = AsyncMock(return_value=[
+        {"entity_id": entity_id, "canonical_name": "E", "aliases": []}
+        for entity_id in range(1, 31)
+    ])
+    resources.knowledge_store.entity_salience = AsyncMock(return_value={})
     runtime = await AACRuntime.create(
         user_name="ada", resources=resources,
         agent_manager=AgentManager(resources, user_name="ada"),
@@ -95,15 +100,12 @@ async def test_aac_search_policy_changes_only_on_context_refresh():
     )
     previous = runtime.read_context
     config.config.developer_settings.search.default_entity_limit = 7
-    await previous.knowledge_retrieval.search_entities("query")
-    assert resources.knowledge_store.search_entity.await_args.kwargs["limit"] == 3
+    assert len(await previous.knowledge_retrieval.search_entities("query")) == 3
 
     await runtime._refresh_read_context()
     assert runtime.read_context is not previous
-    await runtime.read_context.knowledge_retrieval.search_entities("query")
-    assert resources.knowledge_store.search_entity.await_args.kwargs["limit"] == 7
-    await previous.knowledge_retrieval.search_entities("query")
-    assert resources.knowledge_store.search_entity.await_args.kwargs["limit"] == 3
+    assert len(await runtime.read_context.knowledge_retrieval.search_entities("query")) == 7
+    assert len(await previous.knowledge_retrieval.search_entities("query")) == 3
 
 
 @pytest.mark.runtime

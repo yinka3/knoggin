@@ -24,7 +24,12 @@ def _retrieval(settings=None):
             get_visible_session_ids=AsyncMock(return_value=["session-1"]),
             search_messages_fts=AsyncMock(return_value=[]),
             search_messages_semantic=AsyncMock(return_value=[]),
-            search_entity=AsyncMock(return_value=[]),
+            # More name matches than any limit: the search trims to the limit.
+            search_entity=AsyncMock(return_value=[
+                {"entity_id": entity_id, "canonical_name": "E", "aliases": []}
+                for entity_id in range(1, 31)
+            ]),
+            entity_salience=AsyncMock(return_value={}),
             forgotten_name_notes=AsyncMock(return_value=[]),
             get_recent_activity=AsyncMock(return_value=[]),
         ),
@@ -55,15 +60,13 @@ async def test_retrieval_defaults_and_captured_limits(configured):
     retrieval._search_messages = AsyncMock(return_value=[])
     await retrieval.search_messages("query", session_id="session-1")
     assert retrieval._search_messages.await_args.kwargs["k"] == expected.default_message_limit
-    await retrieval.search_entities("query")
-    assert store.search_entity.await_args.kwargs["limit"] == expected.default_entity_limit
+    assert len(await retrieval.search_entities("query")) == expected.default_entity_limit
     await retrieval.get_recent_activity(2, session_id="session-1")
     assert store.get_recent_activity.await_args.kwargs["hours"] == expected.default_activity_hours
 
     await retrieval.search_messages("query", session_id="session-1", limit=6)
     assert retrieval._search_messages.await_args.kwargs["k"] == 6
-    await retrieval.search_entities("query", limit=7)
-    assert store.search_entity.await_args.kwargs["limit"] == 7
+    assert len(await retrieval.search_entities("query", limit=7)) == 7
     await retrieval.get_recent_activity(2, session_id="session-1", hours=8)
     assert store.get_recent_activity.await_args.kwargs["hours"] == 8
 

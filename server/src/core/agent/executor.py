@@ -74,6 +74,7 @@ from core.agent.tools.registry import (
 from core.agent.working_memory import select_working_memory
 from core.knowledge.context.render import render_context_model_input
 from core.project.open_loops import OpenLoopStore
+from core.project.salience import SalienceStore, cited_targets, focus_text
 from infrastructure.llm_client import LLMService
 
 PUBLIC_AGENT_FAILURE_MESSAGE = (
@@ -256,6 +257,7 @@ class AgentExecutor:
         project_context = ""
         documents_context = ""
         await self._load_open_loops()
+        await self._load_project_focus()
         await self._load_working_memory()
 
         last_result = None
@@ -657,6 +659,7 @@ class AgentExecutor:
         )
         await self._finalize_successfully(content)
         await self._record_brain_outcome()
+        await self._record_salience()
         return response
 
     def _tool_schemas_for_phase(self, phase: _AgentPhase) -> list[dict]:
@@ -878,6 +881,7 @@ class AgentExecutor:
                 document_focus_context=document_focus_context,
                 agent_brain=self.ctx.brain, project_brief=project_brief,
                 open_loops=self._open_loops_text(),
+                project_focus=self.ctx.project_focus,
                 working_memory=self.ctx.working_memory,
                 project_context=context, runtime_instructions=runtime_instructions,
                 is_community=self.ctx.is_community,
@@ -1565,6 +1569,44 @@ class AgentExecutor:
         self.ctx.open_loops = fired
         for index, loop in enumerate(fired, start=1):
             self.ctx.open_loop_handles[f"L{index}"] = str(loop["loop_id"])
+
+    def _salience_store(self) -> SalienceStore | None:
+        postgres = getattr(self.tools, "postgres", None)
+        # Community discussion is not the user's own focus.
+        if postgres is None or self.ctx.is_community:
+            return None
+        return SalienceStore(
+            postgres, user_name=self.ctx.user_name, project_id=self.ctx.project_id
+        )
+
+    async def _load_project_focus(self) -> None:
+        """Name what this project has been about lately. Never fails the run."""
+
+        store = self._salience_store()
+        if store is None:
+            return
+        try:
+            self.ctx.project_focus = focus_text(await store.focus())
+        except Exception:
+            logger.exception("AgentExecutor: could not load the project focus")
+
+    async def _record_salience(self) -> None:
+        """Count what this answer cited toward salience. Never fails the run."""
+
+        store = self._salience_store()
+        if store is None or not self.ctx.user_message_id or not self.ctx.cited_references:
+            return
+        try:
+            message_ids, entity_ids = cited_targets(
+                self.ctx.cited_references, self.ctx.notebook.research_record
+            )
+            await store.record_citations(
+                agent_run_id=self.ctx.run_id,
+                question_message_id=self.ctx.user_message_id,
+                message_ids=message_ids, entity_ids=entity_ids,
+            )
+        except Exception:
+            logger.exception("AgentExecutor: could not record citations for salience")
 
     async def _load_working_memory(self) -> None:
         """Pick what the agent's Brain has learned that bears on this question.
