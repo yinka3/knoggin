@@ -14,7 +14,7 @@ def test_cancelled_document_operation_releases_its_project_lease():
         async def acquire_project_for_session(self, project_id, lease_id):
             return SimpleNamespace(document_service=object())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             released.append((project_id, lease_id))
 
     async def use_documents():

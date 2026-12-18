@@ -49,7 +49,7 @@ def test_source_lists_continue_with_cursor_and_search_stays_scoped(monkeypatch, 
             leases.add(lease_id)
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             leases.remove(lease_id)
 
     async def start(**_kwargs):

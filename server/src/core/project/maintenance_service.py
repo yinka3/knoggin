@@ -97,6 +97,7 @@ class ProjectMaintenanceService:
         project_lookup: ProjectLookup,
         active_projects: Mapping[str, ProjectRuntime],
         project_leases: Mapping[str, set[str]],
+        stop_idle_runtimes: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.resources = resources
         self.user_name = user_name
@@ -104,6 +105,8 @@ class ProjectMaintenanceService:
         self._project_lookup = project_lookup
         self._active_projects = active_projects
         self._project_leases = project_leases
+        # Stops runtimes kept warm with no lease; called with the lock held.
+        self._stop_idle_runtimes = stop_idle_runtimes
         self._lock = asyncio.Lock()
         self._domain_store = DomainConfigStore(self.pg)
         # Semantic review workflows live above KnowledgeStore. The persistence
@@ -1406,6 +1409,8 @@ class ProjectMaintenanceService:
     async def rebuild_project_embeddings(self, project_id: str) -> dict[str, int]:
         async with self._lock:
             await self._require_domain_project(project_id, allow_archived=True)
+            if self._stop_idle_runtimes is not None:
+                await self._stop_idle_runtimes()
             self._require_no_active_runtimes(
                 "Embedding rebuild requires all project runtimes to be inactive"
             )
@@ -1486,6 +1491,8 @@ class ProjectMaintenanceService:
 
         async with self._lock:
             await self._require_domain_project(project_id, allow_archived=True)
+            if self._stop_idle_runtimes is not None:
+                await self._stop_idle_runtimes()
             self._require_no_active_runtimes(
                 "Historical reclassification requires all project runtimes to be inactive"
             )

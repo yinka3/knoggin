@@ -30,7 +30,7 @@ def test_a_folder_import_can_land_in_a_workspace(monkeypatch, tmp_path):
         async def acquire_project_for_session(self, project_id, lease_id):
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             pass
 
     async def start(**_kwargs):

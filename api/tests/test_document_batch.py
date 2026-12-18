@@ -31,7 +31,7 @@ def test_batch_reports_each_result_and_releases_lease(monkeypatch, tmp_path):
             active_leases.add(lease_id)
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             active_leases.remove(lease_id)
 
     async def start(**_kwargs):
@@ -104,7 +104,7 @@ def test_source_promotion_scopes_lookup_and_releases_lease(monkeypatch, tmp_path
             leases.add(lease_id)
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             leases.remove(lease_id)
 
     class Store:
@@ -176,7 +176,7 @@ def test_a_malformed_document_or_link_id_is_not_found(monkeypatch, tmp_path):
         async def acquire_project_for_session(self, project_id, lease_id):
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             pass
 
     async def start(**_kwargs):

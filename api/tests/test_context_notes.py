@@ -49,7 +49,7 @@ def test_context_notes_read_archived_and_write_with_expected_revision(monkeypatc
                 signal_semantic_work=lambda: True,
             )
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             leases.remove(lease_id)
 
     projects = Projects()
@@ -126,7 +126,7 @@ def test_context_local_edits_can_be_reviewed_and_discarded(monkeypatch, tmp_path
                 signal_semantic_work=lambda: True,
             )
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             pass
 
     async def start(**_kwargs):

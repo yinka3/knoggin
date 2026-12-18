@@ -37,7 +37,7 @@ def test_workspace_writes_use_file_owner_and_release_lease(monkeypatch, tmp_path
             leases.add(lease_id)
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             leases.remove(lease_id)
 
     async def start(**_kwargs):

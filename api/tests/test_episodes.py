@@ -25,7 +25,7 @@ def test_episode_edit_holds_lease_and_rejects_stale_revision(monkeypatch, tmp_pa
             active_leases.add(lease_id)
             return SimpleNamespace()
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             active_leases.remove(lease_id)
 
     class Store:

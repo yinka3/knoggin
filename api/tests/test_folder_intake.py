@@ -37,7 +37,7 @@ def test_folder_preview_and_intake_apply_scan_rules_before_admission(monkeypatch
             leases.add(lease_id)
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             leases.remove(lease_id)
 
     watched = []
@@ -147,7 +147,7 @@ def test_staged_folder_uses_one_preview_across_separate_uploads(monkeypatch, tmp
             leases.add(lease_id)
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             leases.remove(lease_id)
 
     watched = []

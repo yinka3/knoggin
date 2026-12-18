@@ -56,7 +56,7 @@ def test_workspaces_are_added_removed_and_shown_on_documents(monkeypatch, tmp_pa
         async def acquire_project_for_session(self, project_id, lease_id):
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             pass
 
     async def start(**_kwargs):
@@ -134,7 +134,7 @@ def test_a_failed_folder_always_undoes_the_workspace(monkeypatch, tmp_path):
         async def acquire_project_for_session(self, project_id, lease_id):
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             pass
 
     async def start(**_kwargs):
@@ -277,7 +277,7 @@ def test_workspace_lease_failure_and_cleared_description(monkeypatch, tmp_path):
         async def acquire_project_for_session(self, project_id, lease_id):
             raise ValueError("Project 'p1' is archived and cannot create or resume sessions")
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             pass
 
     async def start(**_kwargs):

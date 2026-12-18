@@ -61,6 +61,10 @@ def _workspace_dicts(stored) -> dict[str, dict]:
     return {name: settings.model_dump() for name, settings in parse_workspaces(stored).items()}
 
 
+# How long to wait before trying again to stop an idle runtime that failed to.
+IDLE_SHUTDOWN_RETRY_SECONDS = 60.0
+
+
 class ProjectStatus(str, Enum):
     ACTIVE = "active"
     ARCHIVED = "archived"
@@ -127,12 +131,16 @@ class ProjectManager:
         # stopped its scheduler and indexer, so no new chat may use it.
         self._failed_shutdowns: set[str] = set()
         self._project_shutdown_tasks: Dict[str, asyncio.Task[None]] = {}
+        # Runtimes kept running with no lease after a release that asked for
+        # it, and the timer that stops each one if nothing acquires it.
+        self._idle_shutdowns: Dict[str, asyncio.Task[None]] = {}
         self.maintenance_service = ProjectMaintenanceService(
             resources=resources,
             user_name=user_name,
             project_lookup=self.get_project,
             active_projects=self.active_projects,
             project_leases=self._project_leases,
+            stop_idle_runtimes=self._stop_idle_runtimes_locked,
         )
         self.project_factory = ProjectRuntimeFactory(
             resources=resources,
@@ -1078,6 +1086,7 @@ class ProjectManager:
             # it was, so a running runtime never serves a stale scope. A failed
             # write afterwards is harmless (no leases; it restarts on next use).
             if active_state:
+                self._cancel_idle_shutdown_locked(project_id)
                 await active_state.shutdown()
                 del self.active_projects[project_id]
 
@@ -1134,6 +1143,7 @@ class ProjectManager:
                 f"Project '{project_id}' has active runtime sessions and cannot be archived"
             )
         if active_state:
+            self._cancel_idle_shutdown_locked(project_id)
             await active_state.shutdown()
             del self.active_projects[project_id]
 
@@ -1209,6 +1219,7 @@ class ProjectManager:
                     "cannot be deleted"
                 )
             if active_state:
+                self._cancel_idle_shutdown_locked(project_id)
                 await active_state.shutdown()
                 del self.active_projects[project_id]
 
@@ -1286,6 +1297,8 @@ class ProjectManager:
             )
 
         project_state = self.active_projects.get(project_id)
+        if project_state is not None and project_id not in self._failed_shutdowns:
+            self._cancel_idle_shutdown_locked(project_id)
         if project_state is not None and project_id in self._failed_shutdowns:
             if not leases:
                 self._project_leases.pop(project_id, None)
@@ -1312,9 +1325,14 @@ class ProjectManager:
         return project_state
 
     async def release_project_for_session(
-        self, project_id: str, session_id: str
+        self, project_id: str, session_id: str, *, keep_warm_seconds: float = 0.0
     ) -> None:
-        """Release one exact session lease and stop the final project runtime."""
+        """Release one exact session lease and stop the final project runtime.
+
+        With keep_warm_seconds, a final release leaves the runtime running
+        that long so back-to-back calls reuse it; holding no lease, it never
+        blocks an archive, delete or maintenance job, which stop it first.
+        """
         async with self.maintenance_service.lock:
             leases = self._project_leases.get(project_id)
             if leases is None or session_id not in leases:
@@ -1331,6 +1349,17 @@ class ProjectManager:
                     leases.remove(session_id)
                     self._project_leases.pop(project_id, None)
                     return
+                if (
+                    keep_warm_seconds > 0
+                    and not self._closed
+                    and project_id not in self._failed_shutdowns
+                ):
+                    leases.remove(session_id)
+                    self._project_leases.pop(project_id, None)
+                    self._idle_shutdowns[project_id] = asyncio.create_task(
+                        self._shut_down_when_idle(project_id, state, keep_warm_seconds)
+                    )
+                    return
                 stopping = asyncio.create_task(
                     self._finish_final_project_release(project_id, session_id, state)
                 )
@@ -1341,8 +1370,71 @@ class ProjectManager:
             await settle_owned_task(stopping)
             raise
 
+    def _cancel_idle_shutdown_locked(self, project_id: str) -> None:
+        timer = self._idle_shutdowns.pop(project_id, None)
+        if timer is not None:
+            timer.cancel()
+
+    async def _stop_idle_runtimes_locked(self) -> None:
+        """Stop every runtime kept warm with no lease; the caller holds the
+        maintenance lock."""
+        for project_id in tuple(self._idle_shutdowns):
+            self._cancel_idle_shutdown_locked(project_id)
+            state = self.active_projects.get(project_id)
+            if state is None or self._project_leases.get(project_id):
+                continue
+            try:
+                await state.shutdown()
+            except Exception:
+                # Half-stopped: keep chats off it and retry later.
+                self._failed_shutdowns.add(project_id)
+                self._idle_shutdowns[project_id] = asyncio.create_task(
+                    self._shut_down_when_idle(
+                        project_id, state, IDLE_SHUTDOWN_RETRY_SECONDS
+                    )
+                )
+                raise
+            self._failed_shutdowns.discard(project_id)
+            if self.active_projects.get(project_id) is state:
+                del self.active_projects[project_id]
+
+    async def _shut_down_when_idle(
+        self, project_id: str, state: ProjectRuntime, delay: float
+    ) -> None:
+        await asyncio.sleep(delay)
+        async with self.maintenance_service.lock:
+            if self._idle_shutdowns.get(project_id) is not asyncio.current_task():
+                return
+            del self._idle_shutdowns[project_id]
+            if (
+                self._project_leases.get(project_id)
+                or self.active_projects.get(project_id) is not state
+                or project_id in self._project_shutdown_tasks
+            ):
+                return
+            stopping = asyncio.create_task(
+                self._finish_final_project_release(project_id, None, state)
+            )
+            self._project_shutdown_tasks[project_id] = stopping
+        try:
+            await asyncio.shield(stopping)
+        except Exception:
+            # Nothing awaits this timer. The runtime stays marked as failed,
+            # so no chat uses it; try again after another wait.
+            logger.exception("Could not stop idle project runtime {}", project_id)
+            async with self.maintenance_service.lock:
+                if (
+                    not self._closed
+                    and self.active_projects.get(project_id) is state
+                    and not self._project_leases.get(project_id)
+                    and project_id not in self._idle_shutdowns
+                ):
+                    self._idle_shutdowns[project_id] = asyncio.create_task(
+                        self._shut_down_when_idle(project_id, state, delay)
+                    )
+
     async def _finish_final_project_release(
-        self, project_id: str, session_id: str, state: ProjectRuntime
+        self, project_id: str, session_id: str | None, state: ProjectRuntime
     ) -> None:
         completed = False
         try:
@@ -1357,8 +1449,9 @@ class ProjectManager:
                 if completed:
                     if self.active_projects.get(project_id) is state:
                         self.active_projects.pop(project_id, None)
-                    leases = self._project_leases[project_id]
-                    leases.remove(session_id)
+                    # An idle shutdown (session_id None) holds no lease.
+                    if session_id is not None:
+                        self._project_leases[project_id].remove(session_id)
                     self._project_leases.pop(project_id, None)
                     logger.info(f"Released ProjectRuntime for project_id: {project_id}")
                 self._project_shutdown_tasks.pop(project_id, None)
@@ -1375,8 +1468,14 @@ class ProjectManager:
             if self._closed and not self.active_projects:
                 return
             self._closed = True
+            idle_timers = tuple(self._idle_shutdowns.values())
+            self._idle_shutdowns.clear()
+            for timer in idle_timers:
+                timer.cancel()
             pending_releases = tuple(self._project_shutdown_tasks.values())
 
+        if idle_timers:
+            await asyncio.gather(*idle_timers, return_exceptions=True)
         if pending_releases:
             await asyncio.gather(*pending_releases, return_exceptions=True)
 

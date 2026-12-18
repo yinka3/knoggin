@@ -139,6 +139,101 @@ async def test_project_runtime_releases_its_exact_final_lease():
 
 @pytest.mark.runtime
 @pytest.mark.no_network
+async def test_warm_release_keeps_the_runtime_for_the_next_call_then_stops_it():
+    manager = make_manager(RecordingPostgres([[project_row()]]))
+    shutdowns = []
+    stopped_services = []
+
+    async def shutdown():
+        shutdowns.append("project-1")
+
+    async def stop_services(project_id):
+        stopped_services.append(project_id)
+
+    async def no_bootstrap(**_kwargs):
+        raise AssertionError("a warm runtime is reused, not rebuilt")
+
+    state = SimpleNamespace(shutdown=shutdown)
+    manager.active_projects["project-1"] = state
+    manager._project_leases["project-1"] = {"api-1"}
+    manager.attach_sandbox_manager(SimpleNamespace(stop_services=stop_services))
+    manager.project_factory.create = no_bootstrap
+
+    await manager.release_project_for_session(
+        "project-1", "api-1", keep_warm_seconds=60
+    )
+    # Running but unleased, so archive and delete are not refused.
+    assert manager.active_projects == {"project-1": state}
+    assert manager._project_leases == {} and shutdowns == []
+    first_timer = manager._idle_shutdowns["project-1"]
+
+    assert await manager.acquire_project_for_session("project-1", "api-2") is state
+    await asyncio.sleep(0)
+    assert first_timer.cancelled() and "project-1" not in manager._idle_shutdowns
+
+    await manager.release_project_for_session(
+        "project-1", "api-2", keep_warm_seconds=0.01
+    )
+    await manager._idle_shutdowns["project-1"]
+    assert manager.active_projects == {} and manager._idle_shutdowns == {}
+    assert shutdowns == ["project-1"]
+    assert stopped_services == ["project-1"]
+
+
+@pytest.mark.runtime
+@pytest.mark.no_network
+async def test_archive_stops_a_warm_runtime_instead_of_refusing():
+    postgres = RecordingPostgres([[project_row()], [project_row(status="archived")]])
+    manager = make_manager(postgres)
+    shutdowns = []
+
+    async def shutdown():
+        shutdowns.append("project-1")
+
+    manager.active_projects["project-1"] = SimpleNamespace(shutdown=shutdown)
+    manager._project_leases["project-1"] = {"api-1"}
+    manager.attach_sandbox_manager(
+        SimpleNamespace(stop_services=lambda project_id: asyncio.sleep(0))
+    )
+    await manager.release_project_for_session(
+        "project-1", "api-1", keep_warm_seconds=60
+    )
+    timer = manager._idle_shutdowns["project-1"]
+
+    await manager.archive_project("project-1")
+    await asyncio.sleep(0)
+    assert timer.cancelled()
+    assert shutdowns == ["project-1"]
+    assert manager.active_projects == {} and manager._idle_shutdowns == {}
+
+
+@pytest.mark.runtime
+@pytest.mark.no_network
+async def test_manager_shutdown_stops_warm_runtimes_and_their_timers():
+    manager = make_manager(RecordingPostgres())
+    shutdowns = []
+
+    async def shutdown():
+        shutdowns.append("project-1")
+
+    async def stop_scheduler():
+        return None
+
+    manager.maintenance_scheduler = SimpleNamespace(stop=stop_scheduler)
+    manager.active_projects["project-1"] = SimpleNamespace(shutdown=shutdown)
+    manager._project_leases["project-1"] = {"api-1"}
+    await manager.release_project_for_session(
+        "project-1", "api-1", keep_warm_seconds=60
+    )
+    timer = manager._idle_shutdowns["project-1"]
+
+    await manager.shutdown()
+    assert timer.cancelled()
+    assert shutdowns == ["project-1"] and manager.active_projects == {}
+
+
+@pytest.mark.runtime
+@pytest.mark.no_network
 async def test_final_lease_release_allows_scheduler_job_to_finish_under_maintenance_lock():
     manager = make_manager(RecordingPostgres())
     finished = asyncio.Event()

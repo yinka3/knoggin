@@ -49,7 +49,7 @@ def test_archived_documents_and_links_remain_readable_without_a_runtime(monkeypa
             leases.add(lease_id)
             return SimpleNamespace(document_service=Documents())
 
-        async def release_project_for_session(self, project_id, lease_id):
+        async def release_project_for_session(self, project_id, lease_id, **_options):
             leases.remove(lease_id)
 
     async def start(**_kwargs):
