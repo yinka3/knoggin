@@ -4735,3 +4735,82 @@ def test_write_bytes_raises_when_content_exceeds_size_limit(tmp_path, monkeypatc
     fs = ProjectFilesystem(tmp_path)
     with pytest.raises(ValueError, match="size limit"):
         fs.write_bytes("doc.txt", b"12345")
+
+
+@pytest.mark.storage
+@pytest.mark.no_network
+async def test_read_project_file_reports_the_last_line_it_returned(document_harness):
+    service, _ = document_harness
+    filesystem = service._filesystem
+    assert filesystem is not None
+    filesystem.write_bytes("long.txt", b"".join(b"line %02d\n" % n for n in range(1, 21)))
+
+    read = await service.read_project_file("long.txt", max_characters=25)
+
+    assert read["content"] == "line 01\nline 02\nline 03\n"
+    assert read["end_line"] == 3
+    assert read["truncated"] is True
+
+
+@pytest.mark.storage
+@pytest.mark.no_network
+async def test_failed_upload_write_clears_marker_and_allows_retry(
+    document_harness, monkeypatch
+):
+    service, postgres = document_harness
+    filesystem = service._filesystem
+    assert filesystem is not None
+    filesystem_type = type(filesystem)
+    original_write = filesystem_type.write_bytes
+    failing = True
+
+    def flaky_write(self, *args, **kwargs):
+        if failing:
+            raise OSError("disk unavailable")
+        return original_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(filesystem_type, "write_bytes", flaky_write)
+    with pytest.raises(OSError, match="disk unavailable"):
+        await service.add_document(content=b"first", original_name="again.md")
+    assert filesystem.pending_admission_hash("again.md") is None
+
+    failing = False
+    uploaded = await service.add_document(content=b"second", original_name="again.md")
+
+    assert uploaded["status"] == "queued"
+    assert postgres.rows[0]["document_id"] == uploaded["document_id"]
+
+
+@pytest.mark.storage
+@pytest.mark.no_network
+async def test_indexer_drain_does_not_poll_while_a_task_runs(
+    document_harness, monkeypatch
+):
+    service, _ = document_harness
+    indexer = service.indexer
+    calls = 0
+
+    async def pending_count():
+        nonlocal calls
+        calls += 1
+        return 1
+
+    async def admit(_limit):
+        return 0
+
+    async def no_retry():
+        return None
+
+    running = asyncio.get_running_loop().create_future()
+    monkeypatch.setattr(indexer, "pending_index_count", pending_count)
+    monkeypatch.setattr(indexer, "_admit_durable_work", admit)
+    monkeypatch.setattr(indexer._reader, "next_index_retry_at", no_retry)
+    indexer._document_tasks["busy"] = running
+    indexer._started = True
+    try:
+        indexer.wake_pending_indexes()
+        await asyncio.sleep(0.5)
+        assert calls <= 2
+    finally:
+        indexer._document_tasks.clear()
+        await indexer.shutdown()

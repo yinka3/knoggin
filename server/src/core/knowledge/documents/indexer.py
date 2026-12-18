@@ -43,7 +43,7 @@ from infrastructure.background_work import (
 BlockingRunner = Callable[..., Awaitable[Any]]
 
 _DRAIN_BATCH_SIZE = 16
-_DRAIN_RETRY_SECONDS = 0.1
+_DRAIN_RETRY_SECONDS = 5.0
 _DRAIN_FAILURE_RETRY_SECONDS = 1.0
 _MAX_EMBEDDING_PARTS_PER_CHUNK = 64
 
@@ -529,7 +529,8 @@ class DocumentIndexer:
                         retry_at = await self._reader.next_index_retry_at()
                         retry_time = parse_iso_time(retry_at) if retry_at is not None else None
                         if self._document_tasks:
-                            # Each finished task wakes this loop as well.
+                            # Each finished task wakes this loop; this timeout
+                            # is only a safety net, not a poll.
                             timeout = _DRAIN_RETRY_SECONDS
                         else:
                             timeout = (

@@ -47,18 +47,28 @@ class MaintenanceImpactPlanner:
             )
         elif isinstance(plan, EntityMergePlan):
             projects = sorted(plan.frontier_tokens)
+            entity_ids = [plan.survivor_entity_id, plan.retired_entity_id]
+            # Project-scoped identifiers are "project_id:entity_id" throughout.
+            context_keys = [
+                f"{project_id}:{entity_id}"
+                for project_id in projects
+                for entity_id in entity_ids
+            ]
+            link_keys = [
+                f"{project_id}:{plan.retired_entity_id}" for project_id in projects
+            ]
             impacts.extend(
                 [
                     cls._item(
                         "entity",
                         "direct_mutation",
-                        [str(plan.survivor_entity_id), str(plan.retired_entity_id)],
+                        [str(entity_id) for entity_id in entity_ids],
                     ),
-                    cls._item("project_entity_context", "direct_mutation", projects),
-                    cls._item("episode_entity_link", "direct_mutation", projects),
+                    cls._item("project_entity_context", "direct_mutation", context_keys),
+                    cls._item("episode_entity_link", "direct_mutation", link_keys),
+                    cls._item("live_entity_cache", "cache_invalidation", context_keys),
                 ]
             )
-            impacts.extend(cls._project_rebuilds(projects, include_cache=True))
         elif isinstance(plan, EntityMergeRollbackPlan):
             mutation_ids = [
                 str(value)
@@ -98,21 +108,3 @@ class MaintenanceImpactPlanner:
             total_count=len(values),
             truncated=len(values) > 128,
         )
-
-    @classmethod
-    def _project_rebuilds(
-        cls,
-        project_ids,
-        *,
-        include_search: bool = False,
-        include_cache: bool = False,
-    ) -> list[MaintenanceImpactItem]:
-        projects = [project_id for project_id in project_ids if project_id]
-        impacts = []
-        if include_search:
-            impacts.append(cls._item("search_projection", "derived_rebuild", projects))
-        if include_cache:
-            impacts.append(
-                cls._item("live_entity_cache", "cache_invalidation", projects)
-            )
-        return impacts

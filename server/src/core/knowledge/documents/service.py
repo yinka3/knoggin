@@ -878,10 +878,22 @@ class DocumentService:
             end_line or start_line + MAX_READ_LINES - 1,
             len(lines),
         )
-        selected = "".join(lines[start_line - 1 : requested_end])
+        selected_lines = lines[start_line - 1 : requested_end]
+        selected = "".join(selected_lines)
         character_truncated = len(selected) > max_characters
         if character_truncated:
-            selected = selected[:max_characters]
+            # Keep whole lines, so end_line names only lines actually returned.
+            kept: list[str] = []
+            size = 0
+            for line in selected_lines:
+                if size + len(line) > max_characters:
+                    break
+                kept.append(line)
+                size += len(line)
+            if not kept:
+                kept = [selected_lines[0][:max_characters]]
+            selected = "".join(kept)
+            requested_end = start_line + len(kept) - 1
         return {
             "relative_path": normalized_path,
             "original_name": PurePosixPath(normalized_path).name,
@@ -1738,7 +1750,9 @@ class DocumentService:
         )
         try:
             await asyncio.shield(write_task)
-        except FileExistsError:
+        except Exception:
+            # Any failed write leaves no file, so the marker must not stay: it
+            # would hide a later file at this path and refuse a re-upload.
             await settle_owned_task(
                 asyncio.create_task(
                     self._run_blocking(
@@ -1814,8 +1828,8 @@ class DocumentService:
             await settle_owned_task(clear_task)
             raise
         except Exception:
-            # A committed catalog row is authoritative; its stale marker is
-            # ignored by reconciliation and can be cleared on a later retry.
+            # A committed catalog row is authoritative: reconciliation only
+            # honours a marker for a path with no row, so this one is inert.
             logger.exception("Could not clear accepted document admission marker")
         return {
             "document_id": document_id,

@@ -65,10 +65,10 @@ def test_merge_preview_lists_entity_scopes_and_cache_impacts():
     )
 
     by_kind = {item.kind: item for item in preview.impacts}
-    assert by_kind["project_entity_context"].identifiers == (
-        "project-1",
-        "project-2",
-    )
+    keys = ("project-1:2", "project-1:3", "project-2:2", "project-2:3")
+    assert by_kind["project_entity_context"].identifiers == keys
+    assert by_kind["live_entity_cache"].identifiers == keys
+    assert by_kind["episode_entity_link"].identifiers == ("project-1:3", "project-2:3")
     assert by_kind["live_entity_cache"].mode == "cache_invalidation"
     assert "context_block_entity" not in by_kind
 

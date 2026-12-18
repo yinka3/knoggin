@@ -355,3 +355,59 @@ async def test_project_manager_runs_brain_upkeep_for_its_user(monkeypatch):
 
     assert await manager.upkeep_brain() == {"retired": 1}
     assert calls == [(manager.pg, "ada")]
+
+
+def _review_settings(interval_hours=1):
+    duplicate_review = SimpleNamespace(
+        enabled=True, interval_hours=interval_hours, max_pairs_per_run=5
+    )
+    config = SimpleNamespace(
+        config=SimpleNamespace(
+            developer_settings=SimpleNamespace(
+                jobs=SimpleNamespace(duplicate_review=duplicate_review)
+            )
+        )
+    )
+    return config
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_failed_duplicate_review_is_retried_without_waiting_an_interval():
+    service = SimpleNamespace(
+        preflight=AsyncMock(return_value={"llm_required": True}),
+        review_duplicates=AsyncMock(side_effect=[RuntimeError("model down"), {"merged": 0}]),
+    )
+    scheduler = ApplicationMaintenanceScheduler(
+        maintenance_service=service,
+        user_name="ada",
+        config_manager=_review_settings(),
+        interval_seconds=3600,
+    )
+    await scheduler.run_once()
+
+    with pytest.raises(RuntimeError, match="model down"):
+        await scheduler.review_duplicates_if_due()
+    assert await scheduler.review_duplicates_if_due() == {"merged": 0}
+    assert await scheduler.review_duplicates_if_due() is None
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_failed_preflight_does_not_keep_triggering_the_review():
+    service = SimpleNamespace(
+        preflight=AsyncMock(side_effect=[{"llm_required": True}, RuntimeError("db down")]),
+        review_duplicates=AsyncMock(return_value={"merged": 0}),
+    )
+    scheduler = ApplicationMaintenanceScheduler(
+        maintenance_service=service,
+        user_name="ada",
+        config_manager=_review_settings(),
+        interval_seconds=3600,
+    )
+    await scheduler.run_once()
+    with pytest.raises(RuntimeError, match="db down"):
+        await scheduler.run_once()
+
+    assert await scheduler.review_duplicates_if_due() is None
+    service.review_duplicates.assert_not_awaited()

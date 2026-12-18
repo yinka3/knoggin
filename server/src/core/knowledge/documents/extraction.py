@@ -1242,56 +1242,72 @@ async def extract_and_split_docling_document(
     if _DOCLING_PAGE_GROUP_TARGET <= 0:
         raise ValueError("DOCLING_PAGE_GROUP_SIZE must be positive")
 
-    async with _DOCLING_PROCESS_LOCK:
-        if normalized_extension == ".pdf":
-            reader = PdfReader(io.BytesIO(content))
-            page_count = len(reader.pages)
-            if page_count == 0:
-                raise ValueError("PDF contains no pages")
-            use_bounded_groups = extraction_strategy == "bounded" or (
-                extraction_strategy == "auto" and page_count > _DOCLING_PAGE_GROUP_TARGET
-            )
-            if not use_bounded_groups:
-                return await _extract_and_split_docling_document_unlocked(
-                    content,
-                    normalized_extension,
-                    extraction_mode,
-                )
-            has_chapter_outline = bool(
-                _chapter_outline_entries(_flatten_pdf_outline(reader))
-            )
-            page_groups = _pdf_page_groups(
-                reader,
-                target_pages=_DOCLING_PAGE_GROUP_TARGET,
-            )
-            extracted_groups: list[tuple[PdfPageGroup, DocumentExtraction]] = []
-            for group_index, page_group in enumerate(page_groups, start=1):
-                logger.info(
-                    "Docling extraction group "
-                    f"{group_index}/{len(page_groups)} | "
-                    f"pages={page_group.start_page}-{page_group.end_page}"
-                )
-                group_result = await _extract_and_split_docling_document_unlocked(
-                    _pdf_group_bytes(reader, page_group),
-                    normalized_extension,
-                    extraction_mode,
-                )
-                extracted_groups.append(
-                    (
-                        page_group,
-                        _rebase_pdf_group_extraction(group_result, page_group),
-                    )
-                )
-                logger.info(
-                    "Completed Docling extraction group "
-                    f"{group_index}/{len(page_groups)} | "
-                    f"pages={page_group.start_page}-{page_group.end_page}"
-                )
-            return _combine_pdf_group_extractions(
-                extracted_groups,
+    if normalized_extension == ".pdf":
+        reader = PdfReader(io.BytesIO(content))
+        page_count = len(reader.pages)
+        if page_count == 0:
+            raise ValueError("PDF contains no pages")
+        use_bounded_groups = extraction_strategy == "bounded" or (
+            extraction_strategy == "auto" and page_count > _DOCLING_PAGE_GROUP_TARGET
+        )
+        if not use_bounded_groups:
+            return await _extract_and_split_docling_document_locked(
+                content,
+                normalized_extension,
                 extraction_mode,
-                "chapters" if has_chapter_outline else "fixed_pages",
             )
+        has_chapter_outline = bool(
+            _chapter_outline_entries(_flatten_pdf_outline(reader))
+        )
+        page_groups = _pdf_page_groups(
+            reader,
+            target_pages=_DOCLING_PAGE_GROUP_TARGET,
+        )
+        extracted_groups: list[tuple[PdfPageGroup, DocumentExtraction]] = []
+        for group_index, page_group in enumerate(page_groups, start=1):
+            logger.info(
+                "Docling extraction group "
+                f"{group_index}/{len(page_groups)} | "
+                f"pages={page_group.start_page}-{page_group.end_page}"
+            )
+            group_result = await _extract_and_split_docling_document_locked(
+                _pdf_group_bytes(reader, page_group),
+                normalized_extension,
+                extraction_mode,
+            )
+            extracted_groups.append(
+                (
+                    page_group,
+                    _rebase_pdf_group_extraction(group_result, page_group),
+                )
+            )
+            logger.info(
+                "Completed Docling extraction group "
+                f"{group_index}/{len(page_groups)} | "
+                f"pages={page_group.start_page}-{page_group.end_page}"
+            )
+        return _combine_pdf_group_extractions(
+            extracted_groups,
+            extraction_mode,
+            "chapters" if has_chapter_outline else "fixed_pages",
+        )
+    return await _extract_and_split_docling_document_locked(
+        content,
+        normalized_extension,
+        extraction_mode,
+    )
+
+
+async def _extract_and_split_docling_document_locked(
+    content: bytes,
+    normalized_extension: str,
+    extraction_mode: DocumentExtractionMode,
+) -> DocumentExtraction:
+    """Run one worker under the admission lock, released between page groups."""
+
+    # Per worker, not per document: a slow or timed-out group must not block
+    # other documents for every remaining group.
+    async with _DOCLING_PROCESS_LOCK:
         return await _extract_and_split_docling_document_unlocked(
             content,
             normalized_extension,
@@ -1347,12 +1363,18 @@ async def _extract_and_split_docling_document_unlocked(
 
         if not result_path.is_file():
             detail = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
-            raise RuntimeError(
+            # A crash or OOM kill says nothing about the document: retryable.
+            raise DependencyError(
                 "Docling extraction process exited without returning a result "
                 f"(exit code {process.returncode}): {detail[-1000:]}"
             )
-        with result_path.open("rb") as result_file:
-            status, payload = pickle.load(result_file)
+        try:
+            with result_path.open("rb") as result_file:
+                status, payload = pickle.load(result_file)
+        except (EOFError, pickle.UnpicklingError) as exc:
+            raise DependencyError(
+                "Docling extraction process returned an unreadable result"
+            ) from exc
     finally:
         shutil.rmtree(work_directory, ignore_errors=True)
 
@@ -1362,7 +1384,9 @@ async def _extract_and_split_docling_document_unlocked(
         raise DependencyError(payload)
     if status == "value_error":
         raise ValueError(payload)
-    raise RuntimeError(f"Docling extraction process failed: {payload}")
+    # Unexpected worker exceptions (including MemoryError) are retryable;
+    # bad content arrives as value_error above.
+    raise DependencyError(f"Docling extraction process failed: {payload}")
 
 
 def split_text(text: str) -> List[str]:
@@ -1749,7 +1773,9 @@ def _python_method_boundaries(
 ) -> List[tuple[int, str]]:
     """Return direct Python class methods with qualified names."""
     try:
-        module = ast.parse(text)
+        # ast counts a lone "\r" as a newline but split_lines does not; blank it
+        # so row numbers match the line splitting used for the chunks.
+        module = ast.parse(re.sub(r"\r(?!\n)", " ", text))
     except SyntaxError:
         return []
     boundaries = []

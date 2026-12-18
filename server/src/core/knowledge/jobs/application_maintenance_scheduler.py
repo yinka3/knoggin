@@ -62,16 +62,21 @@ class ApplicationMaintenanceScheduler:
 
     async def run_once(self) -> dict[str, Any]:
         """Execute one deterministic preflight and retain its bounded result."""
-        if self.background_work is None:
-            result = await self.maintenance_service.preflight(user_name=self.user_name)
-        else:
-            result = await self.background_work.submit(
-                "__application__",
-                lambda: self.maintenance_service.preflight(user_name=self.user_name),
-                name="entity-maintenance-preflight",
-                owner="application:entity-maintenance",
-                coalesce_key="entity-maintenance-preflight",
-            )
+        try:
+            if self.background_work is None:
+                result = await self.maintenance_service.preflight(user_name=self.user_name)
+            else:
+                result = await self.background_work.submit(
+                    "__application__",
+                    lambda: self.maintenance_service.preflight(user_name=self.user_name),
+                    name="entity-maintenance-preflight",
+                    owner="application:entity-maintenance",
+                    coalesce_key="entity-maintenance-preflight",
+                )
+        except Exception:
+            # An older result must not keep triggering the duplicate review.
+            self._last_result = None
+            raise
         self._last_result = dict(result)
         return self._last_result
 
@@ -86,7 +91,6 @@ class ApplicationMaintenanceScheduler:
         )
         if not (settings.enabled and due and (self._last_result or {}).get("llm_required")):
             return None
-        self._last_duplicate_review_at = time.monotonic()
 
         def review():
             return self.maintenance_service.review_duplicates(max_pairs=settings.max_pairs_per_run)
@@ -100,6 +104,8 @@ class ApplicationMaintenanceScheduler:
                 owner="application:entity-maintenance",
                 coalesce_key="entity-duplicate-review",
             )
+        # Only a finished review starts the interval; a failed one retries.
+        self._last_duplicate_review_at = time.monotonic()
         logger.info("Duplicate entity review: {}", result)
         self._last_duplicate_review = dict(result)
         return self._last_duplicate_review

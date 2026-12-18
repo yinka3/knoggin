@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -1529,3 +1530,122 @@ async def test_a_failed_input_write_still_removes_the_docling_work_folder(monkey
         await extraction._extract_and_split_docling_document_unlocked(b"%PDF", ".pdf", "standard")
 
     assert made and not made[0].exists()
+
+
+def _fake_worker_exec(script):
+    """Replace the Docling worker with a tiny script that gets the result path."""
+
+    real_exec = asyncio.create_subprocess_exec
+
+    async def run(*args, **kwargs):
+        result_path = args[4]
+        return await real_exec(
+            sys.executable, "-c", script, result_path, **kwargs
+        )
+
+    return run
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+@pytest.mark.parametrize(
+    "script",
+    [
+        "pass",
+        "import pickle,sys;"
+        "pickle.dump(('worker_error','MemoryError'),open(sys.argv[1],'wb'))",
+        "import sys;open(sys.argv[1],'wb').write(b'\\x80\\x04')",
+    ],
+    ids=["no_result", "worker_error", "truncated_pickle"],
+)
+async def test_docling_worker_crash_is_a_retryable_failure(monkeypatch, script):
+    monkeypatch.setattr(
+        extraction_module.asyncio,
+        "create_subprocess_exec",
+        _fake_worker_exec(script),
+    )
+
+    with pytest.raises(DependencyError) as error:
+        await extraction_module._extract_and_split_docling_document_unlocked(
+            b"%PDF", ".pdf", "standard"
+        )
+
+    assert DocumentIndexer._classify_index_failure(error.value) == (
+        "transient_dependency",
+        True,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_docling_bad_content_stays_non_retryable(monkeypatch):
+    script = (
+        "import pickle,sys;"
+        "pickle.dump(('value_error','bad pdf'),open(sys.argv[1],'wb'))"
+    )
+    monkeypatch.setattr(
+        extraction_module.asyncio,
+        "create_subprocess_exec",
+        _fake_worker_exec(script),
+    )
+
+    with pytest.raises(ValueError, match="bad pdf") as error:
+        await extraction_module._extract_and_split_docling_document_unlocked(
+            b"%PDF", ".pdf", "standard"
+        )
+
+    assert DocumentIndexer._classify_index_failure(error.value) == (
+        "invalid_content",
+        False,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_docling_lock_is_released_between_page_groups(monkeypatch):
+    order = []
+
+    async def extract_group(_payload, _extension, _mode):
+        order.append("start")
+        await asyncio.sleep(0.01)
+        order.append("end")
+        return object()
+
+    monkeypatch.setattr(extraction_module, "_DOCLING_PAGE_GROUP_TARGET", 1)
+    monkeypatch.setattr(
+        extraction_module,
+        "_extract_and_split_docling_document_unlocked",
+        extract_group,
+    )
+    monkeypatch.setattr(extraction_module, "_pdf_group_bytes", lambda _r, _g: b"g")
+    monkeypatch.setattr(
+        extraction_module, "_rebase_pdf_group_extraction", lambda result, _g: result
+    )
+    monkeypatch.setattr(
+        extraction_module, "_combine_pdf_group_extractions", lambda groups, _m, _g: groups
+    )
+
+    async def other_document():
+        await asyncio.sleep(0.005)
+        async with extraction_module._DOCLING_PROCESS_LOCK:
+            order.append("other")
+
+    other = asyncio.create_task(other_document())
+    await extraction_module.extract_and_split_docling_document(
+        _blank_pdf(3), ".pdf", extraction_strategy="bounded"
+    )
+    await other
+
+    assert order.index("other") < len(order) - 2
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_python_methods_keep_line_numbers_with_a_lone_carriage_return():
+    source = "class A:\n    '''a\rb'''\n    def f(self):\n        return 1\n"
+
+    extraction = extraction_module.extract_and_split_document(source.encode(), ".py")
+
+    method = next(c for c in extraction.chunks if c.symbol_name == "A.f")
+    assert method.content.startswith("def f")
+    assert (method.start_line, method.end_line) == (3, 4)
