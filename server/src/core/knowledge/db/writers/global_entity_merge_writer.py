@@ -644,6 +644,11 @@ class GlobalEntityMergeWriter:
                 old_id = relation["relationship_id"]
                 new_a = survivor_id if int(relation["entity_a_id"]) == retired_id else int(relation["entity_a_id"])
                 new_b = survivor_id if int(relation["entity_b_id"]) == retired_id else int(relation["entity_b_id"])
+                if relation["symmetric"]:
+                    # Symmetric edges are stored with a < b; the survivor can
+                    # change that order, and an unsorted insert would miss
+                    # the existing (min, max) row and break its primary key.
+                    new_a, new_b = min(new_a, new_b), max(new_a, new_b)
                 observations = [
                     item
                     for item in before["relationship_observations"]
@@ -719,8 +724,10 @@ class GlobalEntityMergeWriter:
                     ),
                 )
                 for observation in observations:
-                    new_source = new_a if int(observation["source_entity_id"]) == retired_id else int(observation["source_entity_id"])
-                    new_target = new_b if int(observation["target_entity_id"]) == retired_id else int(observation["target_entity_id"])
+                    # An observation keeps its own direction; only the retired
+                    # endpoint becomes the survivor, as the UPDATE below does.
+                    new_source = survivor_id if int(observation["source_entity_id"]) == retired_id else int(observation["source_entity_id"])
+                    new_target = survivor_id if int(observation["target_entity_id"]) == retired_id else int(observation["target_entity_id"])
                     await active_cur.execute(
                         """SELECT observation_id FROM public.relationship_observations
                            WHERE project_id = %s AND semantic_window_id = %s
@@ -778,12 +785,8 @@ class GlobalEntityMergeWriter:
                         {
                             **observation,
                             "relationship_id": new_id,
-                            "source_entity_id": new_a
-                            if int(observation["source_entity_id"]) == retired_id
-                            else int(observation["source_entity_id"]),
-                            "target_entity_id": new_b
-                            if int(observation["target_entity_id"]) == retired_id
-                            else int(observation["target_entity_id"]),
+                            "source_entity_id": new_source,
+                            "target_entity_id": new_target,
                         },
                     )
                 if new_id != old_id:
@@ -900,6 +903,27 @@ class GlobalEntityMergeWriter:
                 if source == target:
                     continue
                 if observation["relationship_id"] is None:
+                    # The same evidence may already exist on the survivor;
+                    # rewriting this one too would break the uniqueness of
+                    # semantic-window evidence and fail the merge.
+                    await active_cur.execute(
+                        """SELECT 1 FROM public.relationship_observations
+                           WHERE project_id = %s AND semantic_window_id = %s
+                             AND source_entity_id = %s AND target_entity_id = %s
+                             AND observed_relationship_label = %s
+                             AND support_key = %s AND observation_id <> %s""",
+                        (
+                            observation["project_id"],
+                            observation["semantic_window_id"],
+                            source,
+                            target,
+                            observation["observed_relationship_label"],
+                            observation["support_key"],
+                            observation["observation_id"],
+                        ),
+                    )
+                    if await active_cur.fetchone():
+                        continue
                     await active_cur.execute(
                         """
                         UPDATE public.relationship_observations

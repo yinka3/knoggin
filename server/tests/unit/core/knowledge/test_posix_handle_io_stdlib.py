@@ -346,6 +346,30 @@ class PosixHandleIOTests(unittest.TestCase):
                 [path for path, _size, _mtime in module.iter_project_paths(self.root)], ["a.md"]
             )
 
+    def test_scan_leaves_out_what_it_may_not_read_and_never_opens_skipped_folders(self):
+        module = self.module
+        for name in ("a.md", "secret.md", "locked/b.md", "node_modules/c.js"):
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_bytes(b"x")
+        real_open = os.open
+        opened = []
+
+        def deny(name, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None:
+                opened.append(name)
+                if name in {"secret.md", "locked", "node_modules"}:
+                    raise PermissionError(13, "Permission denied", name)
+            return real_open(name, *args, **kwargs)
+
+        with patch.object(module.os, "open", side_effect=deny):
+            found = [
+                path for path, _size, _mtime in module.iter_project_paths(
+                    self.root, skip_directory=lambda path: path == "node_modules"
+                )
+            ]
+        self.assertEqual(found, ["a.md"])
+        self.assertNotIn("node_modules", opened)
+
     def test_cleanup_detects_swapped_child(self):
         module = self.module
         module.write_project_file(self.root, "nested/owned.md", b"owned", overwrite=False, expected_hash=None)

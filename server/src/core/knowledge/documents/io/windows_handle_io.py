@@ -665,26 +665,43 @@ def iter_project_paths(
 ) -> Iterator[tuple[str, int, int]]:
     """List regular files by opened directory identity, skipping links."""
 
+    # An entry the server may not read is left out instead of failing the
+    # whole scan: one locked file must not stop every other file's tracking.
     def walk(directory: int, prefix: str) -> Iterator[tuple[str, int, int]]:
-        with os.scandir(_handle_path(directory)) as scan:
-            # A name the Win32 layer rewrites (CON, "a.") would be stat-ed as a
-            # different object than the handle opens, so it is not listed.
-            entries = [
-                (entry.name, (metadata := os.lstat(entry.path)).st_ino,
-                 stat.S_ISDIR(metadata.st_mode))
-                for entry in scan
-                if is_portable_name(entry.name)
-            ]
-        for name, expected_file_id, _ in sorted(
+        entries = []
+        try:
+            with os.scandir(_handle_path(directory)) as scan:
+                # A name the Win32 layer rewrites (CON, "a.") would be stat-ed as a
+                # different object than the handle opens, so it is not listed.
+                for entry in scan:
+                    if not is_portable_name(entry.name):
+                        continue
+                    try:
+                        metadata = os.lstat(entry.path)
+                    except (FileNotFoundError, PermissionError):
+                        continue
+                    entries.append(
+                        (entry.name, metadata.st_ino, stat.S_ISDIR(metadata.st_mode))
+                    )
+        except PermissionError:
+            return
+        for name, expected_file_id, is_directory in sorted(
             entries, key=lambda item: item[0] + ("/" if item[2] else "")
         ):
+            # Skipped folders (node_modules, .git) are never opened at all.
+            if (
+                is_directory
+                and skip_directory is not None
+                and skip_directory(f"{prefix}{name}")
+            ):
+                continue
             attributes: list[int] = []
             try:
                 child = _open_child(
                     directory, name, directory=None,
                     attributes_out=attributes, allow_reparse=True,
                 )
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError):
                 continue
             try:
                 if _handle_file_id(child) != expected_file_id:

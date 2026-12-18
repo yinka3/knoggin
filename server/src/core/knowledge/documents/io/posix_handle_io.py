@@ -292,13 +292,19 @@ def remove_project_tree(
 def iter_project_paths(
     root: Path, skip_directory: Callable[[str], bool] | None = None
 ) -> Iterator[tuple[str, int, int]]:
+    # An entry the server may not read is left out instead of failing the
+    # whole scan: one locked file must not stop every other file's tracking.
     def walk(directory: int, prefix: str) -> Iterator[tuple[str, int, int]]:
         entries = []
-        for name in os.listdir(directory):
+        try:
+            names = os.listdir(directory)
+        except PermissionError:
+            return
+        for name in names:
             try:
                 metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            except FileNotFoundError:
-                continue  # Removed after the listing.
+            except (FileNotFoundError, PermissionError):
+                continue  # Removed after the listing, or not ours to read.
             entries.append((name, metadata))
         for name, metadata in sorted(
             entries, key=lambda item: item[0] + ("/" if stat.S_ISDIR(item[1].st_mode) else "")
@@ -307,13 +313,20 @@ def iter_project_paths(
             # FIFO for reading blocks until a writer appears, hanging the scan.
             if not (stat.S_ISDIR(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)):
                 continue
+            # Skipped folders (node_modules, .git) are never opened at all.
+            if (
+                stat.S_ISDIR(metadata.st_mode)
+                and skip_directory is not None
+                and skip_directory(prefix + name)
+            ):
+                continue
             try:
                 # O_NONBLOCK keeps a FIFO swapped in after the stat from blocking;
                 # the identity check below then rejects the swap.
                 child = os.open(
                     name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
                 )
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError):
                 continue
             try:
                 current = os.fstat(child)

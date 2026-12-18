@@ -460,3 +460,76 @@ async def test_global_merge_restores_a_new_relationship_and_its_episode_link(
     )
     assert result["rolled_back"] is True
     assert await _relationship_links(real_postgres_client) == before_links
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_merging_into_an_existing_symmetric_edge_keeps_its_stored_order(
+    real_postgres_client,
+):
+    from common.schema.ingestion.contracts import relationship_identity
+
+    client = real_postgres_client
+    # Retired 3 and survivor 7 both know 5. Retired's edge is stored (3, 5);
+    # after the merge it is survivor-5, which must land on the stored (5, 7).
+    await client.execute(
+        """
+        INSERT INTO public.entities (entity_id, user_name, canonical_name)
+        VALUES (3, 'ada', 'Retired'), (5, 'ada', 'Friend'), (7, 'ada', 'Survivor');
+        INSERT INTO public.project_entity_contexts (
+            project_id, entity_id, user_name, entity_type, topic
+        ) VALUES ('project-1', 3, 'ada', 'Person', 'General'),
+                 ('project-1', 5, 'ada', 'Person', 'General'),
+                 ('project-1', 7, 'ada', 'Person', 'General')
+        """
+    )
+    retired_edge = relationship_identity("project-1", 3, 5, "knows", symmetric=True)
+    survivor_edge = relationship_identity("project-1", 5, 7, "knows", symmetric=True)
+    window_id = uuid4()
+    await client.execute(
+        """INSERT INTO public.project_semantic_windows (
+               window_id, user_name, project_id, stage, domain_version,
+               policy_snapshot, token_estimator, token_estimator_version, completed_at
+           ) VALUES (%s, 'ada', 'project-1', 'completed', 1, '{}'::jsonb, 'test', '1', NOW())""",
+        (window_id,),
+    )
+    for relationship_id, a, b, key in (
+        (retired_edge, 3, 5, "a" * 32), (survivor_edge, 5, 7, "b" * 32),
+    ):
+        await client.execute(
+            """INSERT INTO public.relationships (
+                   relationship_id, user_name, project_id, entity_a_id, entity_b_id,
+                   relationship_type, "symmetric"
+               ) VALUES (%s, 'ada', 'project-1', %s, %s, 'knows', true)""",
+            (relationship_id, a, b),
+        )
+        await client.execute(
+            """INSERT INTO public.relationship_observations (
+                   relationship_id, project_id, user_name, semantic_window_id,
+                   source_entity_id, target_entity_id, observed_relationship_label,
+                   support_key, observed_at_ms
+               ) VALUES (%s, 'project-1', 'ada', %s, %s, %s, 'knows', %s, 1)""",
+            (relationship_id, window_id, a, b, key),
+        )
+    writer = GlobalEntityMergeWriter(client)
+    merge_id = str(uuid4())
+
+    await writer.merge(user_name="ada", survivor_id=7, retired_id=3, merge_id=merge_id)
+
+    edges = await client.fetch_all(
+        "SELECT relationship_id, entity_a_id, entity_b_id FROM public.relationships"
+    )
+    assert [(row["relationship_id"], row["entity_a_id"], row["entity_b_id"]) for row in edges] == [
+        (survivor_edge, 5, 7)
+    ]
+    observations = await client.fetch_all(
+        """SELECT relationship_id, source_entity_id, target_entity_id
+           FROM public.relationship_observations ORDER BY support_key"""
+    )
+    # Each observation keeps its own direction, with the survivor in place.
+    assert [tuple(row.values()) for row in observations] == [
+        (survivor_edge, 7, 5), (survivor_edge, 5, 7),
+    ]
+    rollback = await writer.plan_rollback(merge_id=merge_id, user_name="ada")
+    assert rollback["conflicting_mutations"] == []

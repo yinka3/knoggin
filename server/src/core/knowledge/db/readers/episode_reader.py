@@ -268,25 +268,31 @@ class EpisodeReader:
         )
         vector = json.dumps(self._normalize_embedding(embedding))
         date_sql, date_params = self._date_range(after, before)
-        rows = await self.client.fetch_all(
-            f"""
+        query = f"""
             SELECT e.*, 1 - (e.embedding <=> %s::vector) AS similarity
             FROM episodes e JOIN projects p ON p.project_id = e.project_id
             WHERE e.project_id = ANY(%s) AND p.user_name = %s AND e.embedding IS NOT NULL
               AND 1 - (e.embedding <=> %s::vector) >= %s {date_sql}
             ORDER BY e.embedding <=> %s::vector ASC LIMIT %s
-            """,
-            (
-                vector,
-                visible_project_ids,
-                user_name,
-                vector,
-                score_threshold,
-                *date_params,
-                vector,
-                limit,
-            ),
+        """
+        params = (
+            vector,
+            visible_project_ids,
+            user_name,
+            vector,
+            score_threshold,
+            *date_params,
+            vector,
+            limit,
         )
+        async with self.client.transaction() as cur:
+            # The HNSW index hands back about ef_search (40) nearest rows and
+            # the project, owner and date filters run after it, so other
+            # projects' Episodes could crowd out every match. An iterative
+            # scan keeps reading the index until the filters are satisfied.
+            await cur.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+            await cur.execute(query, params)
+            rows = await cur.fetchall()
         cards = await self._hydrate_episode_cards(rows)
         return [(card, float(row["similarity"])) for card, row in zip(cards, rows)]
 

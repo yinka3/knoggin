@@ -147,10 +147,12 @@ async def test_project_entity_and_semantic_queries_use_project_scope():
         ("episode-1", 0.86)
     ]
     assert [episode.episode_id for episode in episodes] == ["episode-1"]
-    semantic_query, semantic_params = client.calls[0][1], client.calls[0][2]
+    # The index keeps scanning until the project and owner filters are met.
+    assert client.calls[0][1] == "SET LOCAL hnsw.iterative_scan = strict_order"
+    semantic_query, semantic_params = client.calls[1][1], client.calls[1][2]
     assert "e.embedding <=> %s::vector" in semantic_query
     assert semantic_params[1:3] == (["project-1"], "ada")
-    entity_query, entity_params = client.calls[4][1], client.calls[4][2]
+    entity_query, entity_params = client.calls[5][1], client.calls[5][2]
     assert "COUNT(DISTINCT ee.entity_id) AS entity_overlap" in entity_query
     assert entity_params == (["project-1"], "ada", [2], 3, 0)  # offset 0
 
