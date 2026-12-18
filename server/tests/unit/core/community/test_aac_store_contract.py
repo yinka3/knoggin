@@ -113,6 +113,7 @@ async def test_aac_store_keeps_insights_independent_and_scopes_agent_reads():
         "user_name": "ada",
         "viewer_agent_id": "agent-2",
         "query": "evidence",
+        "pattern": "evidence",
         "limit": 20,
     }
     assert rows[0]["insight_id"] == "insight-1"
@@ -170,7 +171,9 @@ async def test_aac_store_exposes_history_and_all_insights_to_the_owning_user():
     }
     insight_query, insight_params = postgres.read_calls[2]
     assert "visibility = 'shared'" not in insight_query
-    assert insight_params == {"user_name": "ada", "query": "evidence", "limit": 20}
+    assert insight_params == {
+        "user_name": "ada", "query": "evidence", "pattern": "evidence", "limit": 20,
+    }
     assert discussions[0]["discussion_id"] == "discussion-1"
     assert timeline[0]["timeline_id"] == "timeline-1"
     assert insights[0]["visibility"] == "private"

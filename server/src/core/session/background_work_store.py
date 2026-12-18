@@ -36,17 +36,33 @@ class BackgroundWorkStore:
             (self._user_name, work_id),
         )
 
-    async def load(self, kind: BackgroundKind, *, limit: int = 500) -> list[dict[str, Any]]:
-        """The newest rows of one kind, oldest first."""
+    async def load(
+        self, kind: BackgroundKind, *, limit: int = 500,
+        finished: frozenset[str] = frozenset(),
+    ) -> list[dict[str, Any]]:
+        """Every unfinished row of one kind and the newest `limit` finished
+        ones, oldest first. Older finished rows are deleted: they were only
+        kept for listing, and nothing lists them any more."""
 
+        await self._postgres.execute(
+            """DELETE FROM public.background_work
+               WHERE user_name = %s AND kind = %s AND state = ANY(%s)
+                 AND work_id NOT IN (
+                     SELECT work_id FROM public.background_work
+                     WHERE user_name = %s AND kind = %s AND state = ANY(%s)
+                     ORDER BY created_at DESC LIMIT %s
+                 )""",
+            (self._user_name, kind, list(finished),
+             self._user_name, kind, list(finished), limit),
+        )
         rows = await self._postgres.fetch_all(
             """SELECT work_id, project_id, session_id, state, payload
                FROM public.background_work
                WHERE user_name = %s AND kind = %s
-               ORDER BY created_at DESC LIMIT %s""",
-            (self._user_name, kind, limit),
+               ORDER BY created_at""",
+            (self._user_name, kind),
         )
-        return list(reversed(rows))
+        return list(rows)
 
     async def report_in_chat(self, session_id: str, key: str, value: str) -> bool:
         """Whether a report turn tagged `key=value` was saved in the chat. A

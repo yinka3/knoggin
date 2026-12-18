@@ -31,6 +31,12 @@ _INSIGHT_VISIBILITIES = frozenset({"shared", "private"})
 _VOTES = frozenset({"up", "down"})
 
 
+
+def _like_text(value: str) -> str:
+    """Match the text literally: % and _ in a search are not wildcards."""
+
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
 class AACStore:
     """Own the user-level AAC transcript, Insight, and vote tables."""
 
@@ -357,7 +363,7 @@ class AACStore:
             FROM public.aac_insights
             WHERE user_name = %(user_name)s
               AND (visibility = 'shared' OR author_agent_id = %(viewer_agent_id)s)
-              AND (%(query)s = '' OR content ILIKE '%%' || %(query)s || '%%')
+              AND (%(query)s = '' OR content ILIKE '%%' || %(pattern)s || '%%' ESCAPE '\\')
             ORDER BY created_at DESC, insight_id DESC
             LIMIT %(limit)s
             """,
@@ -365,6 +371,7 @@ class AACStore:
                 "user_name": self._text(user_name, "user_name"),
                 "viewer_agent_id": self._text(viewer_agent_id, "viewer_agent_id"),
                 "query": query,
+                "pattern": _like_text(query),
                 "limit": self._limit(limit),
             },
         )
@@ -386,13 +393,14 @@ class AACStore:
                    created_at
             FROM public.aac_insights
             WHERE user_name = %(user_name)s
-              AND (%(query)s = '' OR content ILIKE '%%' || %(query)s || '%%')
+              AND (%(query)s = '' OR content ILIKE '%%' || %(pattern)s || '%%' ESCAPE '\\')
             ORDER BY created_at DESC, insight_id DESC
             LIMIT %(limit)s
             """,
             {
                 "user_name": self._text(user_name, "user_name"),
                 "query": query,
+                "pattern": _like_text(query),
                 "limit": self._limit(limit),
             },
         )

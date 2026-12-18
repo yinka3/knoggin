@@ -156,7 +156,9 @@ class ToolHandoffs:
 
         if self._store is None:
             return
-        for row in await self._store.load("tool_handoff", limit=_KEPT_FINISHED):
+        for row in await self._store.load(
+            "tool_handoff", limit=_KEPT_FINISHED, finished=_FINISHED,
+        ):
             item = dict(row["payload"])
             if item["state"] == "running":
                 item.update(state="interrupted", finished_at=get_now_iso())

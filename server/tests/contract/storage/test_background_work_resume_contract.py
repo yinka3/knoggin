@@ -208,3 +208,28 @@ async def test_handed_off_work_cut_off_by_a_restart_is_interrupted(real_postgres
         "SELECT state FROM public.background_work WHERE kind = 'tool_handoff'"
     )
     assert row["state"] == "interrupted"
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_old_finished_work_is_deleted_and_old_unfinished_work_still_loads(
+    real_postgres_client,
+):
+    from core.session.background_work_store import BackgroundWorkStore
+
+    pg = real_postgres_client
+    await _seed(pg)
+    store = BackgroundWorkStore(pg, "ada")
+    await store.save("background_task", "old-queued", project_id="p1",
+                     session_id="parent", state="queued", payload={"n": 0})
+    for index in range(5):
+        await store.save("background_task", f"done-{index}", project_id="p1",
+                         session_id="parent", state="completed", payload={"n": index})
+
+    rows = await store.load("background_task", limit=2, finished=frozenset({"completed"}))
+
+    # The oldest row is unfinished, so it loads even past the limit.
+    assert [row["work_id"] for row in rows] == ["old-queued", "done-3", "done-4"]
+    left = await pg.fetch_all("SELECT work_id FROM public.background_work ORDER BY work_id")
+    assert [row["work_id"] for row in left] == ["done-3", "done-4", "old-queued"]

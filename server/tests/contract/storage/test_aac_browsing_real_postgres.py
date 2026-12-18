@@ -60,3 +60,18 @@ async def test_insight_visibility_and_concurrent_votes_are_scoped(real_postgres_
     assert votes[0]["voter_agent_id"] == "reader"
     assert votes[0]["vote"] == votes[0]["reason"]
     assert await store.list_insight_votes(insight_id=shared, user_name="other") == []
+
+
+async def test_insight_search_matches_percent_and_underscore_literally(real_postgres_client):
+    store = AACStore(real_postgres_client)
+    user = f"aac-{uuid4()}"
+    literal = await store.create_insight(
+        user_name=user, author_agent_id="author", content="growth was 50% in q_1",
+    )
+    await store.create_insight(user_name=user, author_agent_id="author", content="growth was 50x in qa1")
+
+    for query in ("50%", "q_1"):
+        found = await store.search_insights(user_name=user, viewer_agent_id="author", query=query)
+        assert [row["insight_id"] for row in found] == [literal]
+        listed = await store.list_user_insights(user_name=user, query=query)
+        assert [row["insight_id"] for row in listed] == [literal]

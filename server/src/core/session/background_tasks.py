@@ -106,7 +106,9 @@ class BackgroundTasks:
         if self._store is None:
             return
         rerun = self._settings().resume_after_restart
-        for row in await self._store.load("background_task", limit=_KEPT_FINISHED_JOBS):
+        for row in await self._store.load(
+            "background_task", limit=_KEPT_FINISHED_JOBS, finished=_FINISHED,
+        ):
             job = dict(row["payload"])
             report = job.pop("report", None)
             if job["state"] == "queued" or (job["state"] in _UNFINISHED and rerun):
