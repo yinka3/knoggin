@@ -91,6 +91,9 @@ class ProjectFilePath:
     relative_path: str
     size_bytes: int
     modified_ns: int
+    # "readable", or for scans that ask for them "unreadable_file" and
+    # "unreadable_folder" (whose relative_path ends in "/").
+    access: str = "readable"
 
 
 @dataclass(slots=True)
@@ -545,36 +548,36 @@ class ProjectFilesystem:
         *,
         limit: int | None = None,
         skip_directory: Callable[[str], bool] | None = None,
+        include_unreadable: bool = False,
     ) -> Iterator[ProjectFilePath]:
         """Yield regular project paths in stable order without following links.
 
         ``skip_directory`` gets each folder's project-relative path and can
-        keep the walk out of it entirely (``node_modules``, ``.venv``)."""
+        keep the walk out of it entirely (``node_modules``, ``.venv``).
+        Files and folders the server may not read are left out unless
+        ``include_unreadable``; they do not count toward ``limit``."""
         if limit is not None and (
             not isinstance(limit, int) or isinstance(limit, bool) or limit < 1
         ):
             raise ValueError("limit must be a positive integer")
         if os.name == "nt":
             from core.knowledge.documents.io.windows_handle_io import iter_project_paths
-
-            if not self._root.exists():
-                return
-            for index, (relative_path, size_bytes, modified_ns) in enumerate(
-                iter_project_paths(self._root, skip_directory), start=1
-            ):
-                yield ProjectFilePath(relative_path, size_bytes, modified_ns)
-                if limit is not None and index >= limit:
-                    return
-            return
-        from core.knowledge.documents.io.posix_handle_io import iter_project_paths
+        else:
+            from core.knowledge.documents.io.posix_handle_io import iter_project_paths
 
         if not self._root.exists():
             return
-        for index, (relative_path, size_bytes, modified_ns) in enumerate(
-            iter_project_paths(self._root, skip_directory), start=1
+        count = 0
+        for relative_path, size_bytes, modified_ns, access in iter_project_paths(
+            self._root, skip_directory
         ):
+            if access != "readable":
+                if include_unreadable:
+                    yield ProjectFilePath(relative_path, size_bytes, modified_ns, access)
+                continue
             yield ProjectFilePath(relative_path, size_bytes, modified_ns)
-            if limit is not None and index >= limit:
+            count += 1
+            if limit is not None and count >= limit:
                 return
 
     def _path_for_read(self, relative_path: str) -> Path:

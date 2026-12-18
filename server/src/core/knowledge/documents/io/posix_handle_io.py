@@ -289,23 +289,37 @@ def remove_project_tree(
         return True
 
 
+READABLE = "readable"
+UNREADABLE_FILE = "unreadable_file"
+UNREADABLE_FOLDER = "unreadable_folder"
+
+
 def iter_project_paths(
     root: Path, skip_directory: Callable[[str], bool] | None = None
-) -> Iterator[tuple[str, int, int]]:
-    # An entry the server may not read is left out instead of failing the
-    # whole scan: one locked file must not stop every other file's tracking.
-    def walk(directory: int, prefix: str) -> Iterator[tuple[str, int, int]]:
+) -> Iterator[tuple[str, int, int, str]]:
+    """Yield (path, size, mtime_ns, access) for regular files, in path order.
+
+    access is "readable", "unreadable_file" for a file the server may not
+    open, or "unreadable_folder" (path ends in "/") for a folder whose
+    contents it may not list in full. Reporting them, instead of failing the
+    scan, keeps one locked entry from stopping every other file's tracking,
+    and lets the catalog keep what it can no longer read.
+    """
+    def walk(directory: int, prefix: str) -> Iterator[tuple[str, int, int, str]]:
         entries = []
-        try:
-            names = os.listdir(directory)
-        except PermissionError:
-            return
+        names = os.listdir(directory)
+        hidden = False
         for name in names:
             try:
                 metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            except (FileNotFoundError, PermissionError):
-                continue  # Removed after the listing, or not ours to read.
+            except FileNotFoundError:
+                continue  # Removed after the listing.
+            except PermissionError:
+                hidden = True
+                continue
             entries.append((name, metadata))
+        if hidden:
+            yield prefix, 0, 0, UNREADABLE_FOLDER
         for name, metadata in sorted(
             entries, key=lambda item: item[0] + ("/" if stat.S_ISDIR(item[1].st_mode) else "")
         ):
@@ -313,9 +327,10 @@ def iter_project_paths(
             # FIFO for reading blocks until a writer appears, hanging the scan.
             if not (stat.S_ISDIR(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)):
                 continue
+            is_directory = stat.S_ISDIR(metadata.st_mode)
             # Skipped folders (node_modules, .git) are never opened at all.
             if (
-                stat.S_ISDIR(metadata.st_mode)
+                is_directory
                 and skip_directory is not None
                 and skip_directory(prefix + name)
             ):
@@ -326,7 +341,16 @@ def iter_project_paths(
                 child = os.open(
                     name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
                 )
-            except (FileNotFoundError, PermissionError):
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                if is_directory:
+                    yield prefix + name + "/", 0, 0, UNREADABLE_FOLDER
+                else:
+                    yield (
+                        prefix + name, metadata.st_size, metadata.st_mtime_ns,
+                        UNREADABLE_FILE,
+                    )
                 continue
             try:
                 current = os.fstat(child)
@@ -335,9 +359,12 @@ def iter_project_paths(
                 if stat.S_ISDIR(current.st_mode):
                     if skip_directory is not None and skip_directory(prefix + name):
                         continue
-                    yield from walk(child, prefix + name + "/")
+                    try:
+                        yield from walk(child, prefix + name + "/")
+                    except PermissionError:
+                        yield prefix + name + "/", 0, 0, UNREADABLE_FOLDER
                 elif stat.S_ISREG(current.st_mode):
-                    yield prefix + name, current.st_size, current.st_mtime_ns
+                    yield prefix + name, current.st_size, current.st_mtime_ns, READABLE
             finally:
                 os.close(child)
 

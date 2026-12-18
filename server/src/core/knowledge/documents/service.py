@@ -159,6 +159,22 @@ _WRITE_SCRATCH_PATTERN = ".knoggin-*.tmp"
 _WRITE_SCRATCH_STALE_NS = 60 * 60 * 1_000_000_000
 
 
+def _unreadable_catalog_rows(
+    current: Dict[str, Dict], unreadable, readable_paths: set[str]
+) -> Dict[str, Dict]:
+    """Catalog rows for files the scan saw but may not read, or that sit in
+    a folder it may not list in full (whose paths end in "/")."""
+    files = {path.relative_path for path in unreadable if path.access == "unreadable_file"}
+    folders = tuple(
+        path.relative_path for path in unreadable if path.access == "unreadable_folder"
+    )
+    return {
+        relative_path: row for relative_path, row in current.items()
+        if relative_path not in readable_paths
+        and (relative_path in files or relative_path.startswith(folders))
+    }
+
+
 def _remove_stale_write_scratch(filesystem, lease) -> int:
     cutoff = time.time_ns() - _WRITE_SCRATCH_STALE_NS
     stale = [
@@ -348,8 +364,11 @@ class DocumentService:
         paths = await self._run_blocking(
             lambda: list(filesystem.iter_paths(
                 limit=self._max_reconciled_files() + 1, skip_directory=skip_directory,
+                include_unreadable=True,
             ))
         )
+        unreadable = [path for path in paths if path.access != "readable"]
+        paths = [path for path in paths if path.access == "readable"]
         if len(paths) > self._max_reconciled_files():
             raise RuntimeError(
                 "project filesystem reconciliation exceeds the "
@@ -358,6 +377,22 @@ class DocumentService:
             )
         reserved_paths = [path for path in paths if is_controlled_context_file(path.relative_path)]
         paths = [path for path in paths if not is_controlled_context_file(path.relative_path)]
+        # A cataloged file the server may no longer read (permissions, a
+        # folder it may not list, a lock held by another program) keeps its
+        # row and index, marked unreadable, instead of looking deleted. The
+        # mark clears once the file can be read again.
+        retained_unreadable = _unreadable_catalog_rows(
+            current, unreadable, {path.relative_path for path in [*paths, *reserved_paths]}
+        )
+        newly_unreadable = [
+            str(row["document_id"]) for row in retained_unreadable.values()
+            if row.get("unreadable_since") is None
+        ]
+        readable_again = [
+            str(row["document_id"]) for relative_path, row in current.items()
+            if row.get("unreadable_since") is not None
+            and relative_path not in retained_unreadable
+        ]
 
         self._reconciliation_run_count += 1
         full_hash_sweep = (
@@ -368,7 +403,12 @@ class DocumentService:
             path.relative_path: (path.size_bytes, path.modified_ns)
             for path in [*paths, *reserved_paths]
         }
-        if not full_hash_sweep and path_fingerprints.keys() == self._reconciliation_fingerprints.keys():
+        if (
+            not full_hash_sweep
+            and not newly_unreadable
+            and not readable_again
+            and path_fingerprints.keys() == self._reconciliation_fingerprints.keys()
+        ):
             unchanged = all(
                 self._reconciliation_fingerprints[path][:2] == fingerprint
                 for path, fingerprint in path_fingerprints.items()
@@ -378,6 +418,7 @@ class DocumentService:
                 and self._reconciliation_fingerprints[row["relative_path"]][2]
                 == row["content_hash"]
                 for row in current.values()
+                if row["relative_path"] not in retained_unreadable
             ) and all(
                 path in current
                 for path, fingerprint in self._reconciliation_fingerprints.items()
@@ -394,6 +435,8 @@ class DocumentService:
                     ),
                 }
 
+        for relative_path in retained_unreadable:
+            del current[relative_path]
         entries: list[FolderScanPathEntry] = []
         next_fingerprints: dict[str, tuple[int, int, str | None]] = {
             path.relative_path: (path.size_bytes, path.modified_ns, None)
@@ -543,6 +586,8 @@ class DocumentService:
                     changed=changed_rows,
                     deleted_document_ids=deleted_document_ids,
                     updated_at=now,
+                    unreadable_document_ids=newly_unreadable,
+                    readable_document_ids=readable_again,
                 )
             )
             try:
@@ -1240,6 +1285,7 @@ class DocumentService:
             "indexed_at",
             "deleted_at",
             "next_index_retry_at",
+            "unreadable_since",
         ):
             value = metadata.get(key)
             if isinstance(value, datetime):

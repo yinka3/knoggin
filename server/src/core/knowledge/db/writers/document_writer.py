@@ -204,13 +204,19 @@ class DocumentWriter:
         changed: List[Dict[str, Any]],
         deleted_document_ids: List[str],
         updated_at: str,
+        unreadable_document_ids: Iterable[str] = (),
+        readable_document_ids: Iterable[str] = (),
     ) -> None:
         """Apply one filesystem/catalog reconciliation as a single transaction.
 
         A changed path keeps its document identity. Its old immutable parse
         snapshots remain available for provenance, while the current retrieval
-        projection is cleared until the new bytes are indexed.
+        projection is cleared until the new bytes are indexed. Unreadable
+        documents are only marked, keeping their status and current index;
+        readable ones lose the mark.
         """
+        unreadable_document_ids = [str(item) for item in unreadable_document_ids]
+        readable_document_ids = [str(item) for item in readable_document_ids]
         affected_document_ids = [
             str(item["document_id"]) for item in changed
         ] + [str(document_id) for document_id in deleted_document_ids]
@@ -299,6 +305,27 @@ class DocumentWriter:
                         self._project_id,
                         deleted_document_ids,
                     ),
+                )
+            if unreadable_document_ids:
+                await cur.execute(
+                    """
+                    UPDATE public.project_documents
+                    SET unreadable_since = %s
+                    WHERE project_id = %s
+                      AND document_id = ANY(%s)
+                      AND status <> 'deleted'
+                      AND unreadable_since IS NULL
+                    """,
+                    (updated_at, self._project_id, unreadable_document_ids),
+                )
+            if readable_document_ids:
+                await cur.execute(
+                    """
+                    UPDATE public.project_documents
+                    SET unreadable_since = NULL
+                    WHERE project_id = %s AND document_id = ANY(%s)
+                    """,
+                    (self._project_id, readable_document_ids),
                 )
             if affected_document_ids:
                 await cur.execute(

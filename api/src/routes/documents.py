@@ -33,7 +33,7 @@ DOCUMENT_FIELDS = {
     "size_bytes", "content_hash", "extraction_mode", "extraction_strategy",
     "status", "current_snapshot_id", "chunk_count", "created_at", "updated_at",
     "indexed_at", "deleted_at", "next_index_retry_at", "index_attempt_count",
-    "last_index_failure_kind",
+    "last_index_failure_kind", "unreadable_since",
 }
 CONTENT_FIELDS = DOCUMENT_FIELDS | {
     "document_name", "parse_snapshot_id", "chunk_index", "content", "start_line",

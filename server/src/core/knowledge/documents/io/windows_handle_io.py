@@ -660,32 +660,45 @@ def delete_pending_markers_for_project(library_root: Path, prefix: str) -> None:
         return
 
 
+READABLE = "readable"
+UNREADABLE_FILE = "unreadable_file"
+UNREADABLE_FOLDER = "unreadable_folder"
+
+
 def iter_project_paths(
     root: Path, skip_directory: Callable[[str], bool] | None = None
-) -> Iterator[tuple[str, int, int]]:
-    """List regular files by opened directory identity, skipping links."""
+) -> Iterator[tuple[str, int, int, str]]:
+    """List regular files by opened directory identity, skipping links.
 
-    # An entry the server may not read is left out instead of failing the
-    # whole scan: one locked file must not stop every other file's tracking.
-    def walk(directory: int, prefix: str) -> Iterator[tuple[str, int, int]]:
+    Yields (path, size, mtime_ns, access) like the POSIX walk: a file the
+    server may not open (denied, or locked by another program) is
+    "unreadable_file", and a folder it may not list in full is
+    "unreadable_folder" with a path ending in "/".
+    """
+
+    def walk(directory: int, prefix: str) -> Iterator[tuple[str, int, int, str]]:
         entries = []
-        try:
-            with os.scandir(_handle_path(directory)) as scan:
-                # A name the Win32 layer rewrites (CON, "a.") would be stat-ed as a
-                # different object than the handle opens, so it is not listed.
-                for entry in scan:
-                    if not is_portable_name(entry.name):
-                        continue
-                    try:
-                        metadata = os.lstat(entry.path)
-                    except (FileNotFoundError, PermissionError):
-                        continue
-                    entries.append(
-                        (entry.name, metadata.st_ino, stat.S_ISDIR(metadata.st_mode))
-                    )
-        except PermissionError:
-            return
-        for name, expected_file_id, is_directory in sorted(
+        hidden = False
+        with os.scandir(_handle_path(directory)) as scan:
+            # A name the Win32 layer rewrites (CON, "a.") would be stat-ed as a
+            # different object than the handle opens, so it is not listed.
+            for entry in scan:
+                if not is_portable_name(entry.name):
+                    continue
+                try:
+                    metadata = os.lstat(entry.path)
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    hidden = True
+                    continue
+                entries.append((
+                    entry.name, metadata.st_ino, stat.S_ISDIR(metadata.st_mode),
+                    metadata.st_size, metadata.st_mtime_ns,
+                ))
+        if hidden:
+            yield prefix, 0, 0, UNREADABLE_FOLDER
+        for name, expected_file_id, is_directory, size, mtime_ns in sorted(
             entries, key=lambda item: item[0] + ("/" if item[2] else "")
         ):
             # Skipped folders (node_modules, .git) are never opened at all.
@@ -701,7 +714,13 @@ def iter_project_paths(
                     directory, name, directory=None,
                     attributes_out=attributes, allow_reparse=True,
                 )
-            except (FileNotFoundError, PermissionError):
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                if is_directory:
+                    yield f"{prefix}{name}/", 0, 0, UNREADABLE_FOLDER
+                else:
+                    yield f"{prefix}{name}", size, mtime_ns, UNREADABLE_FILE
                 continue
             try:
                 if _handle_file_id(child) != expected_file_id:
@@ -712,10 +731,13 @@ def iter_project_paths(
                 if attributes[0] & _DIRECTORY_ATTRIBUTE:
                     if skip_directory is not None and skip_directory(relative_path):
                         continue
-                    yield from walk(child, relative_path + "/")
+                    try:
+                        yield from walk(child, relative_path + "/")
+                    except PermissionError:
+                        yield relative_path + "/", 0, 0, UNREADABLE_FOLDER
                 else:
                     size, mtime_ns = _handle_size_and_mtime_ns(child)
-                    yield relative_path, size, mtime_ns
+                    yield relative_path, size, mtime_ns, READABLE
             finally:
                 _close(child)
 

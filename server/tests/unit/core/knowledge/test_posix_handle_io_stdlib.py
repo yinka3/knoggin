@@ -322,7 +322,7 @@ class PosixHandleIOTests(unittest.TestCase):
         scan.start()
         scan.join(timeout=5)
         self.assertFalse(scan.is_alive(), "scan blocked on a FIFO")
-        self.assertEqual([path for path, _size, _mtime in found], ["a.md"])
+        self.assertEqual([path for path, _size, _mtime, _access in found], ["a.md"])
 
         with self.assertRaisesRegex(ValueError, "regular file"):
             module.delete_project_file(self.root, "nested/pipe", expected_hash=None)
@@ -343,7 +343,7 @@ class PosixHandleIOTests(unittest.TestCase):
 
         with patch.object(module.os, "stat", side_effect=remove_before_stat):
             self.assertEqual(
-                [path for path, _size, _mtime in module.iter_project_paths(self.root)], ["a.md"]
+                [path for path, *_rest in module.iter_project_paths(self.root)], ["a.md"]
             )
 
     def test_scan_leaves_out_what_it_may_not_read_and_never_opens_skipped_folders(self):
@@ -363,12 +363,35 @@ class PosixHandleIOTests(unittest.TestCase):
 
         with patch.object(module.os, "open", side_effect=deny):
             found = [
-                path for path, _size, _mtime in module.iter_project_paths(
+                (path, access) for path, _size, _mtime, access in module.iter_project_paths(
                     self.root, skip_directory=lambda path: path == "node_modules"
                 )
             ]
-        self.assertEqual(found, ["a.md"])
+        # Reported, not dropped, so the catalog can keep what it cannot read.
+        self.assertEqual(found, [
+            ("a.md", "readable"),
+            ("locked/", "unreadable_folder"),
+            ("secret.md", "unreadable_file"),
+        ])
         self.assertNotIn("node_modules", opened)
+
+    def test_scan_reports_a_folder_whose_entries_it_may_not_stat(self):
+        module = self.module
+        (self.root / "a.md").write_bytes(b"a")
+        (self.root / "b.md").write_bytes(b"b")
+        real_stat = os.stat
+
+        def deny_stat(name, *args, **kwargs):
+            if name == "b.md" and kwargs.get("dir_fd") is not None:
+                raise PermissionError(13, "Permission denied", name)
+            return real_stat(name, *args, **kwargs)
+
+        with patch.object(module.os, "stat", side_effect=deny_stat):
+            found = [
+                (path, access)
+                for path, _size, _mtime, access in module.iter_project_paths(self.root)
+            ]
+        self.assertEqual(found, [("", "unreadable_folder"), ("a.md", "readable")])
 
     def test_cleanup_detects_swapped_child(self):
         module = self.module

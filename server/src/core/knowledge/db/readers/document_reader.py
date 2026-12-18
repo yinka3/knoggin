@@ -150,6 +150,7 @@ class DocumentReader:
                 pd.updated_at,
                 pd.indexed_at,
                 pd.error_message,
+                pd.unreadable_since,
                 (
                     SELECT COUNT(*)::INTEGER
                     FROM public.document_chunks AS dc
@@ -357,6 +358,7 @@ class DocumentReader:
                 pd.updated_at,
                 pd.indexed_at,
                 pd.error_message,
+                pd.unreadable_since,
                 0::INTEGER AS chunk_count
             FROM public.project_documents AS pd
             WHERE pd.project_id = %s
@@ -439,6 +441,7 @@ class DocumentReader:
                 pd.updated_at,
                 pd.indexed_at,
                 pd.error_message,
+                pd.unreadable_since,
                 COUNT(dc.chunk_id)::INTEGER AS chunk_count
             FROM public.project_documents AS pd
             LEFT JOIN public.document_chunks AS dc
