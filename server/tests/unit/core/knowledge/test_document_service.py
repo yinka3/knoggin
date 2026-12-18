@@ -2454,14 +2454,20 @@ async def test_native_file_edits_apply_ancestor_ignore_rules_and_catalog_limits(
         )
     )
     filesystem.write_bytes(".gitignore", b"private.md\n")
-    await service.create_project_file("a.md", "accepted")
-    await service.create_project_file("private.md", "ignored")
-    await service.create_project_file("b.md", "over limit")
+    accepted = await service.create_project_file("a.md", "accepted")
+    ignored = await service.create_project_file("private.md", "ignored")
+    over_count = await service.create_project_file("b.md", "over limit")
+    too_large = await service.create_project_file("big.md", "x" * 101)
 
     live_paths = {row["relative_path"] for row in postgres.rows if row["status"] != "deleted"}
     assert live_paths == {"a.md"}
     assert filesystem.read_bytes("private.md") == b"ignored"
     assert filesystem.read_bytes("b.md") == b"over limit"
+    # The writer is told what search will not find, and why.
+    assert "index_warning" not in accepted
+    assert "scan rules" in ignored["index_warning"]
+    assert "scan rules" in over_count["index_warning"]
+    assert "over the project's 0.0 MB limit" in too_large["index_warning"]
 
 
 @pytest.mark.storage

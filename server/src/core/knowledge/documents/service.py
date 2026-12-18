@@ -159,6 +159,10 @@ _WRITE_SCRATCH_PATTERN = ".knoggin-*.tmp"
 _WRITE_SCRATCH_STALE_NS = 60 * 60 * 1_000_000_000
 
 
+def _megabytes(size_bytes: int) -> str:
+    return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+
 def _unreadable_catalog_rows(
     current: Dict[str, Dict], unreadable, readable_paths: set[str]
 ) -> Dict[str, Dict]:
@@ -1000,7 +1004,33 @@ class DocumentService:
                     _lease=lease,
                 ),
             )
-            return await self.read_project_file(normalized_path)
+            return await self._with_index_notice(
+                await self.read_project_file(normalized_path), len(payload)
+            )
+
+    async def _with_index_notice(self, result: Dict, size_bytes: int) -> Dict:
+        """Tell the writer when a saved file was left out of search, so it
+        does not expect document search to find it."""
+        rows = await self._reader.fetch_project_documents_for_paths(
+            relative_paths=[result["relative_path"]]
+        )
+        if rows:
+            return result
+        limit = (await self.get_scan_settings()).max_document_size_bytes
+        reason = (
+            f"at {_megabytes(size_bytes)} it is over the project's "
+            f"{_megabytes(limit)} limit for indexing"
+            if size_bytes > limit
+            else "the project's scan rules leave it out (an ignore file, a "
+            "sensitive name, its file type, or the project's file limits)"
+        )
+        return {
+            **result,
+            "index_warning": (
+                f"Saved, but not indexed: {reason}. Document search will not "
+                "find it; read it with read_project_file."
+            ),
+        }
 
     async def _catalog_written_file(
         self, path: str, payload: bytes, *, lease, derived_from_web: bool
@@ -1047,7 +1077,9 @@ class DocumentService:
                     _lease=lease,
                 ),
             )
-            return await self.read_project_file(normalized_path)
+            return await self._with_index_notice(
+                await self.read_project_file(normalized_path), len(payload)
+            )
 
     @_settle_file_operation
     async def append_project_file(
@@ -1090,7 +1122,9 @@ class DocumentService:
                     _lease=lease,
                 ),
             )
-            return await self.read_project_file(normalized_path)
+            return await self._with_index_notice(
+                await self.read_project_file(normalized_path), len(payload)
+            )
 
     @_settle_file_operation
     async def move_project_file(
@@ -1132,7 +1166,9 @@ class DocumentService:
                     _lease=lease,
                 ),
             )
-            return await self.read_project_file(destination)
+            return await self._with_index_notice(
+                await self.read_project_file(destination), len(moved_content)
+            )
 
     @_settle_file_operation
     async def delete_project_file(
