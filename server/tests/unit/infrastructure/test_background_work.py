@@ -378,7 +378,7 @@ class _StubJob:
 
 
 @pytest.mark.no_network
-async def test_scheduler_stop_cancels_background_work_without_waiting(monkeypatch):
+async def test_scheduler_stop_cancels_running_work_after_its_grace_period(monkeypatch):
     async def ignore_events(*args, **kwargs):
         pass
 
@@ -391,7 +391,7 @@ async def test_scheduler_stop_cancels_background_work_without_waiting(monkeypatc
 
     coordinator = BackgroundWorkCoordinator(max_concurrency=1)
     scheduler = Scheduler("ada", "project-a", background_work=coordinator)
-    scheduler.SHUTDOWN_TIMEOUT = 30
+    scheduler.SHUTDOWN_TIMEOUT = 0.2
     job = _StubJob("blocked", block)
     scheduler.register(job)
     scheduler._is_running = True
@@ -407,6 +407,44 @@ async def test_scheduler_stop_cancels_background_work_without_waiting(monkeypatc
         assert coordinator.snapshot()["active_by_owner"] == {}
         assert scheduler._job_runs["blocked"]["state"] == "cancelled"
         assert run is not None
+    finally:
+        await coordinator.shutdown()
+
+
+@pytest.mark.no_network
+async def test_scheduler_stop_drops_queued_work_and_lets_running_work_finish(monkeypatch):
+    async def ignore_events(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr("infrastructure.job.scheduler.emit", ignore_events)
+    started = asyncio.Event()
+
+    async def briefly(_ctx):
+        started.set()
+        await asyncio.sleep(0.3)
+        return JobResult(success=True, summary="done")
+
+    async def never(_ctx):
+        raise AssertionError("queued work must not start after stop")
+
+    coordinator = BackgroundWorkCoordinator(max_concurrency=1)
+    scheduler = Scheduler("ada", "project-a", background_work=coordinator)
+    scheduler.SHUTDOWN_TIMEOUT = 5
+    running, queued = _StubJob("running", briefly), _StubJob("queued", never)
+    for job in (running, queued):
+        scheduler.register(job)
+    scheduler._is_running = True
+    ctx = JobContext(user_name="ada", project_id="project-a")
+    try:
+        for job in (running, queued):
+            scheduler.wake_job(job.name)
+            await scheduler._schedule_if_due(job.name, job, ctx)
+        await asyncio.wait_for(started.wait(), 2)
+
+        await asyncio.wait_for(scheduler.stop(), 3)
+
+        assert scheduler._job_runs["running"]["state"] == "completed"
+        assert scheduler._job_runs["queued"]["state"] == "cancelled"
     finally:
         await coordinator.shutdown()
 

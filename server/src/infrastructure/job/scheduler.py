@@ -175,10 +175,12 @@ class Scheduler:
         active_tasks = [
             task for task in self._running_tasks.values() if not task.done()
         ]
-        # Waiters only shield queued work, so cancel the work itself first.
-        await self._cancel_background_work(
-            [name for name, task in self._running_tasks.items() if not task.done()]
-        )
+        active_names = [
+            name for name, task in self._running_tasks.items() if not task.done()
+        ]
+        # Queued work may wait behind other projects' work for minutes, so it
+        # is dropped now; a job already running gets the timeout to finish.
+        await self._cancel_background_work(active_names, queued_only=True)
         if active_tasks:
             _, pending = await asyncio.wait(
                 active_tasks,
@@ -188,6 +190,8 @@ class Scheduler:
                 logger.warning(
                     "Cancelling {} jobs after shutdown timeout", len(pending)
                 )
+                # A waiter only shields the work, so cancel the work itself.
+                await self._cancel_background_work(active_names)
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
@@ -200,12 +204,18 @@ class Scheduler:
     def _job_owner(self, job_name: str) -> str:
         return f"project:{self.project_id}:{job_name}"
 
-    async def _cancel_background_work(self, job_names: list[str]) -> None:
+    async def _cancel_background_work(
+        self, job_names: list[str], *, queued_only: bool = False,
+    ) -> None:
         if self.background_work is None:
             return
+        cancel = (
+            self.background_work.cancel_queued if queued_only
+            else self.background_work.cancel_owner
+        )
         for job_name in job_names:
             try:
-                await self.background_work.cancel_owner(self._job_owner(job_name))
+                await cancel(self._job_owner(job_name))
             except Exception as exc:
                 logger.error(
                     "Could not cancel background work for job {}: {}",

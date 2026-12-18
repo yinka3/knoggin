@@ -216,6 +216,25 @@ class BackgroundWorkCoordinator:
         if self._coalesced_futures.get(key) is work.future:
             del self._coalesced_futures[key]
 
+    async def cancel_queued(self, owner: str) -> None:
+        """Drop one owner's work that has not started; running work goes on."""
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("owner is required for background-work cancellation")
+        normalized_owner = owner.strip()
+        async with self._condition:
+            retained: deque[QueuedBackgroundWork] = deque()
+            while self._queue:
+                work = self._queue.popleft()
+                if work.owner != normalized_owner:
+                    retained.append(work)
+                    continue
+                if not work.future.done():
+                    work.future.cancel()
+                    self._cancelled += 1
+                self._clear_coalesced_future(work)
+            self._queue = retained
+            self._condition.notify_all()
+
     async def cancel_owner(self, owner: str) -> None:
         """Cancel and join one subsystem owner's work without broad project teardown."""
         if not isinstance(owner, str) or not owner.strip():
