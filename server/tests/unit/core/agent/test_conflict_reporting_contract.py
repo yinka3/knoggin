@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from common.exceptions import ToolExecutionError
 from common.schema.agent.tool_contracts import (
     REVERSIBLE_WRITE_CAPABILITY,
     TOOL_SCHEMAS_BY_NAME,
@@ -146,7 +147,7 @@ async def test_agent_merge_proposal_uses_injected_application_service():
 
 @pytest.mark.no_network
 async def test_agent_merge_proposal_requires_application_owned_service():
-    with pytest.raises(RuntimeError, match="Entity maintenance is unavailable"):
+    with pytest.raises(ToolExecutionError, match="Entity maintenance is unavailable"):
         await MaintenanceHarness().propose_entity_merge(
             primary_id=2,
             duplicate_id=3,

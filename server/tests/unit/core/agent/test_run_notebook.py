@@ -447,3 +447,23 @@ def test_empty_search_only_suggests_tools_the_run_has():
     assert "entities or documents" in guidance
     assert "messages" not in guidance.split("If the question")[0]
     assert "messages, entities or documents" in _empty_retrieval_guidance("search_episodes")
+
+
+def test_previous_page_handles_cannot_collide_with_current_page_handles():
+    notebook = RunNotebook()
+    notebook.apply(
+        "search_knowledge_messages",
+        {"data": [{"id": "m1", "message": "older evidence"}]},
+    )
+    notebook.rollover()
+    notebook.apply(
+        "search_knowledge_messages",
+        {"data": [{"id": "m2", "message": "current evidence"}]},
+    )
+    notebook.set_previous_page_visibility(True)
+
+    previous, current = render_notebook(notebook).split("CURRENT NOTEBOOK PAGE")
+
+    assert "old_M1" in previous
+    assert "old_M1" not in current
+    assert "M1" in current

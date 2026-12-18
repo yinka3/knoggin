@@ -17,7 +17,6 @@ from common.exceptions import (
     ConfigurationError,
     LLMBudgetExceededError,
     LLMError,
-    StorageReadError,
     ToolExecutionError,
     WorkspaceConflictError,
 )
@@ -940,11 +939,27 @@ class AgentExecutor:
         if not briefing.needs_load:
             return briefing.brief, briefing.context, briefing.documents_context
 
-        brief, context, documents_context = await asyncio.gather(
+        # return_exceptions so no sibling loader keeps running after one fails.
+        outcomes = await asyncio.gather(
             self._load_project_brief(),
             self._load_project_context(),
             self._load_documents_context(),
+            return_exceptions=True,
         )
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+                raise outcome
+        failed = [item for item in outcomes if isinstance(item, Exception)]
+        brief, context, documents_context = (
+            "" if isinstance(item, Exception) else item for item in outcomes
+        )
+        if failed:
+            # Left empty for this step only; the next step tries the load again.
+            logger.warning(
+                "AgentExecutor: Project briefing partly unavailable ({})",
+                ", ".join(type(item).__name__ for item in failed),
+            )
+            return brief, context, documents_context
         self.ctx.record_project_briefing_loaded(
             brief=brief,
             context=context,
@@ -984,12 +999,6 @@ class AgentExecutor:
             content = await reader()
         except FileNotFoundError:
             return ""
-        except Exception as exc:
-            logger.warning(
-                "AgentExecutor: Project Brief unavailable ({})",
-                type(exc).__name__,
-            )
-            return ""
         if not isinstance(content, str):
             return ""
         return content
@@ -1002,14 +1011,7 @@ class AgentExecutor:
         loader = getattr(self.tools, "get_document_manifest", None)
         if not callable(loader):
             return ""
-        try:
-            manifest = await loader()
-        except Exception as exc:
-            logger.warning(
-                "AgentExecutor: document manifest unavailable ({})",
-                type(exc).__name__,
-            )
-            return ""
+        manifest = await loader()
         if not isinstance(manifest, list) or not manifest:
             return ""
         return format_documents_context(manifest)
@@ -1045,14 +1047,12 @@ class AgentExecutor:
                 domain,
                 supports_by_block=supports_by_block,
             )
-        except StorageReadError:
-            raise
         except Exception as exc:
             logger.warning(
                 "AgentExecutor: canonical Project Context unavailable ({})",
                 type(exc).__name__,
             )
-            return ""
+            raise
         return rendered
 
     def _parse_tool_calls(
@@ -1213,11 +1213,17 @@ class AgentExecutor:
                     async with asyncio.timeout(self._timeout_for_call(call)):
                         return await execute_tool(self.tools, call.name, call.args)
 
-                async for item in stream_tool_calls([(call.call_id, call.name, invoke)]):
-                    if item["event"] != RESULTS:
-                        yield item
-                        continue
-                    result = item["data"][0]
+                # Close the stream on every exit so a stopped run cancels the
+                # tool now instead of waiting for the generator finalizer.
+                tool_stream = stream_tool_calls([(call.call_id, call.name, invoke)])
+                try:
+                    async for item in tool_stream:
+                        if item["event"] != RESULTS:
+                            yield item
+                            continue
+                        result = item["data"][0]
+                finally:
+                    await tool_stream.aclose()
                 if isinstance(result, Exception):
                     raise result
 
@@ -1321,13 +1327,17 @@ class AgentExecutor:
             return invoke
 
         outcomes: list = []
-        async for item in stream_tool_calls(
+        tool_stream = stream_tool_calls(
             [(call.call_id, call.name, invoker(call)) for call in tool_calls]
-        ):
-            if item["event"] == RESULTS:
-                outcomes = item["data"]
-            else:
-                yield item
+        )
+        try:
+            async for item in tool_stream:
+                if item["event"] == RESULTS:
+                    outcomes = item["data"]
+                else:
+                    yield item
+        finally:
+            await tool_stream.aclose()
 
         for call, outcome in zip(tool_calls, outcomes, strict=True):
             if isinstance(outcome, Exception):
@@ -1632,7 +1642,8 @@ class AgentExecutor:
 
         postgres = getattr(self.tools, "postgres", None)
         agent_id = str(getattr(self.ctx.agent.config, "id", "") or "")
-        if postgres is None or not agent_id:
+        # Community discussion has no personal message to support a Brain write.
+        if postgres is None or not agent_id or self.ctx.is_community:
             return
         try:
             outcome = derive_outcome(self.ctx)
@@ -1735,12 +1746,32 @@ class AgentExecutor:
         if token_count(system, counter) + token_count(prompt(evidence_ctx), counter) + 64 > self.ctx.memory_budget.input_tokens:
             return None
 
-        return await self.llm.generate_text(
-            system=system,
-            user=prompt(evidence_ctx),
-            temperature=0.3,
-            aac_budget=self._aac_budget,
+        user = prompt(evidence_ctx)
+        try:
+            text = await self.llm.generate_text(
+                system=system,
+                user=user,
+                temperature=0.3,
+                aac_budget=self._aac_budget,
+            )
+        except LLMError as exc:
+            # The caller has evidence, so it falls back to its fixed text.
+            logger.warning(
+                "AgentExecutor: fallback summary failed ({})", type(exc).__name__
+            )
+            return None
+        # generate_text returns no provider usage, so count the call here.
+        prompt_tokens = token_count(system, counter) + token_count(user, counter)
+        completion_tokens = token_count(text or "", counter)
+        self.ctx.record_usage(
+            {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+                "approximate": True,
+            }
         )
+        return text
 
     def _refresh_evidence_token_count(self) -> None:
         """Measure the bounded notebook after its admission-owned rollover."""

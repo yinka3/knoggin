@@ -136,8 +136,10 @@ def _localize_tool_data(
             if item is None:
                 localized[key] = None
                 continue
+            # A value that is not an ID string registers no handles, so the
+            # prefix may be absent; such values pass through unchanged.
             localized[key] = _localize_uuid_value(
-                actual_to_short_by_prefix[prefix], item
+                actual_to_short_by_prefix.get(prefix, {}), item
             )
         elif key in _HIDDEN_MODEL_ID_FIELDS:
             continue

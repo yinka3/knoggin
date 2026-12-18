@@ -212,7 +212,9 @@ async def test_orchestrator_compiles_selected_research_mode_into_same_agent_run(
     tools = FakeTools()
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FakeExecutor)
 
-    async def fake_bootstrap_services(self, context_arg, agent_id, document_focus):
+    async def fake_bootstrap_services(
+        self, context_arg, agent_id, document_focus, config=None
+    ):
         return tools
 
     monkeypatch.setattr(AgentOrchestrator, "_bootstrap_services", fake_bootstrap_services)
@@ -245,7 +247,9 @@ async def test_agent_without_tool_choice_gets_the_default_groups(monkeypatch):
     )
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FakeExecutor)
 
-    async def fake_bootstrap_services(self, context_arg, agent_id, document_focus):
+    async def fake_bootstrap_services(
+        self, context_arg, agent_id, document_focus, config=None
+    ):
         return FakeTools()
 
     monkeypatch.setattr(AgentOrchestrator, "_bootstrap_services", fake_bootstrap_services)
@@ -280,7 +284,9 @@ async def test_orchestrator_stream_builds_context_and_forwards_effective_agent_c
 
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FakeExecutor)
 
-    async def fake_bootstrap_services(self, context_arg, agent_id, document_focus):
+    async def fake_bootstrap_services(
+        self, context_arg, agent_id, document_focus, config=None
+    ):
         assert context_arg is context
         assert agent_id == "agent-1"
         return tools
@@ -338,7 +344,9 @@ async def test_orchestrator_resolves_request_then_session_then_agent_config(
 
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FakeExecutor)
 
-    async def fake_bootstrap_services(self, context_arg, agent_id, document_focus):
+    async def fake_bootstrap_services(
+        self, context_arg, agent_id, document_focus, config=None
+    ):
         assert context_arg is context
         assert agent_id == "agent-1"
         assert document_focus is None
@@ -380,7 +388,9 @@ async def test_admitted_model_and_prompt_budget_ignore_later_session_change(monk
     ))
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FakeExecutor)
 
-    async def fake_bootstrap_services(self, context_arg, agent_id, document_focus):
+    async def fake_bootstrap_services(
+        self, context_arg, agent_id, document_focus, config=None
+    ):
         return FakeTools()
 
     monkeypatch.setattr(AgentOrchestrator, "_bootstrap_services", fake_bootstrap_services)
@@ -402,7 +412,7 @@ async def test_admitted_model_and_prompt_budget_ignore_later_session_change(monk
 async def test_orchestrator_hides_unexpected_error_details(monkeypatch):
     context = FakeSession()
 
-    async def fail_bootstrap_services(*_args):
+    async def fail_bootstrap_services(*_args, **_kwargs):
         raise RuntimeError("postgres://internal-host/knoggin")
 
     monkeypatch.setattr(AgentOrchestrator, "_bootstrap_services", fail_bootstrap_services)
@@ -468,7 +478,7 @@ async def test_orchestrator_translates_expected_runtime_failures(
 
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FailingExecutor)
 
-    async def fake_bootstrap_services(*_args):
+    async def fake_bootstrap_services(*_args, **_kwargs):
         return tools
 
     monkeypatch.setattr(
@@ -504,7 +514,9 @@ async def test_orchestrator_preserves_an_explicit_empty_tool_allowlist(
 
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FakeExecutor)
 
-    async def fake_bootstrap_services(self, context_arg, agent_id, document_focus):
+    async def fake_bootstrap_services(
+        self, context_arg, agent_id, document_focus, config=None
+    ):
         assert context_arg is context
         assert agent_id == "agent-1"
         return tools
@@ -541,7 +553,9 @@ async def test_orchestrator_does_not_inject_maintenance_candidates(
 
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FakeExecutor)
 
-    async def fake_bootstrap_services(self, context_arg, agent_id, document_focus):
+    async def fake_bootstrap_services(
+        self, context_arg, agent_id, document_focus, config=None
+    ):
         return tools
 
     monkeypatch.setattr(AgentOrchestrator, "_bootstrap_services", fake_bootstrap_services)
@@ -797,7 +811,9 @@ async def test_orchestrator_runs_with_a_selected_document_passage(monkeypatch):
     context.document_service = FocusDocumentService()
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FakeExecutor)
 
-    async def fake_bootstrap_services(self, context_arg, agent_id, document_focus):
+    async def fake_bootstrap_services(
+        self, context_arg, agent_id, document_focus, config=None
+    ):
         return FakeTools()
 
     monkeypatch.setattr(AgentOrchestrator, "_bootstrap_services", fake_bootstrap_services)
@@ -851,7 +867,9 @@ async def test_orchestrator_seeds_pasted_text_candidates_from_canonical_turn(
 
     monkeypatch.setattr("core.agent.orchestrator.AgentExecutor", FakeExecutor)
 
-    async def fake_bootstrap_services(self, context_arg, agent_id, document_focus):
+    async def fake_bootstrap_services(
+        self, context_arg, agent_id, document_focus, config=None
+    ):
         return tools
 
     monkeypatch.setattr(AgentOrchestrator, "_bootstrap_services", fake_bootstrap_services)
@@ -875,3 +893,39 @@ async def test_orchestrator_seeds_pasted_text_candidates_from_canonical_turn(
     assert len(candidates) == 1
     assert candidates[0].source_message_id == 42
     assert candidates[0].excerpt == excerpt
+
+
+@pytest.mark.no_network
+async def test_bootstrap_services_uses_the_runs_config_snapshot(monkeypatch):
+    captured = {}
+
+    class CapturingTools:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("core.agent.orchestrator.Tools", CapturingTools)
+
+    def config(provider):
+        return SimpleNamespace(
+            search=SimpleNamespace(model_dump=lambda: {"provider": provider})
+        )
+
+    orchestrator = AgentOrchestrator(
+        SimpleNamespace(), config_manager=SimpleNamespace(config=config("live"))
+    )
+    context = SimpleNamespace(
+        user_name="ada",
+        session_id="session-1",
+        project=SimpleNamespace(
+            project_id="project-1", compiled_domain=None, knowledge_retrieval=None
+        ),
+        document_service=None,
+        knowledge_store=None,
+        resources=SimpleNamespace(postgres=None),
+    )
+
+    await orchestrator._bootstrap_services(
+        context, None, None, config=config("snapshot")
+    )
+
+    assert captured["search_config"] == {"provider": "snapshot"}

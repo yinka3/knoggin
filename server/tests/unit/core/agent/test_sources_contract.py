@@ -321,3 +321,19 @@ def test_command_output_is_captured_as_a_command_run(tool):
 
     assert candidate.source_kind == "command_output"
     assert candidate.encounter_kind == "command_run"
+
+
+@pytest.mark.no_network
+def test_fenced_block_inside_a_pasted_text_span_is_one_candidate():
+    message = "<pasted_text>\n```text\nrevenue increased\n```\n</pasted_text>"
+
+    candidates = build_pasted_text_candidates(
+        project_id="project-1",
+        session_id="session-1",
+        source_message_id=42,
+        message_content=message,
+        agent_run_id="run-1",
+    )
+
+    assert len(candidates) == 1
+    assert "revenue increased" in candidates[0].excerpt

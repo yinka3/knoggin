@@ -1,5 +1,6 @@
 from typing import Dict, List, Optional
 
+from common.exceptions import ToolExecutionError
 from common.schema.evidence import EvidencePointer
 
 
@@ -9,13 +10,17 @@ class MaintenanceTools:
     def _require_entity_maintenance_service(self):
         service = self.entity_maintenance_service
         if service is None:
-            raise RuntimeError("Entity maintenance is unavailable in this tool context")
+            raise ToolExecutionError(
+                "maintenance", "Entity maintenance is unavailable in this tool context"
+            )
         return service
 
     def _require_project_maintenance_service(self):
         service = self.project_maintenance_service
         if service is None:
-            raise RuntimeError("Project maintenance is unavailable in this tool context")
+            raise ToolExecutionError(
+                "maintenance", "Project maintenance is unavailable in this tool context"
+            )
         return service
 
     async def inspect_duplicate_entities(self) -> Dict:

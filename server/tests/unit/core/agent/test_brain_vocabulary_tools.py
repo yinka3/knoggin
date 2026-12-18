@@ -99,6 +99,7 @@ async def test_the_executor_records_a_runs_lessons_without_ever_failing_it(monke
     executor.tools = SimpleNamespace(postgres=object())
     executor.ctx = SimpleNamespace(
         user_name="ada", project_id="project-1", user_message_id=41,
+        is_community=False,
         agent=SimpleNamespace(config=SimpleNamespace(id="agent-1")),
     )
 

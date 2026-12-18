@@ -602,3 +602,38 @@ def test_the_same_event_listed_twice_is_kept_once():
 
     assert second.changed is False
     assert len(notebook.section_items("events")) == 2
+
+
+def test_overflow_tries_smaller_carryover_when_a_larger_one_cannot_roll_over(
+    monkeypatch,
+):
+    notebook = RunNotebook()
+    notebook.apply(
+        "search_knowledge_messages",
+        {"data": [{"id": "m1", "message": "older evidence"}]},
+    )
+    rollovers = []
+    original_rollover = RunNotebook.rollover
+    fits = iter([False])
+    original_fits = RunNotebook._fits_capacity
+
+    def rollover(self, *args, **kwargs):
+        rollovers.append(True)
+        if len(rollovers) == 1:
+            raise ValueError("carryover too large")
+        return original_rollover(self, *args, **kwargs)
+
+    def fits_capacity(self):
+        return next(fits, True) and original_fits(self)
+
+    monkeypatch.setattr(RunNotebook, "rollover", rollover)
+    monkeypatch.setattr(RunNotebook, "_fits_capacity", fits_capacity)
+
+    result = notebook.apply(
+        "search_knowledge_messages",
+        {"data": [{"id": "m2", "message": "new evidence"}]},
+    )
+
+    assert len(rollovers) == 2
+    assert result.accepted is True
+    assert result.reason and result.reason.startswith("rolled_over")

@@ -66,3 +66,12 @@ def test_linked_episodes_are_openable_handles_in_reads_and_notebook():
     rendered = render_notebook(notebook, local_uuid_references=run.short_uuid_references)
     assert f'contributed to Context updates from: {handle}' in rendered
     assert older not in rendered and current not in rendered
+
+
+@pytest.mark.no_network
+def test_non_string_value_in_a_mapped_field_passes_through_localization():
+    result = {"data": [{"document_id": 12}, {"document_id": {"nested": True}}]}
+
+    localized = localize_agent_tool_result(_run(), "search_project_documents", result)
+
+    assert localized["data"] == [{"document_id": 12}, {"document_id": {"nested": True}}]

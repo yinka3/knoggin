@@ -212,6 +212,19 @@ _SEARCH_ERROR_TITLES = {
     "timeout",
 }
 
+_FRESHNESS_VALUES = ("pd", "pw", "pm", "py")
+_TAVILY_TIME_RANGES = {"pd": "day", "pw": "week", "pm": "month", "py": "year"}
+
+
+def _clamp_limit(limit, maximum: int) -> int:
+    """Keep a result count within what providers accept (at least one)."""
+
+    try:
+        return max(1, min(int(limit), maximum))
+    except (TypeError, ValueError):
+        return min(5, maximum)
+
+
 _WEB_PAGE_MAX_LINES = 150
 _WEB_PAGE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _WEB_PAGE_MAX_EXTRACTED_CHARACTERS = 250_000
@@ -1052,7 +1065,9 @@ class WebTools:
             results = await self._search_brave(query, limit, brave_key, freshness)
             fallback_provider = "brave"
         elif provider == "tavily" and tavily_key:
-            results = await self._search_tavily(query, limit, tavily_key)
+            results = await self._search_tavily(
+                query, limit, tavily_key, freshness
+            )
             fallback_provider = "tavily"
         elif provider == "duckduckgo":
             results = await self._search_duckduckgo(query, limit, freshness)
@@ -1061,7 +1076,9 @@ class WebTools:
             results = await self._search_brave(query, limit, brave_key, freshness)
             fallback_provider = "brave"
         elif tavily_key:
-            results = await self._search_tavily(query, limit, tavily_key)
+            results = await self._search_tavily(
+                query, limit, tavily_key, freshness
+            )
             fallback_provider = "tavily"
         else:
             results = await self._search_duckduckgo(query, limit, freshness)
@@ -1092,7 +1109,13 @@ class WebTools:
                         ),
                 }
             ]
-        results = await self._news_brave(query, limit, brave_key, freshness or "pw")
+        freshness = freshness or "pw"
+        if freshness not in _FRESHNESS_VALUES:
+            raise ToolExecutionError(
+                "search_news",
+                "freshness must be one of: " + ", ".join(_FRESHNESS_VALUES),
+            )
+        results = await self._news_brave(query, limit, brave_key, freshness)
         return self._remember_result_urls(self._with_search_source_contexts(
             results,
             source_kind="news_search_result",
@@ -1769,7 +1792,8 @@ class WebTools:
             raw = await loop.run_in_executor(
                 None,
                 partial(
-                    ddgs.text, query, max_results=min(limit, 10), timelimit=timelimit
+                    ddgs.text, query, max_results=_clamp_limit(limit, 10),
+                    timelimit=timelimit,
                 ),
             )
 
@@ -1797,16 +1821,20 @@ class WebTools:
                 retryable=True,
             ) from e
 
-    async def _search_tavily(self, query: str, limit: int, api_key: str) -> List[Dict]:
+    async def _search_tavily(
+        self, query: str, limit: int, api_key: str, freshness: str = None
+    ) -> List[Dict]:
         """Web search via Tavily API"""
         url = "https://api.tavily.com/search"
         payload = {
             "api_key": api_key,
             "query": query,
-            "max_results": min(limit, 10),
+            "max_results": _clamp_limit(limit, 10),
             "search_depth": "basic",
             "include_answer": False,
         }
+        if freshness in _TAVILY_TIME_RANGES:
+            payload["time_range"] = _TAVILY_TIME_RANGES[freshness]
 
         try:
             response = await self._get_http_client().post(
@@ -1815,10 +1843,10 @@ class WebTools:
 
             if response.status_code == 401:
                 logger.warning("Tavily API key invalid, falling back to DuckDuckGo")
-                return await self._search_duckduckgo(query, limit)
+                return await self._search_duckduckgo(query, limit, freshness)
             if response.status_code == 429:
                 logger.warning("Tavily rate limit hit, falling back to DuckDuckGo")
-                return await self._search_duckduckgo(query, limit)
+                return await self._search_duckduckgo(query, limit, freshness)
 
             response.raise_for_status()
             data = response.json()
@@ -1839,10 +1867,10 @@ class WebTools:
             return results
         except httpx.TimeoutException:
             logger.warning("Tavily timed out, falling back to DuckDuckGo")
-            return await self._search_duckduckgo(query, limit)
+            return await self._search_duckduckgo(query, limit, freshness)
         except Exception as e:
             logger.error(f"Tavily search failed: {e}")
-            return await self._search_duckduckgo(query, limit)
+            return await self._search_duckduckgo(query, limit, freshness)
 
     async def _search_brave(
         self, query: str, limit: int, api_key: str, freshness: str = None
@@ -1856,7 +1884,7 @@ class WebTools:
         }
         params = {
             "q": query,
-            "count": min(limit, 10),
+            "count": _clamp_limit(limit, 10),
             "extra_snippets": True,
             "spellcheck": 1,
         }
@@ -1872,19 +1900,19 @@ class WebTools:
                 logger.warning("Brave API key invalid, falling back")
                 return (
                     await self._search_tavily(
-                        query, limit, tavily_api_key()
+                        query, limit, tavily_api_key(), freshness
                     )
                     if tavily_api_key()
-                    else await self._search_duckduckgo(query, limit)
+                    else await self._search_duckduckgo(query, limit, freshness)
                 )
             if response.status_code == 429:
                 logger.warning("Brave rate limit hit, falling back")
                 return (
                     await self._search_tavily(
-                        query, limit, tavily_api_key()
+                        query, limit, tavily_api_key(), freshness
                     )
                     if tavily_api_key()
-                    else await self._search_duckduckgo(query, limit)
+                    else await self._search_duckduckgo(query, limit, freshness)
                 )
 
             response.raise_for_status()
@@ -1914,10 +1942,10 @@ class WebTools:
             return results
         except httpx.TimeoutException:
             logger.warning("Brave timed out, falling back to DuckDuckGo")
-            return await self._search_duckduckgo(query, limit)
+            return await self._search_duckduckgo(query, limit, freshness)
         except Exception as e:
             logger.error(f"Brave search failed: {e}")
-            return await self._search_duckduckgo(query, limit)
+            return await self._search_duckduckgo(query, limit, freshness)
 
     async def _news_brave(
         self, query: str, limit: int, api_key: str, freshness: str = "pw"
@@ -1931,7 +1959,7 @@ class WebTools:
         }
         params = {
             "q": query,
-            "count": min(limit, 20),
+            "count": _clamp_limit(limit, 20),
             "spellcheck": 1,
             "freshness": freshness,
         }

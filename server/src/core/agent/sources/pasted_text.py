@@ -100,7 +100,18 @@ def _unique_nonblank_spans(
         _validate_span(message_content, span)
         if message_content[span.start_char : span.end_char].strip():
             unique[(span.start_char, span.end_char)] = span
-    return [unique[key] for key in sorted(unique)]
+    ordered = [unique[key] for key in sorted(unique)]
+    # A fenced block inside a <pasted_text> span is the same text twice.
+    return [
+        span
+        for span in ordered
+        if not any(
+            other is not span
+            and other.start_char <= span.start_char
+            and span.end_char <= other.end_char
+            for other in ordered
+        )
+    ]
 
 
 def _validate_span(message_content: str, span: PastedTextLocator) -> None:

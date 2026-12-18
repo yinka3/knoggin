@@ -989,6 +989,7 @@ TOOL_SCHEMAS = [
                     "query": {"type": "string", "description": "The search query."},
                     "limit": {
                         "type": "integer",
+                        "minimum": 1,
                         "description": "Max results (default 5)",
                     },
                     "freshness": {
@@ -1016,10 +1017,12 @@ TOOL_SCHEMAS = [
                     "query": {"type": "string", "description": "The news search query."},
                     "limit": {
                         "type": "integer",
+                        "minimum": 1,
                         "description": "Max results (default 5)",
                     },
                     "freshness": {
                         "type": "string",
+                        "enum": ["pd", "pw", "pm", "py"],
                         "description": "Time window: 'pd' (past day), 'pw' (past week), 'pm' (past month), 'py' (past year).",
                     },
                 },

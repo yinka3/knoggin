@@ -159,6 +159,7 @@ class AgentOrchestrator:
                 context,
                 agent_cfg.id if agent_cfg else None,
                 effective_document_focus,
+                config=config,
             )
             effective_enabled_tools = (
                 enabled_tools
@@ -304,9 +305,12 @@ class AgentOrchestrator:
         context: SessionRuntime,
         agent_id: Optional[str] = None,
         document_focus: Optional[DocumentFocus] = None,
+        config=None,
     ) -> Tools:
         """Retrieve context services and instantiate the agent tool suite."""
-        config = self._config_manager.config
+        # The run's settings snapshot, so a mid-run config change is not seen.
+        if config is None:
+            config = self._config_manager.config
         search_cfg = config.search.model_dump()
 
         tools = Tools(

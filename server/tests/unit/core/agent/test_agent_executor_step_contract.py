@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from uuid import uuid4
@@ -5,7 +6,12 @@ from uuid import uuid4
 import pytest
 
 from common.conf.domain_config import DomainConfig
-from common.exceptions import LLMProviderError, StorageReadError
+from common.exceptions import (
+    LLMBudgetExceededError,
+    LLMProviderError,
+    LLMResponseError,
+    StorageReadError,
+)
 from common.schema.agent.research import resolve_research_profile
 from common.schema.agent.settings import PromptMemoryBudget
 from common.schema.artifacts import ArtifactDraft, MarkdownArtifactBlock
@@ -17,7 +23,7 @@ from common.schema.context import (
     ContextSnapshot,
     ContextSupportKind,
 )
-from core.agent.executor import AgentExecutor, _AgentPhase
+from core.agent.executor import AgentExecutor, _AgentPhase, _ToolCall
 from core.agent.executor import _ToolCall as ToolCall
 from core.agent.prompt_budget import token_count
 from core.agent.run import AgentIdentity, AgentRun, AgentRunLimits
@@ -116,7 +122,10 @@ async def test_executor_loads_missing_or_unreadable_project_brief_non_fatally():
         raise RuntimeError("workspace unavailable")
 
     executor.tools.document_service = SimpleNamespace(read_project_brief=fail_reader)
-    assert await executor._load_project_brief() == ""
+    # The loader reports the failure; the briefing step keeps the run going.
+    with pytest.raises(RuntimeError):
+        await executor._load_project_brief()
+    assert await executor._ensure_project_briefing() == ("", "", "")
 
 
 @pytest.mark.no_network
@@ -634,3 +643,118 @@ async def test_empty_reply_that_finished_normally_is_still_a_formatting_error():
 
     error = next(e for e in events if e["event"] == "step_error")["data"]
     assert error["kind"] == "formatting"
+
+
+@pytest.mark.no_network
+async def test_failed_briefing_loader_is_not_cached_and_siblings_finish():
+    executor = make_executor(StreamingLLM())
+    sibling_done = []
+
+    async def broken_brief():
+        raise RuntimeError("workspace unavailable")
+
+    async def slow_context():
+        await asyncio.sleep(0.01)
+        sibling_done.append(True)
+        return "context"
+
+    async def documents():
+        return ""
+
+    executor._load_project_brief = broken_brief
+    executor._load_project_context = slow_context
+    executor._load_documents_context = documents
+
+    assert await executor._ensure_project_briefing() == ("", "context", "")
+    assert sibling_done == [True]
+    assert executor.ctx.project_briefing.needs_load is True
+
+    async def working_brief():
+        return "brief"
+
+    executor._load_project_brief = working_brief
+    assert await executor._ensure_project_briefing() == ("brief", "context", "")
+    assert executor.ctx.project_briefing.needs_load is False
+
+
+@pytest.mark.no_network
+async def test_fallback_summary_failure_returns_none_and_success_counts_usage():
+    class FailingLLM(StreamingLLM):
+        async def generate_text(self, **_kwargs):
+            raise LLMResponseError("empty completion")
+
+    executor = make_executor(FailingLLM())
+    executor.ctx.memory_budget = PromptMemoryBudget(input_tokens=4_000)
+    assert await executor._generate_fallback_summary() is None
+    assert executor.ctx.usage["total_tokens"] == 0
+
+    executor = make_executor(StreamingLLM())
+    executor.ctx.memory_budget = PromptMemoryBudget(input_tokens=4_000)
+    assert await executor._generate_fallback_summary() == "summary"
+    assert executor.ctx.usage["completion_tokens"] > 0
+    assert executor.ctx.usage["total_tokens"] > executor.ctx.usage["completion_tokens"]
+    assert executor.ctx.usage["approximate"] is True
+
+
+@pytest.mark.no_network
+async def test_run_with_evidence_uses_fixed_text_when_summary_call_fails():
+    class FailingLLM(StreamingLLM):
+        async def generate_text(self, **_kwargs):
+            raise LLMBudgetExceededError("budget used")
+
+    executor = make_executor(FailingLLM())
+    executor.ctx.memory_budget = PromptMemoryBudget(input_tokens=4_000)
+    executor.ctx.notebook.apply(
+        "search_knowledge_messages",
+        {"data": [{"id": "m1", "message": "some evidence"}]},
+    )
+
+    event = await executor._fallback()
+
+    assert event["event"] == "response"
+    assert event["data"]["content"] == "I found information but couldn't summarize it."
+
+
+@pytest.mark.no_network
+async def test_community_run_does_not_write_the_personal_brain(monkeypatch):
+    stores = []
+
+    class Store:
+        def __init__(self, *_args, **_kwargs):
+            stores.append(True)
+
+    monkeypatch.setattr("core.agent.executor.BrainStore", Store)
+    executor = AgentExecutor.__new__(AgentExecutor)
+    executor.tools = SimpleNamespace(postgres=object())
+    executor.ctx = SimpleNamespace(
+        user_name="ada", project_id="__aac__", user_message_id=None,
+        is_community=True,
+        agent=SimpleNamespace(config=SimpleNamespace(id="agent-1")),
+    )
+
+    await executor._record_brain_outcome()
+
+    assert stores == []
+
+
+@pytest.mark.no_network
+async def test_tool_stream_is_closed_when_the_run_stops_mid_tool(monkeypatch):
+    closed = []
+
+    async def fake_stream(_calls):
+        try:
+            yield {"event": "command_output", "data": {}}
+            await asyncio.sleep(60)
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr("core.agent.executor.stream_tool_calls", fake_stream)
+    executor = make_executor(StreamingLLM())
+    stream = executor._execute_tools_sequential(
+        [_ToolCall("search_knowledge_messages", {"query": "q"}, call_id="c1")], []
+    )
+    assert (await anext(stream))["event"] == "tool_start"
+    assert (await anext(stream))["event"] == "command_output"
+    await stream.aclose()
+
+    assert closed == [True]

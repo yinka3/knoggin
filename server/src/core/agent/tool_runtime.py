@@ -237,6 +237,22 @@ async def execute_tool(tools: Tools, name: str, args: Dict) -> Dict:
                 result=result,
             )
         return {"data": result}
+    except (ValueError, PermissionError) as exc:
+        # These are raised by tools to tell the model what to change (a
+        # blocked path, a bad line range), so the model gets the message and
+        # the call does not count toward ending the run.
+        if audit_id:
+            await _safe_finish_tool_audit(
+                tools,
+                audit_id,
+                status="rejected",
+                error="Tool execution was rejected.",
+            )
+        if isinstance(exc, WorkspaceConflictError):
+            raise
+        raise ToolExecutionError(
+            name, str(exc), details={"nonfatal": True}
+        ) from exc
     except (ToolExecutionError, WorkspaceConflictError):
         if audit_id:
             await _safe_finish_tool_audit(

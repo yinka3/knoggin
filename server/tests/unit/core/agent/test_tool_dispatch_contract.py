@@ -638,3 +638,38 @@ async def test_execute_tool_rejects_misspelled_argument_names():
     assert "unknown argument name" in failure.value.message
     assert "limit" in failure.value.message
     assert "limt" not in failure.value.message
+
+
+@pytest.mark.no_network
+@pytest.mark.parametrize("raised", [ValueError, PermissionError])
+async def test_execute_tool_passes_expected_tool_errors_to_the_model(
+    monkeypatch, raised
+):
+    class Tools(DispatchTools):
+        async def guarded(self):
+            raise raised("This file may hold keys; ask the user first.")
+
+    monkeypatch.setattr(
+        "core.agent.tool_runtime.get_tool_definition",
+        lambda name: (
+            SimpleNamespace(
+                name="guarded",
+                executor_protocol=False,
+                schema={
+                    "function": {
+                        "capability": "read",
+                        "parameters": {"type": "object"},
+                    }
+                },
+                capability="read",
+            )
+            if name == "guarded_tool"
+            else None
+        ),
+    )
+
+    with pytest.raises(ToolExecutionError) as exc:
+        await execute_tool(Tools(), "guarded_tool", {})
+
+    assert "This file may hold keys" in exc.value.message
+    assert exc.value.details["nonfatal"] is True

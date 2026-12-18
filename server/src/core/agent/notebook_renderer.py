@@ -154,6 +154,7 @@ class _ReferenceLocalizer:
         snapshot: dict[str, Any],
         *,
         local_uuid_references: Mapping[str, str] | None = None,
+        handle_prefix: str = "",
     ) -> None:
         self._handles: dict[str, str] = {}
         self._episode_short_handles = {
@@ -166,7 +167,7 @@ class _ReferenceLocalizer:
         episode_handles = self._episode_handles(snapshot, local_uuid_references)
         self._episode_short_handles.update(episode_handles)
         for section, records in self._record_sections(snapshot):
-            prefix = _REFERENCE_PREFIXES[section]
+            prefix = handle_prefix + _REFERENCE_PREFIXES[section]
             for reference in records:
                 if section == "episodes":
                     episode_id = reference.removeprefix("episode:")
@@ -177,11 +178,15 @@ class _ReferenceLocalizer:
 
         for reference in snapshot.get("entity_pages", {}):
             if reference not in self._handles:
-                self._handles[reference] = self._new_handle("E", counters)
+                self._handles[reference] = self._new_handle(
+                    handle_prefix + "E", counters
+                )
 
         for reference in snapshot.get("actions", {}):
             if reference not in self._handles:
-                self._handles[reference] = self._new_handle("A", counters)
+                self._handles[reference] = self._new_handle(
+                    handle_prefix + "A", counters
+                )
 
     @staticmethod
     def _record_sections(snapshot: dict[str, Any]):
@@ -719,11 +724,13 @@ def _render_context(
     notebook: RunNotebook,
     *,
     local_uuid_references: Mapping[str, str] | None = None,
+    handle_prefix: str = "",
 ) -> dict[str, Any]:
     snapshot = notebook.as_dict()
     localizer = _ReferenceLocalizer(
         snapshot,
         local_uuid_references=local_uuid_references,
+        handle_prefix=handle_prefix,
     )
     knowledge = snapshot["knowledge"]
     evidence = snapshot["evidence"]
@@ -828,6 +835,7 @@ def render_notebook(
     show_previous: bool | None = None,
     template: str = NOTEBOOK_TEMPLATE,
     environment_factory: Callable[[], Environment] = notebook_environment,
+    handle_prefix: str = "",
 ) -> str:
     """Render a bounded model-facing notebook view without changing state."""
 
@@ -840,6 +848,7 @@ def render_notebook(
             **_render_context(
                 notebook,
                 local_uuid_references=local_uuid_references,
+                handle_prefix=handle_prefix,
             )
         )
         .strip()
@@ -855,6 +864,10 @@ def render_notebook(
         show_previous=False,
         template=template,
         environment_factory=environment_factory,
+        # The previous page numbers its handles from 1 again. The prefix keeps
+        # them from matching current-page handles; a prefixed handle names
+        # nothing in the current notebook, so it cannot be cited by mistake.
+        handle_prefix="old_",
     )
     return f"PREVIOUS NOTEBOOK PAGE\n{previous}\n\nCURRENT NOTEBOOK PAGE\n{current}"
 

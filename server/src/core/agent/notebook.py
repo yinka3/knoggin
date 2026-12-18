@@ -958,7 +958,7 @@ class RunNotebook:
                     active_references=carried, recent_contributions=0
                 )
             except ValueError:
-                break
+                continue
             retried = rolled._apply_unchecked(tool_name, result)
             if retried.references and rolled._fits_capacity():
                 applied = NotebookApplyResult(
