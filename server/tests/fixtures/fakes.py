@@ -1041,6 +1041,10 @@ class FakeSession:
         self.project_id = project_id
         self.shutdown_count = 0
         self.document_service = None
+        self.idle = True
+
+    def is_idle(self):
+        return self.idle
 
     async def shutdown(self):
         self.shutdown_count += 1

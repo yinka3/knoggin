@@ -262,10 +262,20 @@ async def test_final_lease_release_retains_runtime_when_shutdown_fails():
     assert manager.active_projects == {"project-1": state}
     assert manager._project_leases == {"project-1": {"session-1"}}
 
+    async def active_project(_project_id):
+        return {"status": "active"}
+
+    # Its scheduler and indexer may be stopped: no new chat may use it.
+    manager.get_project = active_project
+    with pytest.raises(RuntimeError, match="failed shutdown"):
+        await manager.acquire_project_for_session("project-1", "session-2")
+    assert manager._project_leases == {"project-1": {"session-1"}}
+
     await manager.release_project_for_session("project-1", "session-1")
 
     assert manager.active_projects == {}
     assert manager._project_leases == {}
+    assert manager._failed_shutdowns == set()
 
 
 @pytest.mark.runtime

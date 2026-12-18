@@ -408,3 +408,47 @@ async def test_history_is_postgres_only(session_manager):
     manager, _, _, _ = session_manager
 
     assert await manager.get_session_history_readonly("session-1") == []
+
+
+@pytest.mark.runtime
+@pytest.mark.no_network
+async def test_idle_chats_of_a_project_unload_so_it_can_be_archived(session_manager):
+    manager, _, projects, _ = session_manager
+    idle = await manager.create_session(project_id="project-1")
+    busy = await manager.create_session(project_id="project-1")
+    other = await manager.create_session(project_id="project-2")
+    other.project_id = "project-2"  # the fake factory puts every chat in project-1
+    busy.idle = False
+
+    assert await manager.unload_idle_sessions("project-1") == 1
+
+    assert set(manager._active_sessions) == {busy.session_id, other.session_id}
+    assert idle.shutdown_count == 1
+    assert ("project-1", idle.session_id) in projects.release_calls
+
+
+@pytest.mark.runtime
+@pytest.mark.no_network
+async def test_a_new_chat_first_finishes_a_failed_unload_in_its_project(session_manager):
+    manager, _, projects, _ = session_manager
+    stuck = await manager.create_session(project_id="project-1")
+    attempts = 0
+
+    async def shutdown():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("cleanup failed")
+
+    stuck.shutdown = shutdown
+    with pytest.raises(RuntimeError):
+        await manager.deactivate_runtime_session(stuck.session_id)
+    assert projects.release_calls == []
+
+    fresh = await manager.create_session(project_id="project-1")
+
+    # The half-stopped runtime was released before the new chat took a lease.
+    assert attempts == 2
+    assert projects.release_calls == [("project-1", stuck.session_id)]
+    assert projects.acquire_calls[-1] == ("project-1", fresh.session_id)
+    assert set(manager._active_sessions) == {fresh.session_id}

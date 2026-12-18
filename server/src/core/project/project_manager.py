@@ -123,6 +123,9 @@ class ProjectManager:
         )
         self.active_projects: Dict[str, ProjectRuntime] = {}
         self._project_leases: Dict[str, set[str]] = {}
+        # Projects whose last release failed part-way: their runtime may have
+        # stopped its scheduler and indexer, so no new chat may use it.
+        self._failed_shutdowns: set[str] = set()
         self._project_shutdown_tasks: Dict[str, asyncio.Task[None]] = {}
         self.maintenance_service = ProjectMaintenanceService(
             resources=resources,
@@ -1174,6 +1177,16 @@ class ProjectManager:
 
     async def delete_project(self, project_id: str) -> Optional[dict]:
         """Hard delete one project and retry any pending owned-file cleanup."""
+        result = await self._delete_project_locked(project_id)
+        if result is not None:
+            # Removing the sandbox waits for the container lock every
+            # project's commands share, which a long command holds for up to
+            # 15 minutes. The project row is already gone, so do it without
+            # the maintenance lock instead of blocking every project's chats.
+            await self._remove_project_sandbox(project_id)
+        return result
+
+    async def _delete_project_locked(self, project_id: str) -> Optional[dict]:
         async with self.maintenance_service.lock:
             meta = await self.get_project(project_id)
             if not meta:
@@ -1183,7 +1196,6 @@ class ProjectManager:
                 ):
                     return None
                 file_cleanup_status = await self._finish_project_file_cleanup(project_id)
-                await self._remove_project_sandbox(project_id)
                 return {
                     "id": project_id,
                     "status": ProjectStatus.DELETED.value,
@@ -1214,8 +1226,6 @@ class ProjectManager:
                 file_cleanup_status = await self._finish_project_file_cleanup(
                     project_id, lease=lease
                 )
-
-            await self._remove_project_sandbox(project_id)
 
             logger.info(
                 "Hard deleted project {} database state: {}; file cleanup: {}; "
@@ -1276,6 +1286,12 @@ class ProjectManager:
             )
 
         project_state = self.active_projects.get(project_id)
+        if project_state is not None and project_id in self._failed_shutdowns:
+            if not leases:
+                self._project_leases.pop(project_id, None)
+            raise RuntimeError(
+                f"Project '{project_id}' is finishing a failed shutdown; try again"
+            )
         if project_state is None:
             logger.info(f"Bootstrapping ProjectRuntime for project_id: {project_id}")
             try:
@@ -1334,6 +1350,10 @@ class ProjectManager:
             completed = True
         finally:
             async with self.maintenance_service.lock:
+                if completed:
+                    self._failed_shutdowns.discard(project_id)
+                else:
+                    self._failed_shutdowns.add(project_id)
                 if completed:
                     if self.active_projects.get(project_id) is state:
                         self.active_projects.pop(project_id, None)

@@ -208,3 +208,51 @@ def test_a_sandbox_profile_can_be_set_and_cleared(monkeypatch, tmp_path):
                 ]
 
     asyncio.run(exercise())
+
+
+
+def test_lifecycle_changes_unload_idle_chats_first_and_busy_ones_block(monkeypatch, tmp_path):
+    events = []
+
+    class Projects:
+        async def get_project(self, project_id):
+            return {"id": project_id, "name": "P", "status": "active", "workspaces": {}}
+
+        async def update_project(self, project_id, **changes):
+            events.append(("update", changes))
+            raise WorkspaceConflictError("a chat is running")
+
+        async def archive_project(self, project_id):
+            events.append(("archive", project_id))
+            return {"id": project_id, "name": "P", "status": "archived", "workspaces": {}}
+
+    async def unload_idle_sessions(project_id):
+        events.append(("unload", project_id))
+        return 1
+
+    async def start(**_kwargs):
+        async def shutdown():
+            pass
+        return SimpleNamespace(
+            projects=Projects(), shutdown=shutdown,
+            sessions=SimpleNamespace(unload_idle_sessions=unload_idle_sessions),
+        )
+
+    monkeypatch.setattr("app.ApplicationRuntime.start", start)
+    app = create_app(user_name="ada", config_dir=tmp_path)
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                archived = await client.post("/v1/projects/p1/archive")
+                assert archived.status_code == 200
+                busy = await client.patch("/v1/projects/p1", json={"allowed_projects": []})
+                assert busy.status_code == 409 and busy.json()["error"]["code"] == "project_busy"
+                assert events == [
+                    ("unload", "p1"), ("archive", "p1"),
+                    ("unload", "p1"), ("update", {"allowed_projects": []}),
+                ]
+
+    asyncio.run(exercise())

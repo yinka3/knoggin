@@ -87,14 +87,21 @@ async def update_project(request):
         return _error("invalid_project", "Invalid project", 422)
     if not body.model_fields_set:
         return _error("invalid_project", "Invalid project", 422)
+    runtime = request.app.state.runtime
     try:
         changes = body.model_dump(exclude_unset=True)
         if "sandbox_profile" in changes and changes["sandbox_profile"] is None:
             del changes["sandbox_profile"]
             changes["clear_sandbox_profile"] = True
-        row = await request.app.state.runtime.projects.update_project(project_id, **changes)
+        if "allowed_projects" in changes:
+            await runtime.sessions.unload_idle_sessions(project_id)
+        row = await runtime.projects.update_project(project_id, **changes)
+    except WorkspaceConflictError:  # a ValueError, so it is caught first
+        return _error("project_busy", "Project has active sessions", 409)
     except ValueError:
         return _error("invalid_project", "Invalid project", 422)
+    if row is None:  # deleted meanwhile
+        return _error("project_not_found", "Project not found", 404)
     return JSONResponse(_public(row))
 
 
@@ -111,10 +118,14 @@ async def archive_project(request):
     project_id = request.path_params["project_id"]
     if error := await _editable(request, project_id):
         return error
+    runtime = request.app.state.runtime
     try:
-        row = await request.app.state.runtime.projects.archive_project(project_id)
+        await runtime.sessions.unload_idle_sessions(project_id)
+        row = await runtime.projects.archive_project(project_id)
     except WorkspaceConflictError:
         return _error("project_busy", "Project has active sessions", 409)
+    if row is None:  # deleted meanwhile
+        return _error("project_not_found", "Project not found", 404)
     return JSONResponse(_public(row))
 
 
@@ -135,8 +146,10 @@ async def reactivate_project(request):
 async def delete_project(request):
     project_id = request.path_params["project_id"]
     # The owner also retries pending file cleanup for an already-deleted row.
+    runtime = request.app.state.runtime
     try:
-        row = await request.app.state.runtime.projects.delete_project(project_id)
+        await runtime.sessions.unload_idle_sessions(project_id)
+        row = await runtime.projects.delete_project(project_id)
     except WorkspaceConflictError:
         return _error("project_busy", "Project has active sessions", 409)
     if row is None:

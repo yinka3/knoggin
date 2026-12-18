@@ -274,6 +274,19 @@ class SessionRuntime:
             "steers": deepcopy(self._active_steers),
         }
 
+    def is_idle(self) -> bool:
+        """No run is admitted or running and no later turn waits to start.
+
+        Unloading an idle runtime loses nothing: its state is durable.
+        """
+
+        return (
+            not self._agent_run_reserved
+            and not self._follow_up_queue
+            and not self._follow_up_starting
+            and (self._follow_up_task is None or self._follow_up_task.done())
+        )
+
     async def queue_follow_up(self, run_id: str, query: str, *, annotations: list[dict] | None = None) -> dict[str, Any] | None:
         """Accept one later user turn for this live session's active run."""
 
@@ -633,8 +646,11 @@ class SessionRuntime:
                     prompt_memory_budget=budget,
                 )
                 self._conversation_tokens = budget.conversation_tokens
-            except BaseException:
-                await self._release_agent_run(None)
+            except BaseException as exc:
+                await self._release_agent_run(
+                    None,
+                    outcome="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                )
                 raise
 
         acceptance_task = asyncio.create_task(
@@ -659,7 +675,7 @@ class SessionRuntime:
                 await self._release_agent_run(None)
             raise
         except Exception:
-            await self._release_agent_run(None)
+            await self._release_agent_run(None, outcome="failed")
             raise
 
         if not created:
@@ -680,7 +696,7 @@ class SessionRuntime:
                     raise RequestInterruptedError()
                 return self._replay_terminal_exchange(exchange)
             finally:
-                await self._release_agent_run(None)
+                await self._release_agent_run(None, outcome=None)
 
         stream = _AdmittedAgentStream(
             self,
@@ -739,7 +755,7 @@ class SessionRuntime:
         captured_readable_project_ids = list(run_settings.readable_project_ids)
         task = asyncio.current_task()
         if task is None:
-            await self._release_agent_run(None)
+            await self._release_agent_run(None, outcome="failed")
             raise RuntimeError("Agent stream must run in an asyncio task")
 
         async with self._agent_run_lock:
@@ -933,7 +949,12 @@ class SessionRuntime:
         except asyncio.CancelledError:
             return await settle_owned_task(task), True
 
-    async def _release_agent_run(self, task: Optional[asyncio.Task]) -> None:
+    async def _release_agent_run(
+        self, task: Optional[asyncio.Task], *, outcome: str | None = "cancelled",
+    ) -> None:
+        """Free the run slot. `outcome` is what an unfinished run is recorded
+        as; None records nothing, for an admission that never became a run
+        (a replayed duplicate request) so the real last run stays listed."""
         async with self._agent_run_lock:
             if task is not None and self._active_agent_task is not task:
                 return
@@ -953,9 +974,10 @@ class SessionRuntime:
                             steer["state"] = "undelivered"
                     except Exception:
                         logger.exception("Failed to record undelivered steer for {}", self.session_id)
-                if self._active_run_state in {"admitting", "accepted", "running"}:
-                    self._active_run_state = "cancelled"
-                self._last_run_status = self._run_status_unlocked()
+                if outcome is not None:
+                    if self._active_run_state in {"admitting", "accepted", "running"}:
+                        self._active_run_state = outcome
+                    self._last_run_status = self._run_status_unlocked()
             self._agent_run_reserved = False
             self._run_idle.set()
             self._active_run_id = None

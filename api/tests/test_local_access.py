@@ -21,7 +21,13 @@ def test_other_sites_and_rebound_hosts_cannot_drive_the_api(monkeypatch, tmp_pat
     async def start(**_kwargs):
         async def shutdown():
             pass
-        return SimpleNamespace(projects=Projects(), shutdown=shutdown)
+        async def unload_idle_sessions(project_id):
+            return 0
+
+        return SimpleNamespace(
+            projects=Projects(), shutdown=shutdown,
+            sessions=SimpleNamespace(unload_idle_sessions=unload_idle_sessions),
+        )
 
     monkeypatch.setattr("app.ApplicationRuntime.start", start)
     app = create_app(user_name="ada", config_dir=tmp_path)

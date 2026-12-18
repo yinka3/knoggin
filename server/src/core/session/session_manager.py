@@ -88,6 +88,25 @@ class SessionManager:
 
         return self._active_sessions.get(session_id)
 
+    async def unload_idle_sessions(self, project_id: str) -> int:
+        """Unload this project's loaded chats that have nothing running.
+
+        A loaded chat holds a lease on its project, and archiving, deleting
+        or changing a project's readable scope refuses while any lease is
+        held. Chats otherwise stay loaded until restart, so those actions
+        unload the idle ones first; a chat with a run in progress still
+        blocks them. Returns how many were unloaded.
+        """
+
+        async with self._lifecycle_lock:
+            idle = [
+                session_id for session_id, runtime in self._active_sessions.items()
+                if runtime.project_id == project_id and runtime.is_idle()
+            ]
+            for session_id in idle:
+                await self._deactivate_runtime_session_locked(session_id)
+        return len(idle)
+
     def active_runtime_count(self) -> int:
         """Return the number of loaded session runtimes."""
 
@@ -222,6 +241,7 @@ class SessionManager:
         context = None
         project_leased = False
         persisted = False
+        await self._finish_pending_unloads(project_id)
 
         try:
             tools_json = (
@@ -347,6 +367,7 @@ class SessionManager:
 
         context = None
         project_leased = False
+        await self._finish_pending_unloads(project_id)
         try:
             project_state = await self.project_manager.acquire_project_for_session(
                 project_id,
@@ -394,6 +415,21 @@ class SessionManager:
                         "Session resume cleanup remains pending for {}", session_id
                     )
             raise
+
+    async def _finish_pending_unloads(self, project_id: str) -> None:
+        """Retry this project's chats whose unload failed part-way.
+
+        Their project runtime may be half shut down (scheduler and indexer
+        stopped). Finishing the unload discards it, so the next chat gets a
+        fresh runtime; if it still fails, the project manager refuses the
+        old runtime instead of handing it out.
+        """
+
+        for session_id in [
+            session_id for session_id in self._closing_sessions
+            if getattr(self._active_sessions.get(session_id), "project_id", None) == project_id
+        ]:
+            await self._deactivate_runtime_session_locked(session_id)
 
     async def deactivate_runtime_session(self, session_id: str) -> bool:
         """Unload a live session while retaining its durable session record."""
