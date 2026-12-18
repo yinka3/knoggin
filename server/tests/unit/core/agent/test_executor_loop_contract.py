@@ -1712,6 +1712,45 @@ async def test_executor_reserves_one_synthesis_attempt_after_normal_budget(
 
 
 @pytest.mark.no_network
+@pytest.mark.parametrize(
+    "code", ["llm_budget_exhausted", "prompt_budget_exceeded", "provider_context_limit"],
+)
+async def test_synthesis_out_of_budget_keeps_the_submitted_answer(monkeypatch, code):
+    llm = ScriptedLLM(
+        [
+            [
+                tool_call_event(
+                    "search_knowledge_messages", '{"query": "profile", "limit": 3}', "search-1",
+                ),
+                completed_event(),
+            ],
+            [
+                tool_call_event("submit_answer", '{"content": "Draft answer."}', "submit-draft"),
+                completed_event(),
+            ],
+            [
+                {"event": "step_error", "data": {
+                    "kind": "provider", "message": "out of budget", "code": code,
+                    "retryable": False,
+                }},
+            ],
+        ]
+    )
+    run = make_run(limits=AgentRunLimits(max_attempts=2, max_calls=2))
+    executor = AgentExecutor(run, llm, SimpleNamespace(document_service=None))
+
+    async def evidence_result(*_args):
+        return {"data": [{"id": "message-1", "message": "Profile changed", "score": 0.9}]}
+
+    monkeypatch.setattr("core.agent.executor.execute_tool", evidence_result)
+
+    events = [event async for event in executor._execute_run()]
+
+    assert "CURRENT EXECUTION PHASE: SYNTHESIZE" in llm.calls[-1]["user"]
+    assert events[-1]["data"]["content"] == "Draft answer."
+
+
+@pytest.mark.no_network
 async def test_executor_replans_after_mixed_terminal_batch_without_dispatch(
     monkeypatch,
 ):

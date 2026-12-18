@@ -161,6 +161,7 @@ class _ReferenceLocalizer:
             for handle, actual_id in (local_uuid_references or {}).items()
             if isinstance(handle, str) and handle.startswith("ep_")
         }
+        self._document_handles = self._document_handle_map(snapshot, local_uuid_references)
         counters: dict[str, int] = {}
         episode_handles = self._episode_handles(snapshot, local_uuid_references)
         self._episode_short_handles.update(episode_handles)
@@ -229,6 +230,31 @@ class _ReferenceLocalizer:
             episode_id: known_handles.get(episode_id, fallback[episode_id])
             for episode_id in episode_ids
         }
+
+    @staticmethod
+    def _document_handle_map(
+        snapshot: dict[str, Any],
+        local_uuid_references: Mapping[str, str] | None,
+    ) -> dict[str, str]:
+        """The doc_ handle read_project_document accepts for each document.
+
+        The notebook keeps document UUIDs; the model only ever sees and
+        passes back handles. A handle the run has not issued yet is added to
+        the run's lookup, so the agent can read any document it is shown.
+        """
+
+        document_ids = [
+            str(record["document_id"])
+            for record in snapshot.get("evidence", {}).get("documents", {}).values()
+            if isinstance(record, dict) and record.get("document_id")
+        ]
+        lookup = local_uuid_references if isinstance(local_uuid_references, dict) else {}
+        return register_short_uuid_references(document_ids, "doc", lookup)
+
+    def document_handle(self, document_id: object) -> str:
+        if document_id is None:
+            return ""
+        return self._document_handles.get(str(document_id), "")
 
     @staticmethod
     def _new_handle(prefix: str, counters: dict[str, int]) -> str:
@@ -368,13 +394,6 @@ def _result_locator(item: Mapping[str, Any]) -> str:
     if type(page_number) is int:
         return f"page {page_number}"
     return ""
-
-
-def _document_handle(item: Mapping[str, Any]) -> str:
-    """Expose only the model-safe document handle accepted by read tools."""
-
-    document_id = item.get("document_id")
-    return document_id if isinstance(document_id, str) and document_id.startswith("doc_") else ""
 
 
 def _start_line(item: Mapping[str, Any]) -> int | None:
@@ -669,7 +688,7 @@ def _record_list(
                 item.get("document_name") or item.get("original_name") or ""
             )
             if section == "documents":
-                item["handle"] = _document_handle(item)
+                item["handle"] = localizer.document_handle(item.get("document_id"))
                 item["locator"] = _result_locator(item)
                 item["continuation"] = _source_continuation(
                     item,

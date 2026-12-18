@@ -372,6 +372,16 @@ class AgentExecutor:
                         "llm_budget_exhausted", "prompt_budget_exceeded",
                         "provider_context_limit",
                     }:
+                        if is_final_synthesis and synthesis_draft is not None:
+                            # Synthesis only polishes an answer already
+                            # submitted; running out of budget or context for
+                            # it must not throw that answer away.
+                            logger.info(
+                                "AgentExecutor: synthesis hit {}; keeping the submitted answer.",
+                                data["code"],
+                            )
+                            yield await self._final_response(*synthesis_draft)
+                            return
                         yield self._terminal_error(
                             code=data["code"],
                             retryable=False,

@@ -175,7 +175,7 @@ def build_user_message(
             elif not data:
                 msg += _empty_retrieval_guidance(tool, _enabled_tools(ctx))
             else:
-                msg += f"- `{tool}`: {json.dumps(data, indent=2, default=str)}\n"
+                msg += f"- `{tool}`: {_bounded_result_text(data)}\n"
 
     if ctx.has_any():
         msg += "\n**Accumulated context:**\n"
@@ -313,6 +313,22 @@ def _episode_result_feedback(count: int, data: Dict, model_result: Dict) -> str:
     if data.get("has_more") and data.get("next_offset") is not None:
         text += f" More match: repeat this search with offset={data['next_offset']}."
     return text + " (See accumulated notebook below)"
+
+
+# The last result is part of the prompt that cannot be trimmed later, so a
+# large file read or command output could end the run on a small model.
+LAST_RESULT_CHARS = 8_000
+
+
+def _bounded_result_text(data) -> str:
+    text = json.dumps(data, indent=2, default=str)
+    if len(text) <= LAST_RESULT_CHARS:
+        return text
+    return (
+        text[:LAST_RESULT_CHARS]
+        + f"\n... [{len(text) - LAST_RESULT_CHARS} more characters not shown; "
+        "request a narrower range or fewer items to see them]"
+    )
 
 
 def build_evidence_context(evidence: AgentRun) -> str:

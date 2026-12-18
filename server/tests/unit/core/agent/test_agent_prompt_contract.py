@@ -264,3 +264,13 @@ def test_prompt_parts_keep_changing_text_out_of_the_stable_start():
         agent_brain="Brain text.",
     )
     assert other[:2] == (stable, project)
+
+
+def test_a_large_last_result_is_cut_with_a_hint_to_read_less():
+    from core.agent.prompt_context import LAST_RESULT_CHARS, _bounded_result_text
+
+    small = {"stdout": "ok"}
+    assert _bounded_result_text(small) == '{\n  "stdout": "ok"\n}'
+    text = _bounded_result_text({"stdout": "x" * (LAST_RESULT_CHARS * 2)})
+    assert len(text) < LAST_RESULT_CHARS + 200
+    assert text.endswith("request a narrower range or fewer items to see them]")

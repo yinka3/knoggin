@@ -198,7 +198,7 @@ def test_notebook_renderer_keeps_long_text_evidence_and_source_continuations():
         {
             "data": [
                 {
-                    "document_id": "doc_abc123",
+                    "document_id": "abc12345-6789-4abc-8def-0123456789ab",
                     "document_name": "decision.md",
                     "content": f"{leading_context}DOCUMENT_DECISION_IS_CANCELLED",
                     "locator": {
@@ -231,13 +231,16 @@ def test_notebook_renderer_keeps_long_text_evidence_and_source_continuations():
         },
     )
 
-    rendered = render_notebook(notebook)
+    lookup = {}
+    rendered = render_notebook(notebook, local_uuid_references=lookup)
 
     assert "MESSAGE_DECISION_IS_CANCELLED" in rendered
     assert "DOCUMENT_DECISION_IS_CANCELLED" in rendered
     assert "WEB_DECISION_IS_CANCELLED" in rendered
     assert "decision.md:" in rendered
-    assert "[document: doc_abc123]" in rendered
+    # The notebook keeps the UUID; the agent sees a handle it can pass back.
+    assert "[document: doc_abc123]" in rendered and "abc12345-6789-4abc-8def-0123456789ab" not in rendered
+    assert lookup == {"doc_abc123": "abc12345-6789-4abc-8def-0123456789ab"}
     assert "[lines 20-40]" in rendered
     assert (
         "continuation: more source text is available from line 41; reread a "
@@ -256,7 +259,7 @@ def test_notebook_renderer_marks_a_clipped_read_passage_for_follow_up():
         {
             "data": [
                 {
-                    "document_id": "doc_abc123",
+                    "document_id": "abc12345-6789-4abc-8def-0123456789ab",
                     "document_name": "long-decision.md",
                     "content": ("leading evidence " * 900) + "TAIL_IS_NOT_RENDERED",
                     "locator": {
