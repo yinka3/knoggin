@@ -160,10 +160,15 @@ class MaintenanceReviewWriter:
                 updated_at = now()
             RETURNING review_id, user_name, scope, project_id, kind, dedupe_key,
                       evidence_refs, evidence_snapshot, reasoning, proposed_plan,
-                      expected_state, status, created_at, resolved_at
+                      expected_state, status, created_at, resolved_at,
+                      (xmax = 0) AS was_inserted
         """
         async with self._cursor_context(cur) as active_cur:
             row = await self._fetchone(active_cur, query, params)
+            was_inserted = False
+            if row is not None:
+                row = dict(row)
+                was_inserted = bool(row.pop("was_inserted"))
             if row is None:
                 row = await self._fetchone(
                     active_cur,
@@ -209,13 +214,14 @@ class MaintenanceReviewWriter:
                         ),
                     ),
                 )
-            if hydrated.status == "open":
+            # Reaffirming an unchanged review adds no event row.
+            if hydrated.status == "open" and was_inserted:
                 await self._event(
                     active_cur,
                     review_id=hydrated.review_id,
                     status="open",
                     actor=user_name,
-                    reason="review created or reaffirmed",
+                    reason="review created",
                 )
             return hydrated
 

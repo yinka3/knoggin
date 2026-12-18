@@ -25,6 +25,9 @@ from core.knowledge.maintenance.maintenance_reviews import (
 )
 from infrastructure.postgres_client import PostgresClient
 
+_CANDIDATE_PAGE_SIZE = 100
+_MAX_CANDIDATE_PAGES = 10
+
 
 class EntityMaintenanceService:
     """Repair user-global identity without requiring a project runtime.
@@ -66,16 +69,42 @@ class EntityMaintenanceService:
         *,
         user_name: str | None = None,
         limit: int = 100,
+        offset: int = 0,
+        skip_handled: bool = False,
     ) -> list[dict[str, Any]]:
-        """Find deterministic global duplicate signals, without choosing a survivor."""
+        """Find deterministic global duplicate signals, without choosing a survivor.
+
+        `skip_handled` leaves out pairs with an open or dismissed merge review
+        or a dismissed check, so they do not use up the limit.
+        """
 
         actor = user_name or self.user_name
         if not actor or not actor.strip():
             raise ValueError("user_name is required for global maintenance")
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
-        rows = await self.postgres.fetch_all(
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        handled_filter = ""
+        handled_params: tuple[Any, ...] = ()
+        if skip_handled:
+            handled_filter = """
+            WHERE NOT EXISTS (
+                SELECT 1 FROM public.maintenance_reviews review
+                WHERE review.user_name = %s AND review.kind = 'entity_merge'
+                  AND review.status IN ('open', 'dismissed')
+                  AND review.dedupe_key IN (
+                      p.entity_a_id || ':' || p.entity_b_id,
+                      p.entity_b_id || ':' || p.entity_a_id))
+              AND NOT EXISTS (
+                SELECT 1 FROM public.entity_duplicate_checks dismissed
+                WHERE dismissed.user_name = %s AND dismissed.verdict = 'dismissed'
+                  AND dismissed.entity_a_id = p.entity_a_id
+                  AND dismissed.entity_b_id = p.entity_b_id)
             """
+            handled_params = (actor.strip(), actor.strip())
+        rows = await self.postgres.fetch_all(
+            f"""
             WITH active AS (
                 SELECT e.entity_id, e.canonical_name,
                        lower(regexp_replace(btrim(e.canonical_name), '\\s+', ' ', 'g')) AS normalized_name
@@ -95,27 +124,30 @@ class EntityMaintenanceService:
                    OR EXISTS (
                        SELECT 1 FROM public.entity_aliases alias
                        WHERE alias.entity_id = a.entity_id
-                         AND lower(alias.alias) = b.normalized_name
+                         AND lower(regexp_replace(btrim(alias.alias), '\\s+', ' ', 'g'))
+                             = b.normalized_name
                    )
                    OR EXISTS (
                        SELECT 1 FROM public.entity_aliases alias
                        WHERE alias.entity_id = b.entity_id
-                         AND lower(alias.alias) = a.normalized_name
+                         AND lower(regexp_replace(btrim(alias.alias), '\\s+', ' ', 'g'))
+                             = a.normalized_name
                    )
             )
             SELECT p.entity_a_id, p.entity_b_id, p.name_a, p.name_b, p.signal,
                    COALESCE(array_agg(DISTINCT context.project_id)
-                            FILTER (WHERE context.project_id IS NOT NULL), '{}') AS project_ids,
+                            FILTER (WHERE context.project_id IS NOT NULL), '{{}}') AS project_ids,
                    (SELECT count(DISTINCT ref.message_id) FROM public.message_entity_refs ref
                     WHERE ref.entity_id IN (p.entity_a_id, p.entity_b_id)) AS message_ref_count
             FROM pairs p
             LEFT JOIN public.project_entity_contexts context
               ON context.entity_id IN (p.entity_a_id, p.entity_b_id)
+            {handled_filter}
             GROUP BY p.entity_a_id, p.entity_b_id, p.name_a, p.name_b, p.signal
             ORDER BY message_ref_count DESC, p.entity_a_id, p.entity_b_id
-            LIMIT %s
+            LIMIT %s OFFSET %s
             """,
-            (actor.strip(), limit),
+            (actor.strip(), *handled_params, limit, offset),
         )
         return [
             {
@@ -238,19 +270,24 @@ class EntityMaintenanceService:
         user_name: str | None = None,
         survivor_entity_id: int,
         retired_entity_id: int,
+        preview: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Return bounded model advice without opening or applying a merge review."""
+        """Return bounded model advice without opening or applying a merge review.
+
+        Pass `preview` to reuse a preview the caller already built.
+        """
 
         if self.merge_advisor is None:
             raise RuntimeError("Entity merge advisor has no configured LLM")
         actor = user_name or self.user_name
         if actor != self.user_name:
             raise ValueError("merge advisor cannot cross its user scope")
-        preview = await self.preview_merge(
-            user_name=actor,
-            survivor_entity_id=survivor_entity_id,
-            retired_entity_id=retired_entity_id,
-        )
+        if preview is None:
+            preview = await self.preview_merge(
+                user_name=actor,
+                survivor_entity_id=survivor_entity_id,
+                retired_entity_id=retired_entity_id,
+            )
         advice = await self.merge_advisor.advise(preview)
         return {
             "candidate_entity_ids": [survivor_entity_id, retired_entity_id],
@@ -270,18 +307,23 @@ class EntityMaintenanceService:
         evidence_refs: Iterable[EvidencePointer | dict[str, Any] | int] = (),
         context_choices: Iterable[EntityContextMergeChoice | dict[str, Any]] = (),
         expected_state_hash: str | None = None,
+        preview: dict[str, Any] | None = None,
     ):
-        """Persist an explicit global merge review; no mutation occurs."""
+        """Persist an explicit global merge review; no mutation occurs.
+
+        Pass `preview` (built without context choices) to reuse it.
+        """
 
         actor = user_name or self.user_name
         if not actor:
             raise ValueError("user_name is required for global maintenance")
-        preview = await self.preview_merge(
-            user_name=actor,
-            survivor_entity_id=survivor_entity_id,
-            retired_entity_id=retired_entity_id,
-            context_choices=context_choices,
-        )
+        if preview is None:
+            preview = await self.preview_merge(
+                user_name=actor,
+                survivor_entity_id=survivor_entity_id,
+                retired_entity_id=retired_entity_id,
+                context_choices=context_choices,
+            )
         if (
             expected_state_hash is not None
             and preview["state_hash"] != expected_state_hash
@@ -351,10 +393,21 @@ class EntityMaintenanceService:
         result = {"checked": 0, "proposed": 0, "blocked": 0, "failed": 0}
         if self.merge_advisor is None:
             return {**result, "reason": "no merge model configured"}
-        candidates = await self.discover_duplicate_candidates(limit=100)
-        if not candidates:
+        # Pairs the user already settled are excluded in the query, and the
+        # rest are paged, so a full page of unchanged pairs cannot hide the
+        # lower-ranked ones.
+        pairs: list[tuple[int, int]] = []
+        for page in range(_MAX_CANDIDATE_PAGES):
+            candidates = await self.discover_duplicate_candidates(
+                limit=_CANDIDATE_PAGE_SIZE,
+                offset=page * _CANDIDATE_PAGE_SIZE,
+                skip_handled=True,
+            )
+            pairs.extend((c["entity_a_id"], c["entity_b_id"]) for c in candidates)
+            if len(candidates) < _CANDIDATE_PAGE_SIZE:
+                break
+        if not pairs:
             return result
-        pairs = [(c["entity_a_id"], c["entity_b_id"]) for c in candidates]
         reviewed = {
             row["dedupe_key"] for row in await self.postgres.fetch_all(
                 """SELECT dedupe_key FROM public.maintenance_reviews
@@ -389,7 +442,9 @@ class EntityMaintenanceService:
                 continue
             result["checked"] += 1
             try:
-                advice = await self.advise_merge(survivor_entity_id=a, retired_entity_id=b)
+                advice = await self.advise_merge(
+                    survivor_entity_id=a, retired_entity_id=b, preview=preview
+                )
             except Exception:
                 # Not recorded, so a provider outage does not hide the pair.
                 logger.exception("Duplicate check failed for entities {} and {}", a, b)
@@ -402,6 +457,8 @@ class EntityMaintenanceService:
                     await self.propose(
                         survivor_entity_id=survivor,
                         retired_entity_id=b if survivor == a else a,
+                        # The preview is symmetric in the pair, so it is reused.
+                        preview=preview if survivor == a else None,
                         reasoning=advice["reasoning"],
                         evidence_refs=[
                             *({"kind": "message", "identifier": str(message_id)}
@@ -416,6 +473,11 @@ class EntityMaintenanceService:
                     # model cannot make; the pair waits in the user's inbox.
                     verdict = "blocked"
                     result["blocked"] += 1
+                except Exception:
+                    # One bad pair must not stop the run; it is retried next time.
+                    logger.exception("Merge review failed for entities {} and {}", a, b)
+                    result["failed"] += 1
+                    continue
             await self._record_duplicate_check(a, b, preview["state_hash"], verdict, advice)
         return result
 
@@ -462,6 +524,8 @@ class EntityMaintenanceService:
             a, b, advice = int(row["entity_a_id"]), int(row["entity_b_id"]), row["advice"] or {}
             survivor = advice.get("preferred_survivor_id") or a
             names = {a: row["name_a"], b: row["name_b"]}
+            if survivor not in names:
+                continue
             items.append({
                 "survivor_entity_id": survivor, "survivor_name": names[survivor],
                 "retired_entity_id": b if survivor == a else a,

@@ -304,9 +304,12 @@ class DocumentWriter:
                 await cur.execute(
                     """
                     DELETE FROM public.document_chunks
-                    WHERE document_id = ANY(%s)
+                    WHERE document_id IN (
+                        SELECT document_id FROM public.project_documents
+                        WHERE project_id = %s AND document_id = ANY(%s)
+                    )
                     """,
-                    (affected_document_ids,),
+                    (self._project_id, affected_document_ids),
                 )
 
     async def apply_workspace_index_rule(

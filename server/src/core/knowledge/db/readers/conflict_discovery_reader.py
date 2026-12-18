@@ -96,6 +96,8 @@ class ConflictDiscoveryReader:
     ) -> list[dict[str, Any]]:
         """Return a bounded recent evidence slice touching the supplied endpoints."""
 
+        user_name = require_scope_value(user_name, "user_name", "get_direct_neighborhood")
+        project_id = require_scope_value(project_id, "project_id", "get_direct_neighborhood")
         if not entity_ids:
             return []
         if limit < 1:

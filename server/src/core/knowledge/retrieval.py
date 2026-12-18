@@ -769,9 +769,11 @@ class KnowledgeRetrieval:
 
         try:
             if len(results) > 1:
+                # Rerank at least k candidates, or a larger k would return
+                # fewer hits when reranking works than when it fails.
                 candidates = sorted(
                     results.items(), key=lambda item: item[1][0], reverse=True
-                )[:rerank_candidates]
+                )[: max(rerank_candidates, k)]
                 candidate_keys = [key for key, _ in candidates]
                 hydrated = await self._hydrate_evidence(
                     [
@@ -788,25 +790,34 @@ class KnowledgeRetrieval:
                     (item.get("session_id"), item["id"]): item.get("message", "")
                     for item in hydrated
                 }
-                scores = await self.embedding_service.rerank(
-                    query,
-                    [
-                        text_by_key.get((result_session_id, message_key), "")
-                        for result_session_id, message_key in candidate_keys
-                    ],
-                )
-                if len(scores) != len(candidate_keys):
-                    raise ValueError(
-                        "Message reranker returned an unexpected score count"
-                    )
-                return [
-                    (message_key, float(score), result_session_id)
-                    for (result_session_id, message_key), score in sorted(
-                        zip(candidate_keys, scores),
-                        key=lambda item: item[1],
-                        reverse=True,
-                    )[:k]
+                # A hit with no readable text would only take a top-k slot and
+                # then be dropped, so it never goes to the reranker.
+                candidate_keys = [
+                    key for key in candidate_keys if text_by_key.get(key)
                 ]
+                if len(candidate_keys) > 1:
+                    scores = await self.embedding_service.rerank(
+                        query, [text_by_key[key] for key in candidate_keys]
+                    )
+                    if len(scores) != len(candidate_keys):
+                        raise ValueError(
+                            "Message reranker returned an unexpected score count"
+                        )
+                    # Scale to 0..1 like the fused scores of the fallback path.
+                    low, high = min(scores), max(scores)
+                    span = high - low
+                    return [
+                        (
+                            message_key,
+                            (float(score) - low) / span if span > 0 else 1.0,
+                            result_session_id,
+                        )
+                        for (result_session_id, message_key), score in sorted(
+                            zip(candidate_keys, scores),
+                            key=lambda item: item[1],
+                            reverse=True,
+                        )[:k]
+                    ]
         except Exception as exc:
             logger.warning("Message rerank failed; using lexical scores: {}", exc)
 
@@ -1088,14 +1099,18 @@ class KnowledgeRetrieval:
             user_name=self.user_name, project_id=self.project_id,
             visible_project_ids=self.readable_project_ids,
         ) if episodes else {}
-        for episode in episodes or []:
-            sources_consulted = (
-                await self.knowledge_store.get_project_episode_source_refs(
+        # One lookup per episode, run together instead of one after another.
+        source_refs = await asyncio.gather(
+            *(
+                self.knowledge_store.get_project_episode_source_refs(
                     episode.episode_id,
                     user_name=self.user_name,
                     project_id=episode.project_id,
                 )
+                for episode in episodes or []
             )
+        )
+        for episode, sources_consulted in zip(episodes or [], source_refs):
             item = {
                 "episode_id": episode.episode_id,
                 "summary": episode.summary,

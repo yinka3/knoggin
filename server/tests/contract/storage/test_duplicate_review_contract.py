@@ -210,3 +210,118 @@ async def test_a_dismissed_pair_leaves_the_inbox_and_is_never_checked_again(real
     assert (await service.review_duplicates(max_pairs=10))["checked"] == 0
     assert llm.calls == 1
     assert await service.dismiss_duplicate(7, 8) is False
+
+
+async def _second_pair(pg):
+    await pg.execute(
+        "INSERT INTO public.entities (entity_id, user_name, canonical_name) "
+        "VALUES (4, 'ada', 'Rae'), (5, 'ada', 'Rae')"
+    )
+    await pg.execute(
+        """INSERT INTO public.project_entity_contexts
+               (project_id, entity_id, user_name, entity_type, topic)
+           VALUES ('project-1', 4, 'ada', 'Concept', 'General'),
+                  ('project-1', 5, 'ada', 'Concept', 'General')"""
+    )
+    await _mention(pg, 904, "Rae.", 4)
+    await _mention(pg, 905, "Rae.", 5)
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_an_alias_stored_with_extra_spaces_still_finds_its_duplicate(real_postgres_client):
+    pg = real_postgres_client
+    await _seed_duplicates(pg)
+    await pg.execute("UPDATE public.entity_aliases SET alias = 'Augusta   Ada  King'")
+
+    pairs = await EntityMaintenanceService(pg, "ada").discover_duplicate_candidates()
+
+    assert [(p["entity_a_id"], p["entity_b_id"]) for p in pairs] == [(2, 3)]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_one_preview_per_pair_and_one_failing_pair_does_not_stop_the_run(real_postgres_client):
+    pg = real_postgres_client
+    await _seed_duplicates(pg)
+    await _second_pair(pg)
+    service = EntityMaintenanceService(pg, "ada", llm=_confirmed_in_turn())
+    previews = []
+    real_preview = service.preview_merge
+    real_propose = service.propose
+
+    async def counting_preview(**kwargs):
+        previews.append((kwargs["survivor_entity_id"], kwargs["retired_entity_id"]))
+        return await real_preview(**kwargs)
+
+    async def propose(**kwargs):
+        if kwargs["survivor_entity_id"] in (2, 3):
+            raise RuntimeError("storage hiccup")
+        return await real_propose(**kwargs)
+
+    service.preview_merge = counting_preview
+    service.propose = propose
+
+    result = await service.review_duplicates(max_pairs=10)
+
+    assert result["failed"] == 1 and result["checked"] == 2
+    assert sorted(previews) == [(2, 3), (4, 5)]
+
+
+class _TurnLLM(MergeLLM):
+    def __init__(self, answers):
+        super().__init__(None)
+        self.answers = list(answers)
+
+    async def generate_structured(self, **_kwargs):
+        self.calls += 1
+        return self.answers.pop(0)
+
+
+def _confirmed_in_turn():
+    # Pairs are asked about in rank order: (2, 3), then (4, 5).
+    return _TurnLLM([
+        EntityMergeAdvice(verdict="merge", reasoning="Same.", evidence_message_ids=[901, 902]),
+        EntityMergeAdvice(verdict="merge", reasoning="Same.", evidence_message_ids=[904, 905]),
+    ])
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_handled_pairs_do_not_use_up_the_candidate_page(real_postgres_client, monkeypatch):
+    import core.knowledge.entity.maintenance_service as maintenance
+
+    pg = real_postgres_client
+    await _seed_duplicates(pg)
+    await _second_pair(pg)
+    # The stronger pair (2, 3) is already dismissed; (4, 5) ranks below it.
+    await _mention(pg, 906, "Ada Lovelace again.", 2)
+    await pg.execute(
+        "INSERT INTO public.entity_duplicate_checks "
+        "(user_name, entity_a_id, entity_b_id, state_hash, verdict, advice) "
+        "VALUES ('ada', 2, 3, 'x', 'dismissed', '{}'::jsonb)"
+    )
+    monkeypatch.setattr(maintenance, "_CANDIDATE_PAGE_SIZE", 1)
+    llm = MergeLLM(EntityMergeAdvice(verdict="keep_separate", reasoning="Different."))
+
+    result = await EntityMaintenanceService(pg, "ada", llm=llm).review_duplicates(max_pairs=1)
+
+    assert result["checked"] == 1 and llm.calls == 1
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_blocked_inbox_skips_a_row_whose_survivor_is_no_longer_in_the_pair(real_postgres_client):
+    pg = real_postgres_client
+    await _blocked_pair(pg)
+    service = EntityMaintenanceService(pg, "ada", llm=_confirmed())
+    await service.review_duplicates(max_pairs=10)
+    await pg.execute(
+        "UPDATE public.entity_duplicate_checks SET advice = jsonb_set(advice, '{preferred_survivor_id}', '99')"
+    )
+
+    assert await service.list_blocked_duplicates() == []

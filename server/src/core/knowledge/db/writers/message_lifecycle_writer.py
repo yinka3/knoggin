@@ -73,6 +73,9 @@ class MessageLifecycleWriter:
 
         if not values and not message_ids and not block_ids:
             return []
+        # An empty or tiny value would match nearly every message.
+        if any(len(value.strip()) < 3 for value in values):
+            raise ValueError("Forget values must be at least 3 characters")
         if not message_ids:
             raise ValueError("Forgetting requires a request message")
         async with self.client.transaction() as cur:

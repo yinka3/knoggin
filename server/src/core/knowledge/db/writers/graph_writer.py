@@ -406,6 +406,7 @@ class GraphWriter:
         if not entity_ids:
             return []
 
+        await self._invalidate_merge_audits(cur, entity_ids)
         await cur.execute(
             """
             DELETE FROM relationship_observations
@@ -485,6 +486,40 @@ class GraphWriter:
                 break
         return sorted(entity_ids)
 
+    async def _invalidate_merge_audits(self, cur, entity_ids: List[int]) -> None:
+        """Drop rollback payload for merges whose entities are being deleted.
+
+        Without this a later rollback reports conflicts for rows that no
+        longer exist, forever.
+        """
+        await cur.execute(
+            """
+            SELECT merge_id FROM public.entity_global_merge_audits
+            WHERE status = 'executed'
+              AND (survivor_entity_id = ANY(%s) OR retired_entity_id = ANY(%s))
+            ORDER BY merge_id
+            FOR UPDATE
+            """,
+            (entity_ids, entity_ids),
+        )
+        merge_ids = [str(row["merge_id"]) for row in await cur.fetchall()]
+        if not merge_ids:
+            return
+        await cur.execute(
+            "DELETE FROM public.entity_global_merge_mutations WHERE merge_id = ANY(%s)",
+            (merge_ids,),
+        )
+        await cur.execute(
+            """
+            UPDATE public.entity_global_merge_audits
+            SET status = 'failed', plan = '{}'::jsonb,
+                completed_at = COALESCE(completed_at, now()),
+                failure_reason = 'entity_deleted'
+            WHERE merge_id = ANY(%s)
+            """,
+            (merge_ids,),
+        )
+
     @_storage_write("delete_selected_project_entities")
     async def delete_selected_project_entities(
         self,
@@ -535,8 +570,28 @@ class GraphWriter:
                     "Entity cleanup selection contains IDs outside the project: "
                     f"{missing_ids}"
                 )
+            # A merged survivor goes with the entities retired into it, as in
+            # forget_graph; otherwise it is never deleted.
+            await cur.execute(
+                """
+                WITH RECURSIVE family AS (
+                    SELECT entity_id FROM public.entities
+                    WHERE entity_id = ANY(%s)
+                    UNION
+                    SELECT child.entity_id
+                    FROM public.entities child
+                    JOIN family ON child.redirect_entity_id = family.entity_id
+                    WHERE child.user_name = %s
+                )
+                SELECT entity_id FROM family
+                """,
+                (selected_ids, user_name),
+            )
+            family_ids = sorted(
+                {int(row["entity_id"]) for row in await cur.fetchall()} | set(selected_ids)
+            )
             return await self._delete_entity_aggregate_with_cursor(
                 cur,
-                selected_ids,
+                family_ids,
                 project_id,
             )

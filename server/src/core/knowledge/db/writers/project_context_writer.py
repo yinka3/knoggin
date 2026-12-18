@@ -219,6 +219,14 @@ class ProjectContextWriter:
                 ):
                     if current_revision_id is None:
                         raise ValueError("an empty initial Context revision must be explicit")
+                    # A reorder-only import still finishes its edit window, or
+                    # the claimed window blocks the next note.
+                    if new_human_edit_window is not None:
+                        await self._mark_human_edit_context_committed(
+                            cur,
+                            window_id=window_id,
+                            revision_id=UUID(str(current_revision_id)),
+                        )
                     return await self._load_revision_snapshot(
                         cur,
                         revision_id=current_revision_id,

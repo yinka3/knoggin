@@ -745,7 +745,7 @@ class MemoryCursor:
             return
 
         if normalized.startswith("DELETE FROM public.document_chunks"):
-            document_ids = params[0]
+            document_ids = params[-1]
             if not isinstance(document_ids, list):
                 document_ids = [document_ids]
             self.postgres.chunks = [

@@ -2159,3 +2159,56 @@ async def test_context_maintenance_state_counts_episodes_and_carries_evidence(
     )
     assert state.episodes_since_maintenance == 0
     assert state.block_ages == {merged.block_id: 0}
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_human_edit_that_changes_nothing_still_finishes_its_window(
+    real_postgres_client,
+):
+    await _seed_messages(real_postgres_client)
+    writer = ProjectContextWriter(real_postgres_client)
+    initial = await writer.commit_revision(
+        user_name="ada",
+        project_id="project-1",
+        expected_parent_revision_id=None,
+        window_id=None,
+        origin=ContextRevisionOrigin.CONVERSATION,
+        domain_version=1,
+        edit_summary="Initial Context",
+        materialization=_materialization(
+            _context_block("First."), _context_block("Second.")
+        ),
+    )
+    window = _window().model_copy(
+        update={
+            "origin": SemanticWindowOrigin.HUMAN_EDIT,
+            "stage": SemanticWindowStage.CONTEXT_COMMITTED,
+        }
+    )
+    reordered = tuple(initial.blocks)
+
+    snapshot = await writer.commit_revision(
+        user_name="ada",
+        project_id="project-1",
+        expected_parent_revision_id=initial.revision_id,
+        window_id=window.window_id,
+        origin=ContextRevisionOrigin.HUMAN_EDIT,
+        domain_version=1,
+        edit_summary="Reordered only",
+        materialization=ContextMaterialization(
+            blocks=reordered,
+            content_hash=context_document_hash(reordered, _domain()),
+            new_block_ids=frozenset(),
+        ),
+        new_human_edit_window=window,
+        accepted_projection_hash=_HASH,
+    )
+
+    assert snapshot.revision_id == initial.revision_id
+    row = await real_postgres_client.fetch_one(
+        "SELECT stage FROM public.project_semantic_windows WHERE window_id = %s",
+        (window.window_id,),
+    )
+    assert row["stage"] == "context_committed"

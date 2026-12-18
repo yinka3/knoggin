@@ -603,3 +603,42 @@ async def test_reindex_keeps_an_earlier_snapshot_for_historical_evidence(
         "SELECT count(*)::integer AS count FROM public.document_chunks WHERE document_id = %s",
         (document_id,),
     ) == {"count": 1}
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.requires_pgvector
+async def test_reconciliation_leaves_another_projects_chunks_alone(
+    real_postgres_client,
+):
+    embedding = "[" + ",".join(["0"] * 768) + "]"
+    document_ids = {"project-1": str(uuid.uuid4()), "project-2": str(uuid.uuid4())}
+    for project_id, document_id in document_ids.items():
+        await _insert_document(
+            real_postgres_client, document_id=document_id, project_id=project_id
+        )
+        snapshot_id = await _insert_snapshot(
+            real_postgres_client, document_id=document_id, content_hash="a" * 64
+        )
+        await real_postgres_client.execute(
+            """
+            INSERT INTO public.document_chunks (
+                chunk_id, document_id, snapshot_id, chunk_index,
+                content, relative_path, embedding
+            )
+            VALUES (%s, %s, %s, 0, 'alpha', 'notes.md', %s::vector)
+            """,
+            (str(uuid.uuid4()), document_id, snapshot_id, embedding),
+        )
+
+    await DocumentWriter(real_postgres_client, "project-1").apply_filesystem_reconciliation(
+        created=[],
+        changed=[],
+        deleted_document_ids=list(document_ids.values()),
+        updated_at="2026-09-26T00:00:00+00:00",
+    )
+
+    remaining = await real_postgres_client.fetch_all(
+        "SELECT document_id::text AS document_id FROM public.document_chunks"
+    )
+    assert [row["document_id"] for row in remaining] == [document_ids["project-2"]]

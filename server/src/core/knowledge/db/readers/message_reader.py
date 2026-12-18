@@ -188,7 +188,7 @@ class MessageReader:
           AND m.project_id = ANY(%s)
           AND m.lifecycle_state = 'sealed'
           AND s.status = 'open'
-        ORDER BY score DESC
+        ORDER BY score DESC, m.message_id ASC
         LIMIT %s
         """
         try:
@@ -319,6 +319,8 @@ class MessageReader:
 
         user_name = require_scope_value(user_name, "user_name", "exchanges_without_embeddings")
         project_id = require_scope_value(project_id, "project_id", "exchanges_without_embeddings")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 10000:
+            raise ValueError("limit must be an integer between 1 and 10000")
         try:
             return await self.client.fetch_all(
                 """

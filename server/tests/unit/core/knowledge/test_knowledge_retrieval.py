@@ -776,3 +776,96 @@ async def test_episode_rewrite_note_is_read_even_without_surviving_messages():
     episode.generator_metadata = {}
     assert 'forget_note' not in (await retrieval._serialize_episodes([episode]))[0]
     assert await retrieval.read_episode('episode-1', session_id='session-1') == []
+
+
+def _rerank_retrieval(*, hit_count, missing_text=(), recorded=None):
+    class Store:
+        async def get_visible_session_ids(self, **_kwargs):
+            return ["session-1"]
+
+        async def search_messages_fts(self, _query, **_kwargs):
+            return [(i, 1.0 - i / 1000, "session-1") for i in range(1, hit_count + 1)]
+
+        async def search_messages_semantic(self, _embedding, **_kwargs):
+            return []
+
+        async def get_messages_by_ids(self, message_ids, **_kwargs):
+            return [
+                {"id": i, "session_id": "session-1", "content": f"evidence-{i}"}
+                for i in message_ids
+                if i not in missing_text
+            ]
+
+    class Embeddings:
+        async def encode_query(self, _query):
+            return [0.1] * 768
+
+        async def rerank(self, _query, candidates):
+            if recorded is not None:
+                recorded.append(list(candidates))
+            return [-5.0 + index * 3 for index, _ in enumerate(candidates)]
+
+    return KnowledgeRetrieval(
+        project_id="project-1",
+        readable_project_ids=["project-1"],
+        user_name="ada",
+        entities=SimpleNamespace(),
+        embedding_service=Embeddings(),
+        knowledge_store=Store(),
+    )
+
+
+@pytest.mark.no_network
+async def test_message_rerank_returns_k_even_above_rerank_candidates():
+    retrieval = _rerank_retrieval(hit_count=60)
+
+    results = await retrieval._search_messages("query", session_id="session-1", k=40)
+
+    assert len(results) == 40
+
+
+@pytest.mark.no_network
+async def test_message_rerank_skips_hits_without_text_and_scales_scores():
+    recorded = []
+    retrieval = _rerank_retrieval(hit_count=6, missing_text={1}, recorded=recorded)
+
+    results = await retrieval._search_messages("query", session_id="session-1", k=5)
+
+    assert recorded == [[f"evidence-{i}" for i in range(2, 7)]]
+    assert len(results) == 5
+    assert all(0.0 <= score <= 1.0 for _, score, _ in results)
+    assert max(score for _, score, _ in results) == 1.0
+
+
+@pytest.mark.no_network
+async def test_episode_source_refs_are_read_concurrently():
+    import asyncio
+
+    from common.schema.episode.models import EpisodeCard
+
+    episodes = [
+        EpisodeCard(episode_id=f"episode-{i}", project_id="project-1", summary="s")
+        for i in range(4)
+    ]
+    state = {"running": 0, "peak": 0}
+
+    class Store:
+        async def get_episode_context_links(self, episode_ids, **scope):
+            return {eid: {} for eid in episode_ids}
+
+        async def get_project_episode_source_refs(self, *args, **kwargs):
+            state["running"] += 1
+            state["peak"] = max(state["peak"], state["running"])
+            await asyncio.sleep(0.01)
+            state["running"] -= 1
+            return []
+
+    retrieval = KnowledgeRetrieval(
+        project_id="project-1", readable_project_ids=["project-1"], user_name="ada",
+        entities=SimpleNamespace(), embedding_service=SimpleNamespace(), knowledge_store=Store(),
+    )
+
+    cards = await retrieval._serialize_episodes(episodes)
+
+    assert [card["episode_id"] for card in cards] == [e.episode_id for e in episodes]
+    assert state["peak"] > 1

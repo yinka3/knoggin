@@ -9,6 +9,8 @@ class ForgetReader:
         self.client = client
 
     async def get_due_forget_records(self, *, user_name: str, project_id: str, cutoff) -> list[dict]:
+        user_name = require_scope_value(user_name, 'user_name', 'get_due_forget_records')
+        project_id = require_scope_value(project_id, 'project_id', 'get_due_forget_records')
         return await self.client.fetch_all(
             """SELECT forget_id FROM project_forget_records
                WHERE user_name = %s AND project_id = %s AND requested_at <= %s

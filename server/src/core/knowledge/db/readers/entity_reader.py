@@ -18,6 +18,8 @@ from infrastructure.postgres_client import PostgresClient
 
 _MAX_QUERY_LIMIT = 100
 _MAX_ENTITY_LIST_OFFSET = 10_000
+# Newest supporting messages returned per relationship; the count stays exact.
+_MAX_EVIDENCE_REFS_PER_RELATIONSHIP = 10
 
 
 class EntityReader:
@@ -502,7 +504,7 @@ class EntityReader:
         if not clean_query:
             return []
 
-        entity_query = """
+        entity_query = r"""
         SELECT
             entity.entity_id AS id,
             entity.canonical_name,
@@ -515,24 +517,27 @@ class EntityReader:
         JOIN project_entity_contexts context ON context.entity_id = entity.entity_id
         LEFT JOIN entity_aliases alias ON alias.entity_id = entity.entity_id
         WHERE (
-            entity.canonical_name ILIKE %s
+            entity.canonical_name ILIKE %s ESCAPE '\'
             OR EXISTS (
                 SELECT 1
                 FROM entity_aliases entity_alias
                 WHERE entity_alias.entity_id = entity.entity_id
-                  AND entity_alias.alias ILIKE %s
+                  AND entity_alias.alias ILIKE %s ESCAPE '\'
             )
         )
+          AND entity.status = 'active'
           AND context.project_id = ANY(%s)
         """
+        # Match the text literally: % and _ in it are not wildcards.
+        escaped = clean_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         params: tuple = (
-            f"%{clean_query}%",
-            f"%{clean_query}%",
+            f"%{escaped}%",
+            f"%{escaped}%",
             visible_project_ids,
         )
         entity_query += """
         GROUP BY entity.entity_id
-        ORDER BY max(context.last_mentioned_ms) DESC NULLS LAST
+        ORDER BY max(context.last_mentioned_ms) DESC NULLS LAST, entity.entity_id
         LIMIT %s
         """
         params = (*params, limit)
@@ -619,29 +624,38 @@ class EntityReader:
             COALESCE(array_agg(DISTINCT alias.alias)
                 FILTER (WHERE alias.alias IS NOT NULL), ARRAY[]::TEXT[]) AS aliases,
             context.last_mentioned_ms,
-            COUNT(DISTINCT mer.message_id) AS message_reference_count,
-            COUNT(DISTINCT relationship.relationship_id) AS relationship_count,
-            COUNT(DISTINCT episode_entity.episode_id) AS episode_reference_count
+            (
+                SELECT COUNT(DISTINCT mer.message_id)
+                FROM public.message_entity_refs mer
+                JOIN public.messages message
+                  ON message.message_id = mer.message_id
+                 AND message.project_id = context.project_id
+                WHERE mer.entity_id = e.entity_id
+            ) AS message_reference_count,
+            (
+                SELECT COUNT(*)
+                FROM public.relationships relationship
+                WHERE relationship.project_id = context.project_id
+                  AND (
+                    relationship.entity_a_id = e.entity_id
+                    OR relationship.entity_b_id = e.entity_id
+                  )
+            ) AS relationship_count,
+            (
+                SELECT COUNT(DISTINCT episode_entity.episode_id)
+                FROM public.episode_entities episode_entity
+                WHERE episode_entity.project_id = context.project_id
+                  AND episode_entity.entity_id = e.entity_id
+            ) AS episode_reference_count
         FROM public.entities e
         JOIN public.project_entity_contexts context
             ON context.entity_id = e.entity_id
         LEFT JOIN public.entity_aliases alias
             ON alias.entity_id = e.entity_id
-        LEFT JOIN public.message_entity_refs mer
-            ON mer.entity_id = e.entity_id
-        LEFT JOIN public.relationships relationship
-            ON relationship.project_id = context.project_id
-           AND (
-                relationship.entity_a_id = e.entity_id
-                OR relationship.entity_b_id = e.entity_id
-           )
-        LEFT JOIN public.episode_entities episode_entity
-            ON episode_entity.project_id = context.project_id
-           AND episode_entity.entity_id = e.entity_id
         WHERE e.user_name = %s
           AND context.project_id = %s
           AND e.entity_id <> %s
-        GROUP BY e.entity_id, e.canonical_name, context.entity_type, context.topic, context.last_mentioned_ms
+        GROUP BY e.entity_id, e.canonical_name, context.project_id, context.entity_type, context.topic, context.last_mentioned_ms
         ORDER BY context.last_mentioned_ms NULLS FIRST, e.entity_id
         LIMIT %s
         """
@@ -749,17 +763,42 @@ class EntityReader:
             relationship."symmetric",
             COUNT(DISTINCT observation.observation_id)::INTEGER AS observation_count,
             COUNT(DISTINCT support.message_id)::INTEGER AS evidence_message_count,
-            COALESCE(
-                jsonb_agg(DISTINCT
+            COALESCE((
+                SELECT jsonb_agg(
                     jsonb_build_object(
-                        'project_id', observation.project_id,
-                        'user_name', observation.user_name,
-                        'session_id', support.session_id,
-                        'message_id', support.message_id
+                        'project_id', recent.project_id,
+                        'user_name', recent.user_name,
+                        'session_id', recent.session_id,
+                        'message_id', recent.message_id
                     )
-                ) FILTER (WHERE support.message_id IS NOT NULL),
-                '[]'::jsonb
-            ) AS evidence_refs,
+                    ORDER BY recent.newest_ms DESC NULLS LAST, recent.message_id DESC
+                )
+                FROM (
+                    SELECT
+                        recent_observation.project_id,
+                        recent_observation.user_name,
+                        recent_support.session_id,
+                        recent_support.message_id,
+                        MAX(recent_support.timestamp_ms) AS newest_ms
+                    FROM relationship_observations recent_observation
+                    JOIN relationship_observation_messages recent_link
+                      ON recent_link.observation_id = recent_observation.observation_id
+                     AND recent_link.project_id = recent_observation.project_id
+                    JOIN messages recent_support
+                      ON recent_support.message_id = recent_link.message_id
+                     AND recent_support.lifecycle_state <> 'forgotten'
+                    WHERE recent_observation.relationship_id = relationship.relationship_id
+                      AND recent_observation.project_id = relationship.project_id
+                      AND recent_observation.retired_at IS NULL
+                    GROUP BY
+                        recent_observation.project_id,
+                        recent_observation.user_name,
+                        recent_support.session_id,
+                        recent_support.message_id
+                    ORDER BY newest_ms DESC NULLS LAST, recent_support.message_id DESC
+                    LIMIT {_MAX_EVIDENCE_REFS_PER_RELATIONSHIP}
+                ) recent
+            ), '[]'::jsonb) AS evidence_refs,
             COALESCE(
                 jsonb_agg(DISTINCT
                     jsonb_build_object(

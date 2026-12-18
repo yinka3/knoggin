@@ -86,6 +86,7 @@ async def test_conflict_completion_writes_groups_and_advances_cursor_in_one_tran
         },
         "expected_state": {},
         "status": "open",
+        "was_inserted": True,
     }
     client = RecordingPostgresClient(
         fetch_one_results=[None, review],
