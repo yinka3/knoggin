@@ -162,3 +162,49 @@ def test_public_document_rows_hide_internal_index_failure_detail():
 
     assert public["last_index_failure_kind"] == "invalid_content"
     assert "error_message" not in public
+
+
+def test_a_malformed_document_or_link_id_is_not_found(monkeypatch, tmp_path):
+    class Documents:
+        def __getattr__(self, name):
+            raise AssertionError(f"{name} must not run for a malformed id")
+
+    class Projects:
+        async def get_project(self, project_id):
+            return {"status": "active"} if project_id == "project-1" else None
+
+        async def acquire_project_for_session(self, project_id, lease_id):
+            return SimpleNamespace(document_service=Documents())
+
+        async def release_project_for_session(self, project_id, lease_id):
+            pass
+
+    async def start(**_kwargs):
+        async def shutdown():
+            pass
+
+        return SimpleNamespace(projects=Projects(), shutdown=shutdown)
+
+    monkeypatch.setattr("app.ApplicationRuntime.start", start)
+    app = create_app(user_name="ada", config_dir=tmp_path)
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                base = "/v1/projects/project-1"
+                for method, path, code in (
+                    ("GET", "/documents/abc", "document_not_found"),
+                    ("GET", "/documents/abc/content", "document_not_found"),
+                    ("POST", "/documents/abc/reindex", "document_not_found"),
+                    ("DELETE", "/documents/abc", "document_not_found"),
+                    ("PATCH", "/links/abc", "link_not_found"),
+                    ("DELETE", "/links/abc", "link_not_found"),
+                ):
+                    kwargs = {"json": {"title": "t"}} if method == "PATCH" else {}
+                    response = await client.request(method, base + path, **kwargs)
+                    assert response.status_code == 404, path
+                    assert response.json()["error"]["code"] == code, path
+
+    asyncio.run(exercise())

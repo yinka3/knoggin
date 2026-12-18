@@ -9,6 +9,7 @@ from contracts.project_settings import (
     FolderScanSettingsRequest,
 )
 from common.conf.domain_config import DomainConfigError
+from common.exceptions import WorkspaceConflictError
 from core.project.domain_config_store import (
     DomainConfigConflict,
     DomainConfigSectionRemovalConflict,
@@ -75,6 +76,8 @@ async def preview_domain(request):
         preview = await runtime.projects.preview_domain_config(project_id, candidate)
     except (DomainConfigError, TypeError):
         return _error("invalid_domain", "Invalid domain configuration", 422)
+    except WorkspaceConflictError:
+        return _error("project_busy", "Project has active sessions", 409)
     except ValueError:
         return await _project_error(runtime, project_id, write=False) or _error(
             "invalid_domain", "Invalid domain configuration", 422
@@ -109,6 +112,8 @@ async def activate_domain(request):
         return _error("domain_section_conflict", "Domain section is still in use", 409)
     except (DomainConfigError, TypeError):
         return _error("invalid_domain", "Invalid domain configuration", 422)
+    except WorkspaceConflictError:
+        return _error("project_busy", "Project has active sessions", 409)
     except ValueError:
         return await _project_error(runtime, project_id, write=True) or _error(
             "invalid_domain", "Invalid domain configuration", 422

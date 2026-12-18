@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from starlette.applications import Starlette
+from starlette.datastructures import Headers
 from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -36,6 +37,20 @@ from routes.sessions import routes as session_routes
 from routes.runs import routes as run_routes
 from routes.background_tasks import routes as background_task_routes
 from runtime.application import ApplicationRuntime
+
+
+class BracketedHostMiddleware(TrustedHostMiddleware):
+    """Starlette splits Host at the first colon, which cuts "[::1]:8000" to "["."""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            host = Headers(scope=scope).get("host", "")
+            if host.startswith("["):
+                end = host.find("]") + 1
+                if end and host[end:end + 1] in ("", ":") and host[:end] in self.allowed_hosts:
+                    await self.app(scope, receive, send)
+                    return
+        await super().__call__(scope, receive, send)
 
 
 def create_app(
@@ -99,7 +114,7 @@ def create_app(
     )
     # A rebound domain (attacker.com resolving to 127.0.0.1) arrives with its
     # own name in Host; only local names are served.
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts())
+    app.add_middleware(BracketedHostMiddleware, allowed_hosts=allowed_hosts())
     return app
 
 

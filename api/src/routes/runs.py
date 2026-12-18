@@ -239,6 +239,8 @@ async def _selected_notebook(runtime, project_id, notebook_id):
         return None
     if row["view"] == "evidence_board":
         board = await store.evidence_board(project_id, str(notebook_id))
+        if board is None:  # Deleted between the two reads.
+            return None
         lines = []
         for question in board["board_state"]["questions"]:
             lines.append(json.dumps({

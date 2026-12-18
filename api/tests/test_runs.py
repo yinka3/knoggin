@@ -669,3 +669,15 @@ def test_a_focus_without_a_document_service_is_a_dependency_error():
 
     with pytest.raises(DependencyError):
         asyncio.run(_request_focus(SimpleNamespace(document_service=None), body))
+
+
+def test_selected_evidence_board_deleted_between_reads_is_not_found():
+    class Store:
+        async def get(self, *_):
+            return {"view": "evidence_board"}
+
+        async def evidence_board(self, *_):
+            return None
+
+    runtime = SimpleNamespace(projects=SimpleNamespace(notebooks=Store()))
+    assert asyncio.run(_selected_notebook(runtime, "project-1", "board-1")) is None

@@ -92,6 +92,15 @@ def _in_workspace(item, workspaces):
     return {**item, "workspace": workspace_of(item["relative_path"], workspaces)}
 
 
+def _bad_id(request, key, code, message):
+    """A non-UUID id cannot exist, and would make PostgreSQL raise on the uuid column."""
+    try:
+        UUID(request.path_params[key])
+    except ValueError:
+        return _error(code, message, 404)
+    return None
+
+
 async def _project(request, *, write=True):
     return await _project_error(
         request.app.state.runtime, request.path_params["project_id"], write=write
@@ -192,6 +201,8 @@ async def search_documents(request):
 async def get_document(request):
     if error := await _project(request, write=False):
         return error
+    if error := _bad_id(request, "document_id", "document_not_found", "Document not found"):
+        return error
     async with readable_project_documents(request.app.state.runtime, request.path_params["project_id"]) as service:
         try:
             row = await service.get_document_info(document_id=request.path_params["document_id"])
@@ -202,6 +213,8 @@ async def get_document(request):
 
 async def read_document(request):
     if error := await _project(request, write=False):
+        return error
+    if error := _bad_id(request, "document_id", "document_not_found", "Document not found"):
         return error
     try:
         start = int(request.query_params.get("start_line", "1"))
@@ -601,6 +614,8 @@ async def admit_batch(request):
 async def reindex_document(request):
     if error := await _project(request):
         return error
+    if error := _bad_id(request, "document_id", "document_not_found", "Document not found"):
+        return error
     async with project_documents(request.app.state.runtime, request.path_params["project_id"]) as service:
         try:
             row = await service.reindex_document(document_id=request.path_params["document_id"])
@@ -611,6 +626,8 @@ async def reindex_document(request):
 
 async def delete_document(request):
     if error := await _project(request):
+        return error
+    if error := _bad_id(request, "document_id", "document_not_found", "Document not found"):
         return error
     async with project_documents(request.app.state.runtime, request.path_params["project_id"]) as service:
         try:
@@ -664,6 +681,8 @@ async def update_link(request):
         return _error("invalid_link", "Invalid web link", 422)
     if not body.model_fields_set:
         return _error("invalid_link", "Invalid web link", 422)
+    if error := _bad_id(request, "link_id", "link_not_found", "Web link not found"):
+        return error
     async with project_documents(request.app.state.runtime, request.path_params["project_id"]) as service:
         try:
             row = await service.update_saved_web_link(
@@ -678,6 +697,8 @@ async def update_link(request):
 
 async def delete_link(request):
     if error := await _project(request):
+        return error
+    if error := _bad_id(request, "link_id", "link_not_found", "Web link not found"):
         return error
     async with project_documents(request.app.state.runtime, request.path_params["project_id"]) as service:
         try:

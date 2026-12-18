@@ -210,7 +210,6 @@ def test_a_sandbox_profile_can_be_set_and_cleared(monkeypatch, tmp_path):
     asyncio.run(exercise())
 
 
-
 def test_lifecycle_changes_unload_idle_chats_first_and_busy_ones_block(monkeypatch, tmp_path):
     events = []
 
@@ -254,5 +253,52 @@ def test_lifecycle_changes_unload_idle_chats_first_and_busy_ones_block(monkeypat
                     ("unload", "p1"), ("archive", "p1"),
                     ("unload", "p1"), ("update", {"allowed_projects": []}),
                 ]
+
+    asyncio.run(exercise())
+
+
+def test_workspace_lease_failure_and_cleared_description(monkeypatch, tmp_path):
+    updates = []
+
+    class Projects:
+        async def get_project(self, project_id):
+            return {"id": "p1", "name": "Repos", "status": "active", "workspaces": {}}
+
+        async def add_workspace(self, project_id, name, *, read_only=False):
+            return {name: {"read_only": read_only}}
+
+        async def remove_workspace(self, project_id, name):
+            return {}
+
+        async def update_project(self, project_id, **changes):
+            updates.append(changes)
+            return {"id": project_id, "name": "Repos", "status": "active", "description": ""}
+
+        async def acquire_project_for_session(self, project_id, lease_id):
+            raise ValueError("Project 'p1' is archived and cannot create or resume sessions")
+
+        async def release_project_for_session(self, project_id, lease_id):
+            pass
+
+    async def start(**_kwargs):
+        async def shutdown():
+            pass
+        return SimpleNamespace(projects=Projects(), shutdown=shutdown)
+
+    monkeypatch.setattr("app.ApplicationRuntime.start", start)
+    app = create_app(user_name="ada", config_dir=tmp_path)
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                # A lease refusal is not a file-name clash.
+                refused = await client.post("/v1/projects/p1/workspaces", json={"name": "backend"})
+                assert refused.status_code == 409
+                assert refused.json()["error"]["code"] == "project_unavailable"
+                cleared = await client.patch("/v1/projects/p1", json={"description": None})
+                assert cleared.status_code == 200
+                assert updates == [{"description": ""}]
 
     asyncio.run(exercise())

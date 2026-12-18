@@ -1,5 +1,7 @@
 """Controlled edits to user-owned project files."""
 
+import json
+
 from pydantic import ValidationError
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -24,6 +26,25 @@ async def _body(request, model):
         return model.model_validate(await _json(request))
     except ValidationError:
         return None
+
+
+async def _sized_body(request, model):
+    """Read and validate a content body, stopping early once it passes the file limit.
+
+    Returns (body, error). JSON escaping can expand text up to six times, so the
+    cap is that multiple of the file size limit plus room for the other fields.
+    """
+    limit = request.app.state.runtime.config_manager.config.developer_settings.documents.max_document_upload_bytes
+    ceiling = limit * 6 + 64 * 1024
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > ceiling:
+            return None, _error("payload_too_large", "File content is too large", 413)
+    try:
+        return model.model_validate(json.loads(raw)), None
+    except (ValidationError, ValueError, UnicodeDecodeError):
+        return None, None
 
 
 def _operation_error(exc):
@@ -86,7 +107,9 @@ async def read_file(request):
 async def create_file(request):
     if error := await _project(request, write=True):
         return error
-    body = await _body(request, FileCreate)
+    body, error = await _sized_body(request, FileCreate)
+    if error is not None:
+        return error
     if body is None:
         return _error("invalid_project_file", "Invalid project file", 422)
     async with project_documents(request.app.state.runtime, request.path_params["project_id"]) as service:
@@ -100,7 +123,9 @@ async def create_file(request):
 async def replace_file(request):
     if error := await _project(request, write=True):
         return error
-    body = await _body(request, FileReplace)
+    body, error = await _sized_body(request, FileReplace)
+    if error is not None:
+        return error
     if body is None:
         return _error("invalid_project_file", "Invalid project file", 422)
     async with project_documents(request.app.state.runtime, request.path_params["project_id"]) as service:
@@ -117,7 +142,9 @@ async def replace_file(request):
 async def append_file(request):
     if error := await _project(request, write=True):
         return error
-    body = await _body(request, FileAppend)
+    body, error = await _sized_body(request, FileAppend)
+    if error is not None:
+        return error
     if body is None:
         return _error("invalid_project_file", "Invalid project file", 422)
     path = request.query_params.get("path")

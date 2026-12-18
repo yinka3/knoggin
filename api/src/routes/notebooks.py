@@ -25,6 +25,11 @@ def _public(row):
     return ProjectNotebook.model_validate(row).model_dump(mode="json", exclude={"user_name"})
 
 
+# The store signals a missing board with this conflict message.
+def _board_missing(exc):
+    return str(exc) == "Evidence board not found"
+
+
 def _notebook_id(request):
     try:
         return str(UUID(request.path_params["notebook_id"]))
@@ -191,7 +196,9 @@ async def evaluate_board_claim(request):
             project_id, notebook_id, expected_revision=body.expected_revision,
             question_id=question_id, claim_id=claim_id,
         )
-    except NotebookConflict:
+    except NotebookConflict as exc:
+        if _board_missing(exc):
+            return _error("notebook_not_found", "Notebook not found", 404)
         return _error("notebook_conflict", "Board or evidence changed", 409)
     except BoardEvaluationUnavailable:
         return _error("evaluation_unavailable", "JEV could not evaluate this claim", 503)
@@ -218,7 +225,9 @@ async def propose_board_claim(request):
         )
     except NotebookReferenceUnavailable:
         return _error("source_unavailable", "Answer or citation is unavailable", 422)
-    except NotebookConflict:
+    except NotebookConflict as exc:
+        if _board_missing(exc):
+            return _error("notebook_not_found", "Notebook not found", 404)
         return _error("notebook_conflict", "Board changed", 409)
     return JSONResponse(_public(row), status_code=201)
 
@@ -242,7 +251,9 @@ async def accept_board_claim(request):
             project_id, notebook_id, question_id=question_id, claim_id=claim_id,
             expected_revision=body.expected_revision,
         )
-    except NotebookConflict:
+    except NotebookConflict as exc:
+        if _board_missing(exc):
+            return _error("notebook_not_found", "Notebook not found", 404)
         return _error("notebook_conflict", "Board changed", 409)
     return JSONResponse(_public(row))
 
@@ -269,7 +280,9 @@ async def confirm_board_claim(request):
         row = row and await runtime.projects.notebooks.evidence_board(
             project_id, row["notebook_id"]
         )
-    except NotebookConflict:
+    except NotebookConflict as exc:
+        if _board_missing(exc):
+            return _error("notebook_not_found", "Notebook not found", 404)
         return _error("notebook_conflict", "Board or evidence changed", 409)
     if row is None:
         return _error("notebook_not_found", "Notebook not found", 404)

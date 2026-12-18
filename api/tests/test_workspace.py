@@ -43,7 +43,12 @@ def test_workspace_writes_use_file_owner_and_release_lease(monkeypatch, tmp_path
     async def start(**_kwargs):
         async def shutdown():
             pass
-        return SimpleNamespace(projects=Projects(), shutdown=shutdown)
+        return SimpleNamespace(
+            projects=Projects(), shutdown=shutdown,
+            config_manager=SimpleNamespace(config=SimpleNamespace(
+                developer_settings=SimpleNamespace(documents=SimpleNamespace(max_document_upload_bytes=1024))
+            )),
+        )
 
     monkeypatch.setattr("app.ApplicationRuntime.start", start)
     app = create_app(user_name="ada", config_dir=tmp_path)
@@ -124,5 +129,44 @@ def test_archived_workspace_reads_without_starting_project(monkeypatch, tmp_path
                     "path": "PROJECT.md", "content": "No",
                     "expected_content_hash": "a" * 64,
                 })).status_code == 409
+
+    asyncio.run(exercise())
+
+
+def test_oversized_file_bodies_are_refused_while_streaming(monkeypatch, tmp_path):
+    class Projects:
+        async def get_project(self, project_id):
+            return {"status": "active", "workspaces": []}
+
+    async def start(**_kwargs):
+        async def shutdown():
+            pass
+        return SimpleNamespace(
+            projects=Projects(), shutdown=shutdown,
+            config_manager=SimpleNamespace(config=SimpleNamespace(
+                developer_settings=SimpleNamespace(
+                    documents=SimpleNamespace(max_document_upload_bytes=1024)
+                )
+            )),
+        )
+
+    monkeypatch.setattr("app.ApplicationRuntime.start", start)
+    app = create_app(user_name="ada", config_dir=tmp_path)
+    huge = {"path": "a.md", "content": "x" * (6 * 1024 + 70 * 1024)}
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                base = "/v1/projects/p1/workspace/file"
+                for response in (
+                    await client.post(base, json=huge),
+                    await client.put(base, json={**huge, "expected_content_hash": "a" * 64}),
+                    await client.post(base + "/append", params={"path": "a.md"}, json={
+                        "content": huge["content"], "expected_content_hash": "a" * 64}),
+                ):
+                    assert response.status_code == 413
+                    assert response.json()["error"]["code"] == "payload_too_large"
 
     asyncio.run(exercise())

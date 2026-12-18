@@ -93,6 +93,9 @@ async def update_project(request):
         if "sandbox_profile" in changes and changes["sandbox_profile"] is None:
             del changes["sandbox_profile"]
             changes["clear_sandbox_profile"] = True
+        if "description" in changes and changes["description"] is None:
+            # The manager skips None, so an empty string is what clears it.
+            changes["description"] = ""
         if "allowed_projects" in changes:
             await runtime.sessions.unload_idle_sessions(project_id)
         row = await runtime.projects.update_project(project_id, **changes)
@@ -179,8 +182,10 @@ async def add_workspace(request):
             "workspace_unavailable",
             "Workspace exists or the project has reached its workspace limit", 409,
         )
+    leased = False
     try:
         async with project_documents(request.app.state.runtime, project_id) as service:
+            leased = True
             await service.create_project_folder(name)
     except Exception as exc:
         # Any failure undoes the workspace, so it never outlives its folder;
@@ -189,6 +194,9 @@ async def add_workspace(request):
             await projects.remove_workspace(project_id, name)
         except Exception:
             logger.exception("Could not undo workspace {} in project {}", name, project_id)
+        if isinstance(exc, ValueError) and not leased:
+            # The project changed state before the lease, not a name clash.
+            return _error("project_unavailable", "Project is unavailable", 409)
         if isinstance(exc, (OSError, ValueError, WorkspaceConflictError)):
             # A file already has that name; the folder is the workspace.
             return _error("invalid_workspace", "A project file already uses that name", 409)

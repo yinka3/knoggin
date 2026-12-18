@@ -174,3 +174,60 @@ def test_evidence_board_routes_validate_questions_and_revision(monkeypatch, tmp_
                 assert evaluation.json()["board_state"]["questions"][0]["claims"][0]["judgment"]["verdict"] == "conflict"
 
     asyncio.run(exercise())
+
+
+def test_board_actions_on_a_missing_board_are_not_found(monkeypatch, tmp_path):
+    notebook_id, question_id, claim_id = str(uuid4()), str(uuid4()), str(uuid4())
+    state = SimpleNamespace(message="Evidence board not found")
+
+    def conflict(*_args, **_kwargs):
+        raise NotebookConflict(state.message)
+
+    class Notebooks:
+        propose_board_claim = staticmethod(lambda *a, **k: conflict())
+        accept_board_claim = staticmethod(lambda *a, **k: conflict())
+        confirm_board_judgment = staticmethod(lambda *a, **k: conflict())
+
+    class Boards:
+        evaluate = staticmethod(lambda *a, **k: conflict())
+
+    class Projects:
+        notebooks = Notebooks()
+        evidence_boards = Boards()
+
+        async def get_project(self, project_id):
+            return {"status": "active"}
+
+    async def start(**_kwargs):
+        async def shutdown():
+            pass
+        return SimpleNamespace(projects=Projects(), shutdown=shutdown)
+
+    monkeypatch.setattr("app.ApplicationRuntime.start", start)
+    app = create_app(user_name="ada", config_dir=tmp_path)
+    base = f"/v1/projects/project-1/notebooks/{notebook_id}/evidence-board/questions/{question_id}"
+    requests = (
+        ("/proposals", {"expected_revision": 1, "claim_id": claim_id,
+                     "assistant_message_id": 1, "text": "x"}),
+        (f"/claims/{claim_id}/accept", {"expected_revision": 1}),
+        (f"/claims/{claim_id}/evaluate", {"expected_revision": 1}),
+        (f"/claims/{claim_id}/confirm", {
+            "expected_revision": 1, "rationale": "r", "scope_description": "s",
+            "reconsider_if": "c"}),
+    )
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                for suffix, body in requests:
+                    missing = await client.post(base + suffix, json=body)
+                    assert missing.status_code == 404, suffix
+                    assert missing.json()["error"]["code"] == "notebook_not_found"
+                state.message = "Notebook revision changed"
+                for suffix, body in requests:
+                    stale = await client.post(base + suffix, json=body)
+                    assert stale.status_code == 409, suffix
+
+    asyncio.run(exercise())

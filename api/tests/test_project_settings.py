@@ -5,6 +5,7 @@ import httpx
 
 from app import create_app
 from common.conf.domain_config import DomainConfig
+from common.exceptions import WorkspaceConflictError
 from common.schema.document import FolderScanSettings
 from core.project.domain_config_operations import (
     preview_domain_config,
@@ -145,5 +146,42 @@ def test_scan_settings_routes_use_project_owner_without_runtime_lease(
                 # Reading stays possible; only changes need an active project.
                 assert (await client.get(url)).status_code == 200
                 assert (await client.put(url, json={"max_file_count": 5})).status_code == 409
+
+    asyncio.run(exercise())
+
+
+def test_domain_routes_report_a_busy_project_as_busy(monkeypatch, tmp_path):
+    class Projects:
+        async def get_project(self, project_id):
+            return {"status": "active"}
+
+        async def preview_domain_config(self, _project_id, value):
+            raise WorkspaceConflictError("runtime is shutting down")
+
+        async def activate_domain_config(self, _project_id, value, *, expected_version):
+            raise WorkspaceConflictError("runtime is shutting down")
+
+    async def start(**_kwargs):
+        async def shutdown():
+            pass
+
+        return SimpleNamespace(projects=Projects(), shutdown=shutdown)
+
+    monkeypatch.setattr("app.ApplicationRuntime.start", start)
+    app = create_app(user_name="ada", config_dir=tmp_path)
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                base = "/v1/projects/project-1/domain"
+                preview = await client.post(base + "/preview", json={})
+                activate = await client.post(
+                    base + "/activate", json={"expected_version": 1, "config": {}}
+                )
+                for response in (preview, activate):
+                    assert response.status_code == 409
+                    assert response.json()["error"]["code"] == "project_busy"
 
     asyncio.run(exercise())
