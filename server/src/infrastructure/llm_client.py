@@ -668,6 +668,16 @@ class LLMService:
             ),
         )
 
+    @staticmethod
+    def _may_be_billed(exc: BaseException | None, *, responded: bool = False) -> bool:
+        """Whether a failed attempt may still be billed by the provider."""
+
+        if responded or exc is None:
+            return True  # an answer arrived, or the attempt was stopped
+        if isinstance(exc, (asyncio.CancelledError, GeneratorExit, APITimeoutError)):
+            return True  # sent, and possibly processed
+        return False  # refused (4xx, 429) or never reached the provider
+
     async def _record_external_attempt(
         self,
         reservation: _BudgetReservation,
@@ -678,9 +688,18 @@ class LLMService:
         content: str = "",
         provider_usage: Any = None,
         failed: bool,
+        billable: bool = False,
         additional_prompt_tokens: int = 0,
         aac_budget: Any = None,
     ) -> None:
+        """Record one attempt against the spending ledger.
+
+        A failed attempt without provider usage costs nothing unless
+        `billable`: the provider may have processed it (it answered, timed
+        out after the request was sent, or the run was stopped mid-request),
+        so it is charged the estimate, as a spending cap must over-count
+        rather than under-count.
+        """
         declared_approximate = None
         if isinstance(provider_usage, dict):
             prompt_tokens = provider_usage.get("prompt_tokens")
@@ -694,8 +713,8 @@ class LLMService:
             if declared_approximate is not None
             else prompt_tokens is None or completion_tokens is None
         )
-        if approximate and failed:
-            # A failed request with no provider usage is not charged an estimate.
+        if approximate and failed and not billable:
+            # Refused or never received: the provider bills nothing.
             prompt_tokens = completion_tokens = 0
         elif approximate:
             prompt_tokens = (
@@ -868,6 +887,7 @@ class LLMService:
                             content=content or "",
                             provider_usage=getattr(response, "usage", None),
                             failed=True,
+                            billable=True,
                             aac_budget=aac_budget,
                         )
                         recorded = True
@@ -882,6 +902,7 @@ class LLMService:
                             content=content or "",
                             provider_usage=getattr(response, "usage", None),
                             failed=True,
+                            billable=self._may_be_billed(exc, responded=response is not None),
                             aac_budget=aac_budget,
                         )
                         recorded = True
@@ -897,7 +918,7 @@ class LLMService:
                             details={"model": model, "error": str(exc)},
                         ) from exc
                 finally:
-                    if not recorded:
+                    if not recorded:  # stopped or cancelled mid-request
                         await self._record_external_attempt(
                             reservation,
                             model=model,
@@ -906,6 +927,7 @@ class LLMService:
                             content=content or "",
                             provider_usage=getattr(response, "usage", None),
                             failed=True,
+                            billable=True,
                             aac_budget=aac_budget,
                         )
 
@@ -978,6 +1000,9 @@ class LLMService:
                     break
                 except InstructorRetryException as exc:
                     completion = getattr(exc, "last_completion", None)
+                    # Instructor also wraps timeouts and provider errors;
+                    # those are transport failures, not invalid output.
+                    provider_exc = self._wrapped_provider_error(exc)
                     if not recorded:
                         await self._record_external_attempt(
                             reservation,
@@ -986,12 +1011,14 @@ class LLMService:
                             user=user,
                             provider_usage=getattr(completion, "usage", None),
                             failed=True,
+                            billable=(
+                                completion is not None
+                                if provider_exc is None
+                                else self._may_be_billed(provider_exc)
+                            ),
                             aac_budget=aac_budget,
                         )
                         recorded = True
-                    # Instructor also wraps timeouts and provider errors;
-                    # those are transport failures, not invalid output.
-                    provider_exc = self._wrapped_provider_error(exc)
                     if provider_exc is not None:
                         if (
                             self._is_transient_provider_error(provider_exc)
@@ -1054,6 +1081,7 @@ class LLMService:
                             user=user,
                             provider_usage=getattr(completion, "usage", None),
                             failed=True,
+                            billable=self._may_be_billed(exc),
                             aac_budget=aac_budget,
                         )
                         recorded = True
@@ -1077,6 +1105,7 @@ class LLMService:
                         transient=self._is_transient_provider_error(exc),
                     ) from exc
                 except Exception as exc:
+                    raw_response = getattr(exc, "raw_response", None)
                     if not recorded:
                         await self._record_external_attempt(
                             reservation,
@@ -1085,10 +1114,13 @@ class LLMService:
                             user=user,
                             provider_usage=getattr(completion, "usage", None),
                             failed=True,
+                            billable=self._may_be_billed(
+                                exc,
+                                responded=completion is not None or raw_response is not None,
+                            ),
                             aac_budget=aac_budget,
                         )
                         recorded = True
-                    raw_response = getattr(exc, "raw_response", None)
                     refusal_reason = self._refusal_reason(raw_response)
                     error = LLMRefusalError if refusal_reason else LLMResponseError
                     details = {"model": model, "error": str(exc)}
@@ -1104,7 +1136,7 @@ class LLMService:
                         details=details,
                     ) from exc
                 finally:
-                    if not recorded:
+                    if not recorded:  # stopped or cancelled mid-request
                         await self._record_external_attempt(
                             reservation,
                             model=model,
@@ -1112,6 +1144,7 @@ class LLMService:
                             user=user,
                             provider_usage=getattr(completion, "usage", None),
                             failed=True,
+                            billable=True,
                             aac_budget=aac_budget,
                         )
 
@@ -1444,6 +1477,9 @@ class LLMService:
                         content=content,
                         provider_usage=usage,
                         failed=True,
+                        billable=self._may_be_billed(
+                            exc, responded=bool(emitted_output or tool_calls_detected),
+                        ),
                         additional_prompt_tokens=tool_schema_tokens,
                         aac_budget=aac_budget,
                     )
@@ -1507,7 +1543,7 @@ class LLMService:
                             await close()
                     except Exception as close_error:
                         logger.debug(f"Closing the LLM stream failed: {close_error}")
-                if not recorded:
+                if not recorded:  # the stream was closed or cancelled
                     await self._record_external_attempt(
                         reservation,
                         model=model,
@@ -1516,6 +1552,7 @@ class LLMService:
                         content=content,
                         provider_usage=usage,
                         failed=True,
+                        billable=True,
                         additional_prompt_tokens=tool_schema_tokens,
                         aac_budget=aac_budget,
                     )

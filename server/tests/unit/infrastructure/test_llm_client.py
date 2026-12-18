@@ -6,7 +6,7 @@ import httpx
 import instructor
 import pytest
 import tiktoken
-from openai import APIConnectionError, BadRequestError
+from openai import APIConnectionError, APITimeoutError, BadRequestError
 from pydantic import BaseModel
 
 from common.exceptions import (
@@ -746,7 +746,6 @@ async def test_wrapped_provider_timeout_is_a_transient_transport_failure(
     llm_service, monkeypatch
 ):
     from instructor.core.exceptions import FailedAttempt, InstructorRetryException
-    from openai import APITimeoutError
 
     service, _, instructor_client, _, _ = llm_service
     monkeypatch.setattr("infrastructure.llm_client.asyncio.sleep", AsyncMock())
@@ -1176,3 +1175,38 @@ async def test_a_failed_model_list_is_not_fetched_again_on_every_call(llm_servic
     await service._load_model_list()
     assert raw_client.models.list.await_count == 1
     assert service._listed_windows == {}
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+@pytest.mark.parametrize(
+    ("error", "charged"),
+    [
+        # Sent, and possibly processed: the spending cap counts the estimate.
+        (lambda request: APITimeoutError(request=request), True),
+        # Never reached the provider: nothing is billed.
+        (lambda request: APIConnectionError(request=request), False),
+    ],
+)
+async def test_a_failed_call_is_charged_only_when_the_provider_may_bill_it(
+    llm_service, monkeypatch, error, charged,
+):
+    service, raw_client, _, _, _ = llm_service
+    await service.spending_ledger.update_settings(LLMSpendingBudgetSettings(
+        fallback_pricing=LLMModelPricing(
+            input_usd_per_million_tokens=1.0, output_usd_per_million_tokens=1.0,
+        ),
+    ))
+    raw_client.chat.completions.create.side_effect = error(
+        httpx.Request("POST", "https://example.test/v1/chat/completions")
+    )
+
+    async def no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr("infrastructure.llm_client.asyncio.sleep", no_sleep)
+    with pytest.raises(LLMProviderError):
+        await service.generate_text(system="system", user="user")
+
+    snapshot = await service.spending_snapshot()
+    assert (snapshot["spent_usd"] > 0) is charged
