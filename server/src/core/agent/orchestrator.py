@@ -38,6 +38,9 @@ PUBLIC_AGENT_ERROR_MESSAGE = (
     "The agent couldn't complete this request. Please try again."
 )
 
+# Document focus applies only once a project has this many documents.
+FOCUS_MIN_DOCUMENTS = 5
+
 
 class AgentOrchestrator:
     """
@@ -397,9 +400,19 @@ class AgentOrchestrator:
             )
             if persisted.target_type == "document" and persisted.selection is not None:
                 target["selection"] = persisted.selection
+            behavior = persisted.behavior
+            # With only a few documents the agent can search them all, so
+            # focus would only hide the rest. A quoted passage still reaches
+            # the agent, without the restriction.
+            if len(await context.document_service.list_documents(
+                limit=FOCUS_MIN_DOCUMENTS
+            )) < FOCUS_MIN_DOCUMENTS:
+                if "selection" not in target:
+                    return None
+                behavior = "prefer"
             return create_document_focus(
                 mode=("request" if persisted.mode == "request" else "pinned"),
-                behavior=persisted.behavior,
+                behavior=behavior,
                 created_at=persisted.created_at,
                 **target,
             )

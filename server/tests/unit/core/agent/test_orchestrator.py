@@ -584,6 +584,9 @@ async def test_orchestrator_resolves_session_document_focus_without_querying_pos
     }
 
     class FocusDocumentService:
+        async def list_documents(self, *, limit):
+            return [{}] * limit  # enough documents for focus to apply
+
         async def resolve_focus_target(self, **kwargs):
             assert kwargs == {
                 "document_id": None,
@@ -696,10 +699,56 @@ async def test_orchestrator_stops_restricted_focus_without_document_service():
 
 @pytest.mark.runtime
 @pytest.mark.no_network
+async def test_focus_does_not_apply_in_a_project_with_few_documents():
+    context = FakeSession()
+
+    class SmallProject:
+        async def list_documents(self, *, limit):
+            return [{}] * 4
+
+        async def resolve_focus_target(self, **kwargs):
+            return {
+                "target_type": "document",
+                "document_id": "document-1",
+                "relative_path": "docs/notes.md",
+            }
+
+    context.document_service = SmallProject()
+    focus = {
+        "mode": "request",
+        "behavior": "restrict",
+        "target_type": "document",
+        "document_id": "document-1",
+        "relative_path": "docs/notes.md",
+        "created_at": "2026-06-22T12:00:00+00:00",
+    }
+    orchestrator = make_orchestrator(context)
+
+    # The agent searches all four documents instead.
+    assert await orchestrator._resolve_document_focus(context, focus) is None
+
+    # A quoted passage still reaches the agent, without the restriction.
+    quoted = await orchestrator._resolve_document_focus(context, {
+        **focus,
+        "selection": {
+            "content_hash": "a" * 64,
+            "parse_snapshot_id": "snapshot-1",
+            "locator": {"kind": "text_lines", "start_line": 2, "end_line": 3},
+        },
+    })
+    assert quoted is not None and quoted.selection is not None
+    assert quoted.behavior == "prefer"
+
+
+@pytest.mark.runtime
+@pytest.mark.no_network
 async def test_orchestrator_preserves_canonical_request_document_selection():
     context = FakeSession()
 
     class FocusDocumentService:
+        async def list_documents(self, *, limit):
+            return [{}] * limit  # enough documents for focus to apply
+
         async def resolve_focus_target(self, **kwargs):
             assert kwargs == {
                 "document_id": "document-1",
@@ -787,6 +836,9 @@ async def test_orchestrator_runs_with_a_selected_document_passage(monkeypatch):
     )
 
     class FocusDocumentService:
+        async def list_documents(self, *, limit):
+            return [{}] * limit  # enough documents for focus to apply
+
         async def resolve_focus_target(self, **kwargs):
             return {
                 "target_type": "document",
