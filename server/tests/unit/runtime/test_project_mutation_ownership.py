@@ -19,6 +19,7 @@ def make_manager():
     manager.active_projects = {}
     manager._project_leases = {}
     manager._project_shutdown_tasks = {}
+    manager._idle_shutdowns = {}
     manager._sandbox_manager = None
     manager.maintenance_service = SimpleNamespace(lock=asyncio.Lock())
 
