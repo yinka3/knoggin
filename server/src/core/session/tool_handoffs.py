@@ -152,7 +152,9 @@ class ToolHandoffs:
         return dict(item)
 
     async def resume(self) -> None:
-        """After a restart: work that was running is gone, so mark it."""
+        """After a restart: work that was running is gone, so mark it. A
+        finished item whose report turn never ran (the server stopped
+        first) reports again."""
 
         if self._store is None:
             return
@@ -164,6 +166,18 @@ class ToolHandoffs:
                 item.update(state="interrupted", finished_at=get_now_iso())
                 await self._persist(item)
             self._remember(item)
+            if item["state"] != "interrupted" and not await self._store.report_in_chat(
+                item["session_id"], "item_id", item["item_id"]
+            ):
+                self._tasks[item["item_id"]] = asyncio.create_task(
+                    self._deliver(item), name=f"tool-handoff-report:{item['item_id']}"
+                )
+
+    async def _deliver(self, item: dict[str, Any]) -> None:
+        try:
+            await self._report(item)
+        finally:
+            self._tasks.pop(item["item_id"], None)
 
     async def shutdown(self) -> None:
         self._closed = True

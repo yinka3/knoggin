@@ -213,6 +213,49 @@ async def test_handed_off_work_cut_off_by_a_restart_is_interrupted(real_postgres
 @pytest.mark.storage
 @pytest.mark.requires_postgres
 @pytest.mark.no_network
+async def test_a_handoff_report_lost_to_a_restart_is_sent_again(real_postgres_client):
+    from common.schema.settings import RootConfig
+    from core.session.tool_handoffs import ToolHandoffs
+
+    pg = real_postgres_client
+    await _seed(pg)
+    reports = []
+
+    class Chat:
+        async def queue_report(self, content, *, origin, metadata):
+            reports.append(metadata["item_id"])
+
+    async def chat(_session_id):
+        return Chat()
+
+    sessions = SimpleNamespace(pg=pg, user_name="ada", get_or_resume_session=chat)
+    config = SimpleNamespace(config=RootConfig())
+
+    async def build():
+        return "built"
+
+    first = ToolHandoffs(sessions, config)
+    item = first.adopt(asyncio.create_task(build()), project_id="p1",
+                       session_id="parent", tool="run_command", label="build")
+    await asyncio.wait_for(asyncio.gather(*first._tasks.values()), timeout=5)
+    assert reports == [item["item_id"]]
+
+    # Queued is not delivered: a restart before the report turn ran sends it again.
+    again = ToolHandoffs(sessions, config)
+    await again.resume()
+    await asyncio.wait_for(asyncio.gather(*again._tasks.values()), timeout=5)
+    assert reports == [item["item_id"]] * 2 and again._tasks == {}
+
+    # Once the turn ran, the next start finds nothing left to do.
+    await _report_turn_ran(pg, "item_id", item["item_id"])
+    last = ToolHandoffs(sessions, config)
+    await last.resume()
+    assert last._tasks == {} and len(reports) == 2
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
 async def test_old_finished_work_is_deleted_and_old_unfinished_work_still_loads(
     real_postgres_client,
 ):
