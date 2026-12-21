@@ -1008,26 +1008,37 @@ class ProjectManager:
     async def _remove_workspace_locked(
         self, project_id: str, name: str
     ) -> dict[str, WorkspaceSettings] | None:
-        row = await self.pg.fetch_one(
-            """SELECT EXISTS (
+        # One statement checks for documents and removes the workspace, so a
+        # file indexed in between cannot slip past a separate check.
+        has_documents = """EXISTS (
                    SELECT 1 FROM public.project_documents
                    WHERE project_id = %(project_id)s AND status <> 'deleted'
                      AND starts_with(relative_path, %(name)s || '/')
-               ) AS has_documents""",
-            {"project_id": project_id, "name": name},
-        )
-        if row["has_documents"]:
-            raise WorkspaceConflictError(f"Workspace '{name}' still has documents")
+               )"""
+        params = {"user_name": self.user_name, "project_id": project_id, "name": name}
         row = await self.pg.fetch_one(
-            """UPDATE public.projects
+            f"""UPDATE public.projects
                SET workspaces = workspaces - %(name)s, updated_at = now()
                WHERE user_name = %(user_name)s AND project_id = %(project_id)s
                  AND status = 'active'
                  AND workspaces ? %(name)s
+                 AND NOT {has_documents}
                RETURNING workspaces""",
-            {"user_name": self.user_name, "project_id": project_id, "name": name},
+            params,
         )
-        return None if row is None else parse_workspaces(row["workspaces"])
+        if row is not None:
+            return parse_workspaces(row["workspaces"])
+        row = await self.pg.fetch_one(
+            f"""SELECT {has_documents} AS has_documents
+               FROM public.projects
+               WHERE user_name = %(user_name)s AND project_id = %(project_id)s
+                 AND status = 'active'
+                 AND workspaces ? %(name)s""",
+            params,
+        )
+        if row is not None and row["has_documents"]:
+            raise WorkspaceConflictError(f"Workspace '{name}' still has documents")
+        return None
 
     async def _mutate_project(self, operation, *args, **kwargs):
         """Keep admission excluded until an already-started mutation settles."""
