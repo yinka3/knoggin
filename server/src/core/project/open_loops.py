@@ -25,6 +25,8 @@ LOOP_KINDS = ("commitment", "follow_up", "hypothesis")
 HYPOTHESIS_DAYS = 30
 MAX_FIRED = 5
 MAX_OPEN_PER_PROJECT = 50
+LIST_STATUSES = ("open", "closed", "all")
+MAX_LISTED = 200
 _MAX_TERMS = 5
 
 
@@ -153,6 +155,48 @@ class OpenLoopStore:
             },
         )
         return updated == 1
+
+    async def list_loops(self, *, status: str = "open", limit: int = 50) -> List[Dict[str, Any]]:
+        """The project's loops, newest first: open ones, closed ones, or all.
+
+        An open loop past its expiry no longer fires; it is listed as expired.
+        """
+        if status not in LIST_STATUSES:
+            raise ValueError(f"status must be one of {', '.join(LIST_STATUSES)}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LISTED:
+            raise ValueError(f"limit must be 1 to {MAX_LISTED}")
+        rows = await self.client.fetch_all(
+            """
+            SELECT loop_id, agent_id, kind, statement, due_at, mention_terms,
+                   at_next_session, status, close_note, source_session_id,
+                   source_message_id, last_surfaced_session_id, last_surfaced_at,
+                   created_at, expires_at, closed_at,
+                   (status = 'open' AND expires_at IS NOT NULL AND expires_at <= now())
+                       AS expired
+            FROM public.project_open_loops
+            WHERE project_id = %(project_id)s AND user_name = %(user_name)s
+              AND (%(status)s = 'all' OR (%(status)s = 'open') = (status = 'open'))
+            ORDER BY created_at DESC, loop_id
+            LIMIT %(limit)s
+            """,
+            {
+                "project_id": self.project_id, "user_name": self.user_name,
+                "status": status, "limit": limit,
+            },
+        )
+        return [dict(row) for row in rows or []]
+
+    async def delete(self, loop_id: str) -> bool:
+        """Remove a loop entirely, open or closed; False if it is not in this project."""
+        deleted = await self.client.execute(
+            """
+            DELETE FROM public.project_open_loops
+            WHERE loop_id = %(loop_id)s AND project_id = %(project_id)s
+              AND user_name = %(user_name)s
+            """,
+            {"loop_id": loop_id, "project_id": self.project_id, "user_name": self.user_name},
+        )
+        return deleted == 1
 
     async def fire(self, *, query: str, session_id: str) -> List[Dict[str, Any]]:
         """The loops that fire for this run, marked as shown in this chat."""

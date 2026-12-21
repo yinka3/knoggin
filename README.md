@@ -99,7 +99,9 @@ Web pages the assistant reads are kept in the database for 7 days, per project, 
 
 Each agent also keeps a Brain: what it has learned about working with you across projects, such as how you like answers, words you use for things, which tools tend to help, and its past questions. You don't edit it directly; correcting or forgetting your messages, Context, or graph reaches it, and items fade unless they keep being confirmed. `DELETE /v1/agents/{agent_id}/brain` wipes an agent's Brain permanently: there is no undo, because its snapshots are deleted too. The agent keeps its identity and persona, and the follow-ups it owes in each project stay with those projects.
 
-Each project also tracks what it has been about lately, so the assistant searches those people and things first and is told about them at the start of a run. This comes from the entities your messages mention, what its answers cite, and the project's Context, and fades by half every two weeks. Nothing new is written apart from a list of what each answer cited. Forgetting a message takes back what it added, and deleting the project deletes it all.
+Each project also tracks what it has been about lately, so the assistant searches those people and things first and is told about them at the start of a run. This comes from the entities your messages mention, what its answers cite, and the project's Context, and fades by half every two weeks. Nothing new is written apart from a list of what each answer cited. Forgetting a message takes back what it added, and deleting the project deletes it all. `GET /v1/projects/{project_id}/focus` shows it.
+
+The follow-ups an agent owes in a project are listed at `GET /v1/projects/{project_id}/open-loops` (`?status=open|closed|all`). You can close one with `POST .../open-loops/{loop_id}/close` (`{"outcome": "done" | "dropped", "note": "..."}`) or remove it with `DELETE .../open-loops/{loop_id}`.
 
 The language model is the exception. By default Knoggin uses OpenRouter, so this text is sent to the model provider you configure:
 

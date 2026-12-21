@@ -115,3 +115,50 @@ async def test_forgetting_the_message_a_loop_answered_forgets_the_loop(real_post
         "SELECT statement FROM public.project_open_loops ORDER BY statement"
     )
     assert [row["statement"] for row in rows] == ["Unrelated."]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_the_user_can_list_loops_by_status_and_remove_them(real_postgres_client):
+    await _seed(real_postgres_client)
+    store = _store(real_postgres_client)
+    done = await store.open(kind="commitment", statement="Send the notes.",
+                            session_id="chat-1", agent_id="agent-1", at_next_session=True)
+    lapsed = await store.open(kind="hypothesis", statement="Maybe antivirus.",
+                              session_id="chat-1", mention_terms=["antivirus"])
+    waiting = await store.open(kind="follow_up", statement="Ask about Sarah.",
+                               session_id="chat-1", source_message_id=41,
+                               due_at=datetime.now(timezone.utc) + timedelta(days=2))
+    await store.close(str(done["loop_id"]), outcome="done", note="Sent.")
+    await real_postgres_client.execute(
+        "UPDATE public.project_open_loops SET expires_at = now() - interval '1 day' "
+        "WHERE loop_id = %s", (lapsed["loop_id"],)
+    )
+
+    open_loops = await store.list_loops()
+    assert [loop["statement"] for loop in open_loops] == ["Ask about Sarah.", "Maybe antivirus."]
+    assert [loop["expired"] for loop in open_loops] == [False, True]
+    assert open_loops[0]["source_message_id"] == 41
+    [closed] = await store.list_loops(status="closed")
+    assert (closed["status"], closed["close_note"], closed["agent_id"]) == (
+        "done", "Sent.", "agent-1"
+    )
+    assert closed["expired"] is False and closed["closed_at"] is not None
+    assert len(await store.list_loops(status="all")) == 3
+    assert len(await store.list_loops(status="all", limit=1)) == 1
+    # Another user's project shows nothing.
+    assert await _store(real_postgres_client, "p3", "bob").list_loops(status="all") == []
+    for bad, message in (({"status": "maybe"}, "status must be"), ({"limit": 0}, "limit"),
+                         ({"limit": 201}, "limit"), ({"limit": True}, "limit")):
+        with pytest.raises(ValueError, match=message):
+            await store.list_loops(**bad)
+
+    # Removing works on open and closed loops, once, and only in this project.
+    assert not await _store(real_postgres_client, "p3", "bob").delete(str(waiting["loop_id"]))
+    assert await store.delete(str(waiting["loop_id"]))
+    assert await store.delete(str(done["loop_id"]))
+    assert not await store.delete(str(done["loop_id"]))
+    assert [loop["statement"] for loop in await store.list_loops(status="all")] == [
+        "Maybe antivirus."
+    ]
