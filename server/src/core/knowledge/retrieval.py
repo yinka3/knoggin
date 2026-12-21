@@ -309,8 +309,11 @@ class KnowledgeRetrieval:
             }
 
         # Both channels contribute: a weak semantic hit must not suppress an
-        # exact keyword match. Retrieve a bounded pool before rank fusion.
-        candidate_limit = offset + (
+        # exact keyword match. Retrieve a bounded pool before rank fusion. The
+        # pool must not depend on the offset: fusing a differently sized pool
+        # reorders results, so later pages would repeat or skip earlier ones.
+        # Every page slices the same ranking; past the pool, results end.
+        candidate_limit = (
             self._search_settings.episode_page_size
             * self._search_settings.episode_candidate_pages
         )
@@ -380,8 +383,8 @@ class KnowledgeRetrieval:
                 seen.add(key)
                 by_id[key] = episode
                 scores[key] = scores.get(key, 0.0) + 1.0 / (fusion_k + rank)
-        # Stable ties preserve lexical candidates first, without imposing a
-        # blanket recency penalty on legitimate historical questions.
+        # Ties keep first-seen order (lexical candidates first), which is fixed
+        # for a fixed pool, and carry no recency penalty on historical questions.
         ranked = [by_id[key] for key in sorted(scores, key=lambda key: -scores[key])]
         page_end = offset + page_size
         episodes = ranked[offset:page_end]

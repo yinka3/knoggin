@@ -735,3 +735,74 @@ async def test_listing_events_pages_by_date_and_hides_internal_ids():
         "in_range": "inside",
     }
     assert result["has_more"] is True and result["next_offset"] == 6
+
+
+class _PooledHybridStore(EpisodeStore):
+    """Honors the requested pool size, as the real store does."""
+
+    def __init__(self, lexical, semantic):
+        self.lexical = lexical
+        self.semantic = semantic
+        self.limits = []
+
+    async def search_project_episodes_by_events(self, _query, **_scope):
+        return []
+
+    async def search_project_episodes(self, _query, *, limit, **_scope):
+        self.limits.append(limit)
+        return [episode_card(i) for i in self.lexical[:limit]]
+
+    async def search_project_episodes_by_embedding(self, _embedding, *, limit, **_scope):
+        self.limits.append(limit)
+        return [(episode_card(i), 0.9) for i in self.semantic[:limit]]
+
+
+class _Embedder:
+    async def encode_query(self, _query):
+        return [0.1] * 768
+
+
+async def test_hybrid_episode_pages_are_slices_of_one_stable_ranking():
+    # Keyword and semantic orders disagree, so fusing a pool that grows with
+    # the offset would reorder results between pages.
+    lexical = [f"l{i}" for i in range(60)]
+    semantic = [f"s{i}" for i in range(60)]
+    store = _PooledHybridStore(lexical, semantic)
+    tool = EpisodeTool()
+    tool.embedding_service = _Embedder()
+    tool.knowledge_store = store
+    pool = 30  # episode_page_size (10) * episode_candidate_pages (3)
+
+    # Equal fusion scores at each rank; ties keep lexical first.
+    expected = []
+    for rank in range(pool):
+        expected += [lexical[rank], semantic[rank]]
+
+    seen, offset, pages = [], 0, 0
+    while offset is not None:
+        result = await tool.episode_check("art", session_id="session-1", offset=offset)
+        if result["resolution"] == "no_more_episodes":
+            break
+        seen += [e["episode_id"] for e in result["results"][0]["episodes"]]
+        offset = result["next_offset"]
+        pages += 1
+
+    assert seen == expected
+    assert len(set(seen)) == len(seen)
+    assert pages == 6
+    # The pool is the same for every page.
+    assert set(store.limits) == {pool}
+
+
+async def test_hybrid_episode_pages_end_past_the_candidate_pool():
+    store = _PooledHybridStore([f"l{i}" for i in range(60)], [])
+    tool = EpisodeTool()
+    tool.embedding_service = _Embedder()
+    tool.knowledge_store = store
+
+    last = await tool.episode_check("art", session_id="session-1", offset=20)
+    beyond = await tool.episode_check("art", session_id="session-1", offset=30)
+
+    assert last["has_more"] is False and last["next_offset"] is None
+    assert beyond["resolution"] == "no_more_episodes"
+    assert beyond["has_more"] is False and beyond["next_offset"] is None
