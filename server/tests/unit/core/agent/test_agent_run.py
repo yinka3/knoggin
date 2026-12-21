@@ -960,6 +960,110 @@ def test_a_call_without_item_positions_is_cited_as_a_whole():
     assert [source.cited for source in run.sources_with_citations()] == [True]
 
 
+def _admit_like_the_executor(run, tool, call_id, result):
+    """Admit a tool result and capture its sources, as the executor does."""
+
+    from core.agent.sources.tool_results import capture_tool_source_candidates
+
+    admission = run.accumulate_tool_result(tool, result)
+    run.note_admitted_call(tool, call_id, {}, admission)
+    run.record_sources(capture_tool_source_candidates(
+        run, SimpleNamespace(name=tool, call_id=call_id), result
+    ))
+    return admission
+
+
+def _catalogued(path):
+    return {"document_id": f"doc-{path}", "project_id": "project-1", "relative_path": path}
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_grep_match_file_passage_or_command_output_can_be_cited_by_its_handle():
+    from core.agent.notebook_renderer import rendered_handles
+    from core.agent.tools.commands import _with_output_source
+    from core.agent.tools.workspace import _file_source_context
+
+    run = make_run()
+
+    def match(path, line, text):
+        return {"path": path, "line": line, "text": text, "source_context":
+                _file_source_context(_catalogued(path), excerpt=text,
+                                     content_hash="b" * 64, start_line=line, end_line=line)}
+
+    grep = {"data": {"matches": [
+        match("app/a.py", 3, "def alpha():"),
+        {"path": "build/out.js", "line": 9, "text": "alpha()"},  # not catalogued
+        match("app/b.py", 7, "alpha()  # the call"),
+    ]}}
+    read = {"data": {
+        "relative_path": "app/c.py", "content": "x = 1\ny = 2\n",
+        "content_hash": "c" * 64, "start_line": 4, "end_line": 5, "total_lines": 5,
+        "source_context": _file_source_context(
+            _catalogued("app/c.py"), excerpt="x = 1\ny = 2\n", content_hash="c" * 64,
+            start_line=4, end_line=5),
+    }}
+    command = {"data": _with_output_source(
+        {"exit_code": 1, "stdout": "", "stderr": "1 failed"},
+        command="pytest -q", network=False, workspace="app",
+    )}
+
+    grep_admission = _admit_like_the_executor(run, "grep_project_files", "call-1", grep)
+    _admit_like_the_executor(run, "read_project_file", "call-2", read)
+    _admit_like_the_executor(run, "run_workspace_command", "call-3", command)
+
+    # Matches sit after the result itself; the uncatalogued one is no source.
+    assert [position for position, _ in grep_admission.positions] == [1, 3]
+    handles = rendered_handles(run.notebook)
+    assert {"FL1", "FL2", "FL3", "CMD1"} <= set(handles)
+    rendered = run.notebook.render()
+    assert "FL2 app/b.py [lines 7-7]: alpha()  # the call" in rendered
+    assert "CMD1 `pytest -q` in app:" in rendered and "1 failed" in rendered
+    assert "build/out.js" not in rendered
+
+    run.note_answer_citations(["FL2", "CMD1"], None, "project_files")
+
+    cited = {
+        (source.tool_call_id, source.result_position)
+        for source in run.sources_with_citations() if source.cited
+    }
+    assert cited == {("call-1", 3), ("call-3", 0)}
+    assert run.cited_call_ids() == {"call-1", "call-3"}
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_file_read_held_in_the_notebook_is_not_shown_twice_in_the_prompt():
+    from core.agent.prompt_context import build_user_message
+    from core.agent.tools.workspace import _file_source_context
+
+    run = make_run()
+    content = "SECRET_LINE = 42\n"
+    passage = {
+        "relative_path": "app/c.py", "content": content, "content_hash": "c" * 64,
+        "start_line": 1, "end_line": 1, "total_lines": 80, "truncated": True,
+    }
+    held = {"data": {**passage, "source_context": _file_source_context(
+        _catalogued("app/c.py"), excerpt=content, content_hash="c" * 64,
+        start_line=1, end_line=1)}}
+    run.accumulate_tool_result("read_project_file", held)
+
+    message = build_user_message(
+        run, [{"tool": "read_project_file", "result": {"data": passage}}]
+    )
+
+    assert message.count("SECRET_LINE") == 1  # only in the notebook
+    assert "Read app/c.py lines 1-1 of 80. More follows" in message
+
+    # A file the catalog leaves out has no notebook entry, so it is shown.
+    other = make_run()
+    other.accumulate_tool_result("read_project_file", {"data": passage})
+    message = build_user_message(
+        other, [{"tool": "read_project_file", "result": {"data": passage}}]
+    )
+    assert message.count("SECRET_LINE") == 1 and not other.notebook.has_any()
+
+
 @pytest.mark.unit
 @pytest.mark.no_network
 def test_a_search_s_learned_rewording_is_tied_to_its_call_when_admitted():

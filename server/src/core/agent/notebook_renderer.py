@@ -51,6 +51,9 @@ _REFERENCE_PREFIXES = {
     "observation_support": "O",
     "web_discoveries": "W",
     "web_reads": "WR",
+    # Not "F": research findings are F1, F2, and cite alongside handles.
+    "file_passages": "FL",
+    "command_outputs": "CMD",
     "action": "A",
 }
 
@@ -127,6 +130,12 @@ Web reads:
 {% for item in web_reads %}- {{ item.reference }}{% if item.title %} {{ item.title }}{% endif %}{% if item.url %}: {{ item.url }}{% endif %}{% if item.content %} — read passage: {{ item.content }}{% endif %}{% if item.locator %} [{{ item.locator }}]{% endif %}
 {% if item.continuation %}  continuation: {{ item.continuation }}
 {% endif %}{{ '\n' }}
+{% endfor %}{% endif %}{% if file_passages %}
+Project files read:
+{% for item in file_passages %}- {{ item.reference }} {{ item.path }}{% if item.locator %} [{{ item.locator }}]{% endif %}: {{ item.content }}{{ '\n' }}
+{% endfor %}{% endif %}{% if command_outputs %}
+Command output:
+{% for item in command_outputs %}- {{ item.reference }} `{{ item.command }}`{% if item.workspace %} in {{ item.workspace }}{% endif %}: {{ item.content }}{{ '\n' }}
 {% endfor %}{% endif %}{% if actions %}
 Actions:
 {% for item in actions %}- {{ item.reference }} {{ item.tool }}{% if item.result %}: {{ item.result }}{% endif %}{{ '\n' }}
@@ -209,6 +218,8 @@ class _ReferenceLocalizer:
         web = evidence.get("web", {})
         yield "web_discoveries", web.get("discoveries", {})
         yield "web_reads", web.get("reads", {})
+        yield "file_passages", evidence.get("files", {})
+        yield "command_outputs", evidence.get("commands", {})
 
     @staticmethod
     def _episode_handles(
@@ -716,6 +727,14 @@ def _record_list(
                 )
             else:
                 item["content"] = _safe_text(item.get("content") or "")
+        elif section == "file_passages":
+            item["path"] = _safe_text(item.get("relative_path") or "")
+            item["locator"] = _result_locator(item)
+            item["content"], _ = _passage_text(item.get("content") or "", passage_limit)
+        elif section == "command_outputs":
+            item["command"] = _safe_text(item.get("command") or "")
+            item["workspace"] = _safe_text(item.get("workspace") or "")
+            item["content"], _ = _passage_text(item.get("content") or "", passage_limit)
         values.append(item)
     return values
 
@@ -815,6 +834,14 @@ def _render_context(
         ),
         "web_reads": _record_list(
             web["reads"], localizer, section="web_reads", passage_limit=passage_limit,
+        ),
+        "file_passages": _record_list(
+            evidence["files"], localizer, section="file_passages",
+            passage_limit=passage_limit,
+        ),
+        "command_outputs": _record_list(
+            evidence["commands"], localizer, section="command_outputs",
+            passage_limit=passage_limit,
         ),
         "actions": actions,
         "possible_next_steps": possible_next_steps,

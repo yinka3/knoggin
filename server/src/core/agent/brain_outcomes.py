@@ -20,8 +20,7 @@ if TYPE_CHECKING:
     from core.agent.run import AdmittedCall, AgentRun
 
 # Tools whose results enter the run notebook, so the answer can cite them.
-# Other tools (file reads, commands, writes) cannot be cited by handle, so
-# their usefulness is not measured yet.
+# Writes and other actions are not measured.
 CITABLE_TOOLS = frozenset({
     "search_knowledge_messages",
     "search_knowledge_entities",
@@ -41,6 +40,20 @@ CITABLE_TOOLS = frozenset({
     "search_news",
     "read_web_page",
     "load_project_topic_context",
+    "read_project_file",
+    "grep_project_files",
+    "run_workspace_command",
+    "run_approved_command",
+})
+
+# Tools whose result is citable only sometimes: a file the catalog leaves
+# out, or a command that was denied or moved to the background, gives the
+# answer nothing to cite. Such a call is not counted against the tool.
+SOMETIMES_CITABLE_TOOLS = frozenset({
+    "read_project_file",
+    "grep_project_files",
+    "run_workspace_command",
+    "run_approved_command",
 })
 
 # Searches over the user's own material, where their words matter. Web
@@ -206,7 +219,9 @@ def derive_outcome(run: "AgentRun") -> BrainOutcome:
     question_type = run.question_type or "other"
     counts: dict[str, list[int]] = {}
     for call in run.admitted_calls:
-        if call.tool_name in CITABLE_TOOLS:
+        if call.tool_name in CITABLE_TOOLS and (
+            call.references or call.tool_name not in SOMETIMES_CITABLE_TOOLS
+        ):
             tally = counts.setdefault(call.tool_name, [0, 0])
             tally[0] += 1
             tally[1] += call.call_id in cited_calls

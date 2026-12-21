@@ -62,7 +62,7 @@ def test_a_run_yields_tool_counts_rewordings_and_vocabulary_results():
     calls = [
         _call("c1", "search_knowledge_messages", "the DB migration"),
         _call("c2", "search_knowledge_messages", "Postgres migration"),
-        _call("c3", "read_project_file"),  # not citable: not counted
+        _call("c3", "create_project_file"),  # a write: not counted
         _call("c4", "search_episodes", "launch"),
     ]
     run = _run(calls, cited={"c2"}, applied=[("c4", "x -> y"), ("gone", "z -> w")])
@@ -77,6 +77,28 @@ def test_a_run_yields_tool_counts_rewordings_and_vocabulary_results():
     # Only applications to admitted calls count.
     assert outcome.vocabulary_results == [VocabularyResult("x -> y", False)]
     assert not outcome.is_empty()
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_file_or_command_call_counts_only_when_it_gave_something_to_cite():
+    uncatalogued = AdmittedCall(
+        tool_name="read_project_file", call_id="c2", args={}, references=(),
+    )
+    calls = [
+        _call("c1", "grep_project_files"),
+        uncatalogued,
+        _call("c3", "read_project_file"),
+        _call("c4", "run_workspace_command"),
+    ]
+
+    outcome = derive_outcome(_run(calls, cited={"c1", "c4"}, question_type="project_files"))
+
+    assert outcome.tool_uses == [
+        ToolUse("project_files", "grep_project_files", 1, 1),
+        ToolUse("project_files", "read_project_file", 1, 0),
+        ToolUse("project_files", "run_workspace_command", 1, 1),
+    ]
 
 
 @pytest.mark.unit

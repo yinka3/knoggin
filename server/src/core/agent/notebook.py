@@ -31,7 +31,12 @@ _EVIDENCE_SECTIONS = (
     "observation_supports",
     "web_discoveries",
     "web_reads",
+    "file_passages",
+    "command_outputs",
 )
+# A grep can return 100 matches; only this many become citable entries, so
+# one search cannot crowd everything else out of the notebook.
+_MAX_GREP_MATCHES_ADMITTED = 20
 _ALL_SECTIONS = _KNOWLEDGE_SECTIONS + _EVIDENCE_SECTIONS
 _GROUNDED_KNOWLEDGE_SECTIONS = ("relationships", "episodes", "paths")
 _ACTION_TOOLS = frozenset(
@@ -78,6 +83,8 @@ class NotebookCapacity:
     max_observation_supports: int = 8
     max_web_discoveries: int = 12
     max_web_reads: int = 12
+    max_file_passages: int = 40
+    max_command_outputs: int = 12
     max_actions: int = 12
     max_next_steps: int = 12
     max_summary_chars: int = 4000
@@ -104,6 +111,12 @@ class NotebookCapacity:
                 limits, "max_accumulated_web_discoveries", 12
             ),
             max_web_reads=_positive_limit(limits, "max_accumulated_web_reads", 12),
+            max_file_passages=_positive_limit(
+                limits, "max_accumulated_file_passages", 40
+            ),
+            max_command_outputs=_positive_limit(
+                limits, "max_accumulated_command_outputs", 12
+            ),
             max_actions=_positive_limit(limits, "max_accumulated_actions", 12),
             max_next_steps=_positive_limit(limits, "max_accumulated_next_steps", 12),
             max_summary_chars=_positive_limit(
@@ -257,6 +270,8 @@ class RunNotebook:
             "observation_supports": self.capacity.max_observation_supports,
             "web_discoveries": self.capacity.max_web_discoveries,
             "web_reads": self.capacity.max_web_reads,
+            "file_passages": self.capacity.max_file_passages,
+            "command_outputs": self.capacity.max_command_outputs,
             "actions": self.capacity.max_actions,
             "possible_next_steps": self.capacity.max_next_steps,
         }
@@ -405,6 +420,18 @@ class RunNotebook:
                     return f"observation_support:{identifier}"
         if section in {"web_discoveries", "web_reads"}:
             return self._hash_ref(section, self._source_identity(item))
+        if section == "file_passages":
+            return self._hash_ref(
+                section,
+                {
+                    key: item.get(key)
+                    for key in ("relative_path", "content_hash", "start_line", "end_line")
+                },
+            )
+        if section == "command_outputs":
+            return self._hash_ref(
+                section, {key: item.get(key) for key in ("command", "content_hash")}
+            )
         return self._hash_ref(section, item)
 
     @staticmethod
@@ -671,6 +698,50 @@ class RunNotebook:
             return None
         return self._upsert(section, item)
 
+    def _add_file_passage(self, item: object) -> str | None:
+        """A passage of a catalogued file, from the source the tool recorded.
+
+        Only an item carrying a source becomes an entry: a file the catalog
+        leaves out is still read, but it is not cited.
+        """
+
+        source = item.get("source_context") if isinstance(item, dict) else None
+        if not isinstance(source, dict) or not source.get("content_hash"):
+            return None
+        locator = source.get("locator") or {}
+        metadata = source.get("metadata") or {}
+        excerpt = source.get("excerpt")
+        if not isinstance(excerpt, str) or not excerpt.strip():
+            return None
+        return self._upsert(
+            "file_passages",
+            {
+                "relative_path": str(metadata.get("relative_path") or ""),
+                "start_line": locator.get("start_line"),
+                "end_line": locator.get("end_line"),
+                "content": excerpt,
+                "content_hash": source["content_hash"],
+            },
+        )
+
+    def _add_command_output(self, item: object) -> str | None:
+        """A finished command's output, from the source the tool recorded."""
+
+        source = item.get("source_context") if isinstance(item, dict) else None
+        if not isinstance(source, dict) or not source.get("content_hash"):
+            return None
+        metadata = source.get("metadata") or {}
+        return self._upsert(
+            "command_outputs",
+            {
+                "command": str(metadata.get("command") or "command"),
+                "exit_code": metadata.get("exit_code"),
+                "workspace": metadata.get("workspace"),
+                "content": str(source.get("excerpt") or ""),
+                "content_hash": source["content_hash"],
+            },
+        )
+
     def _record_action(self, tool_name: str, data: Any) -> str:
         payload = {"tool": tool_name, "data": data}
         ref = self._hash_ref("action", payload)
@@ -877,6 +948,31 @@ class RunNotebook:
                     if ref:
                         references.append(ref)
                         positions.append((position, ref))
+        # Positions follow how sources are captured: a read or a command is
+        # item 0, and a grep's matches follow the result itself.
+        elif tool_name == "read_project_file":
+            ref = self._add_file_passage(data)
+            if ref:
+                references.append(ref)
+                positions.append((0, ref))
+        elif tool_name == "grep_project_files":
+            matches = data.get("matches") if isinstance(data, dict) else None
+            admitted = 0
+            for position, match in enumerate(
+                matches if isinstance(matches, list) else [], start=1
+            ):
+                if admitted >= _MAX_GREP_MATCHES_ADMITTED:
+                    break
+                ref = self._add_file_passage(match)
+                if ref:
+                    admitted += 1
+                    references.append(ref)
+                    positions.append((position, ref))
+        elif tool_name in {"run_workspace_command", "run_approved_command"}:
+            ref = self._add_command_output(data)
+            if ref:
+                references.append(ref)
+                positions.append((0, ref))
         elif tool_name == "load_project_topic_context":
             for topic_data in data.values() if isinstance(data, dict) else []:
                 if not isinstance(topic_data, dict):
@@ -1324,7 +1420,9 @@ class RunNotebook:
             self._orders[section] for section in _GROUNDED_KNOWLEDGE_SECTIONS
         ) or any(
             self._record_has_text(item)
-            for section in ("messages", "documents", "web_reads")
+            for section in (
+                "messages", "documents", "web_reads", "file_passages", "command_outputs",
+            )
             for item in self._section_values(section)
         ) or any(
             self._observation_support_has_text(item)
@@ -1396,6 +1494,14 @@ class RunNotebook:
                         reference: deepcopy(self._records["web_reads"][reference])
                         for reference in self._orders["web_reads"]
                     },
+                },
+                "files": {
+                    reference: deepcopy(self._records["file_passages"][reference])
+                    for reference in self._orders["file_passages"]
+                },
+                "commands": {
+                    reference: deepcopy(self._records["command_outputs"][reference])
+                    for reference in self._orders["command_outputs"]
                 },
             },
             "entity_pages": deepcopy(self._entity_pages),

@@ -637,3 +637,26 @@ def test_overflow_tries_smaller_carryover_when_a_larger_one_cannot_roll_over(
     assert len(rollovers) == 2
     assert result.accepted is True
     assert result.reason and result.reason.startswith("rolled_over")
+
+
+def test_a_large_grep_adds_a_bounded_number_of_citable_matches():
+    from core.agent.tools.workspace import _file_source_context
+
+    document = {"document_id": "doc-1", "project_id": "project-1", "relative_path": "a.py"}
+    matches = [
+        {"path": "a.py", "line": line, "text": f"hit {line}", "source_context":
+         _file_source_context(document, excerpt=f"hit {line}", content_hash="d" * 64,
+                              start_line=line, end_line=line)}
+        for line in range(1, 31)
+    ]
+    notebook = RunNotebook()
+
+    result = notebook.apply("grep_project_files", {"data": {"matches": matches}})
+
+    assert result.accepted is True
+    assert len(result.references) == 20
+    assert [position for position, _ in result.positions] == list(range(1, 21))
+    # The same match found again is the same entry.
+    again = notebook.apply("grep_project_files", {"data": {"matches": matches[:1]}})
+    assert again.references == result.references[:1]
+    assert len(notebook.section_items("file_passages")) == 20

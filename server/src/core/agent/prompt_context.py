@@ -174,6 +174,18 @@ def build_user_message(
                     msg += _empty_retrieval_guidance(tool, _enabled_tools(ctx))
             elif not data:
                 msg += _empty_retrieval_guidance(tool, _enabled_tools(ctx))
+            elif tool == "read_project_file" and _file_read_in_notebook(ctx, data):
+                # The passage is in the notebook with its handle; showing it
+                # here too would spend the prompt twice.
+                more = (
+                    " More follows: read on from the next line."
+                    if data.get("truncated") else ""
+                )
+                msg += (
+                    f"- `{tool}`: Read {data.get('relative_path') or 'the file'} lines "
+                    f"{data.get('start_line')}-{data.get('end_line')} of "
+                    f"{data.get('total_lines')}.{more} (See accumulated notebook below)\n"
+                )
             else:
                 msg += f"- `{tool}`: {_bounded_result_text(data)}\n"
 
@@ -182,6 +194,18 @@ def build_user_message(
         msg += build_evidence_context(ctx) if evidence_text is None else evidence_text
 
     return msg
+
+
+def _file_read_in_notebook(ctx: AgentRun, data: object) -> bool:
+    """Whether this file read's passage is held in the run notebook."""
+
+    if not isinstance(data, dict) or not data.get("content_hash"):
+        return False
+    return any(
+        item.get("content_hash") == data["content_hash"]
+        and item.get("start_line") == data.get("start_line")
+        for item in ctx.notebook.section_items("file_passages")
+    )
 
 
 def format_conversation_history(ctx: AgentRun) -> str:

@@ -1315,9 +1315,10 @@ TOOL_SCHEMAS = [
                         "maxItems": 30,
                         "items": {"type": "string", "minLength": 1},
                         "description": (
-                            "Notebook handles (such as D2, WR1, M3) of the evidence "
-                            "this answer relies on. Leave out what you looked at but "
-                            "did not use."
+                            "Notebook handles (such as D2, WR1, M3, FL1 for a file "
+                            "passage or grep match, CMD1 for command output) of the "
+                            "evidence this answer relies on. Leave out what you looked "
+                            "at but did not use."
                         ),
                     },
                     "question_type": {
