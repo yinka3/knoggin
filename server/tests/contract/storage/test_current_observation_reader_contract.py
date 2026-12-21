@@ -485,3 +485,50 @@ async def test_current_readers_exclude_retired_observations_and_history_retains_
         ("relationship_observation", "2"),
         ("message", "102"),
     }
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_evidence_leaves_out_forgotten_messages(real_postgres_client):
+    client = real_postgres_client
+    await _seed_observation_matrix(client)
+    # Message 103 also supports observation 1 and the first Context block,
+    # and message 102 is the only support of observation 2. Both are forgotten.
+    await client.execute(
+        """
+        INSERT INTO messages (
+            user_name, session_id, message_id, project_id, role, content,
+            timestamp_ms
+        ) VALUES ('ada', 'session-1', 103, 'project-1', 'user',
+                  'Ade said so again.', 1700000002000);
+        INSERT INTO relationship_observation_messages (
+            observation_id, project_id, message_id
+        ) VALUES (1, 'project-1', 103);
+        INSERT INTO project_context_block_supports (
+            block_id, project_id, message_id, session_id, support_kind
+        ) VALUES ('44444444-4444-4444-8444-444444444444', 'project-1', 103,
+                  'session-1', 'user_message');
+        UPDATE messages SET lifecycle_state = 'forgotten', forgotten_at = now()
+        WHERE message_id IN (102, 103);
+        """
+    )
+    evidence = EvidenceService(EvidenceTraversalReader(client))
+
+    def messages(bundle):
+        return [n.pointer.identifier for n in bundle.nodes if n.pointer.kind == "message"]
+
+    supported, only_forgotten = await evidence.for_relationship_observations(
+        [1, 2], user_name="ada", project_id="project-1"
+    )
+    block = await evidence.for_context_block(
+        "44444444-4444-4444-8444-444444444444", user_name="ada", project_id="project-1"
+    )
+    forgotten = await evidence.for_message(103, user_name="ada", project_id="project-1")
+    kept = await evidence.for_message(101, user_name="ada", project_id="project-1")
+
+    assert messages(supported) == ["101"]
+    assert [n.status for n in only_forgotten.nodes] == ["missing"]
+    assert messages(block) == ["101"]
+    assert [n.status for n in forgotten.nodes] == ["missing"]
+    assert messages(kept) == ["101"]

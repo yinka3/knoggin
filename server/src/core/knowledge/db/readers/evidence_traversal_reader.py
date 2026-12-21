@@ -107,6 +107,10 @@ class EvidenceTraversalReader:
                   ON message.message_id = support.message_id
                 WHERE support.observation_id = observation.observation_id
                   AND support.project_id = observation.project_id
+                  -- A forgotten message is no longer evidence, as in the
+                  -- support counts; an observation left with none reads
+                  -- as missing.
+                  AND message.lifecycle_state <> 'forgotten'
                 ORDER BY message.message_id
                 LIMIT %s
             ) AS message
@@ -146,6 +150,7 @@ class EvidenceTraversalReader:
             WHERE project.user_name = %s
               AND message.project_id = %s
               AND message.message_id = ANY(%s)
+              AND message.lifecycle_state <> 'forgotten'
             ORDER BY message.message_id
             LIMIT %s
             """,
@@ -193,6 +198,14 @@ class EvidenceTraversalReader:
             LEFT JOIN public.project_context_block_supports AS support
               ON support.block_id = block.block_id
              AND support.project_id = block.project_id
+             -- Neither a forgotten message nor a source it owns is evidence.
+             AND NOT EXISTS (
+                 SELECT 1
+                 FROM public.messages AS forgotten
+                 WHERE forgotten.message_id = support.message_id
+                   AND forgotten.project_id = support.project_id
+                   AND forgotten.lifecycle_state = 'forgotten'
+             )
             LEFT JOIN public.messages AS message
               ON message.message_id = support.message_id
              AND message.session_id = support.session_id
