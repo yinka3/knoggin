@@ -5,6 +5,7 @@ import itertools
 from concurrent.futures import Executor
 from dataclasses import dataclass
 from enum import IntEnum
+from functools import partial
 from time import perf_counter
 from typing import Awaitable, Callable, Optional, TypeVar
 
@@ -27,15 +28,29 @@ class ModelWorkPriority(IntEnum):
 class ModelWorkRejected(EngineError):
     """Raised when a model-work lane reaches its bounded queue limit."""
 
-    def __init__(self, *, priority: ModelWorkPriority, name: str, limit: int, queued: int):
+    def __init__(
+        self,
+        *,
+        priority: ModelWorkPriority,
+        name: str,
+        limit: int,
+        queued: int,
+        reason: str = "queue_full",
+    ):
         lane = priority.name.lower()
+        message = (
+            f"Model work '{name}' was rejected because the {lane} lane has "
+            f"{queued} timed-out operations still running"
+            if reason == "abandoned_limit"
+            else f"Model work '{name}' was rejected because the {lane} queue is full"
+        )
         super().__init__(
-            f"Model work '{name}' was rejected because the {lane} queue is full",
+            message,
             code="model_work_rejected",
             details={
                 "priority": lane,
                 "name": name,
-                "reason": "queue_full",
+                "reason": reason,
                 "limit": limit,
                 "queued": queued,
             },
@@ -53,6 +68,14 @@ class QueuedModelTask:
     work_record: Optional[WorkRecord] = None
     parent_work_record: Optional[WorkRecord] = None
     cancellation_summary: str = "Caller cancelled before execution"
+    # Resolved by the caller's deadline handler to release a running task's
+    # worker slot while the operation itself keeps running.
+    abandon: Optional[asyncio.Future] = None
+    running: bool = False
+
+
+class _OperationAbandoned(Exception):
+    """The caller's deadline passed while the operation was still running."""
 
 
 class ModelWorkCoordinator:
@@ -63,6 +86,10 @@ class ModelWorkCoordinator:
     """
 
     SHUTDOWN_TIMEOUT_SECONDS = 30.0
+    # A timed-out operation cannot be stopped (executor threads are not
+    # cancellable), so it is abandoned: it stops holding its lane's worker slot
+    # but still runs.  This bounds how many may pile up per lane.
+    MAX_ABANDONED_PER_LANE = 4
 
     def __init__(
         self,
@@ -103,6 +130,9 @@ class ModelWorkCoordinator:
         self._completed = 0
         self._failed = 0
         self._timed_out = 0
+        self._abandoned_by_priority = {
+            priority.name.lower(): 0 for priority in ModelWorkPriority
+        }
         self._cancelled = 0
         self._rejected = 0
         self._wait_seconds_total = 0.0
@@ -174,6 +204,16 @@ class ModelWorkCoordinator:
         future = loop.create_future()
         queued_at = perf_counter()
         priority_name = priority.name.lower()
+        abandoned = self._abandoned_by_priority[priority_name]
+        if abandoned >= self.MAX_ABANDONED_PER_LANE:
+            self._rejected += 1
+            raise ModelWorkRejected(
+                priority=priority,
+                name=name,
+                limit=self.MAX_ABANDONED_PER_LANE,
+                queued=abandoned,
+                reason="abandoned_limit",
+            )
         queued = self._queued_by_priority[priority_name]
         limit = self._max_queued[priority]
         if queued >= limit:
@@ -206,6 +246,7 @@ class ModelWorkCoordinator:
             name=name,
             work_record=work_record,
             parent_work_record=parent_work_record,
+            abandon=future.get_loop().create_future(),
         )
         if work_record is not None:
             work_record.mark_queued()
@@ -222,6 +263,12 @@ class ModelWorkCoordinator:
                 task.cancellation_summary = "Foreground deadline exceeded before completion"
                 future.cancel()
                 self._timed_out += 1
+                # If the operation is already running, free its worker slot.
+                # Counted here, not in the worker, so the very next submit
+                # already sees it.
+                if task.running and not task.abandon.done():
+                    self._abandoned_by_priority[priority_name] += 1
+                    task.abandon.set_result(None)
             raise
         except asyncio.CancelledError:
             if not future.done():
@@ -253,8 +300,13 @@ class ModelWorkCoordinator:
             if task.work_record is not None:
                 task.work_record.mark_running()
             started_at = perf_counter()
+            task.running = True
             try:
-                result = await task.operation()
+                result = await self._await_operation(task, priority_name)
+            except _OperationAbandoned:
+                self._failed += 1
+                metrics["failed"] += 1
+                self._mark_cancelled(task, task.cancellation_summary)
             except BaseException as exc:
                 self._failed += 1
                 metrics["failed"] += 1
@@ -287,6 +339,32 @@ class ModelWorkCoordinator:
                 metrics["run_seconds_total"] += run_seconds
                 self._in_flight_by_priority[priority_name] -= 1
                 queue.task_done()
+
+    async def _await_operation(self, task: QueuedModelTask, priority_name: str):
+        """Await the operation, or stop waiting if the caller's deadline passes."""
+        operation = asyncio.ensure_future(task.operation())
+        try:
+            await asyncio.wait(
+                {operation, task.abandon}, return_when=asyncio.FIRST_COMPLETED
+            )
+        except asyncio.CancelledError:
+            operation.cancel()
+            raise
+        if not operation.done():
+            operation.add_done_callback(partial(self._abandoned_finished, priority_name))
+            raise _OperationAbandoned
+        if task.abandon.done():
+            # Finished in the same tick the deadline passed: nothing is left running.
+            self._abandoned_by_priority[priority_name] -= 1
+        return operation.result()
+
+    def _abandoned_finished(self, priority_name: str, operation: asyncio.Future) -> None:
+        self._abandoned_by_priority[priority_name] -= 1
+        if not operation.cancelled():
+            # Nobody awaits an abandoned operation; consume its outcome.
+            error = operation.exception()
+            if error is not None:
+                logger.debug("Abandoned model work finished with an error: {!r}", error)
 
     @staticmethod
     def _attach_child_summary(task: QueuedModelTask) -> None:
@@ -322,6 +400,7 @@ class ModelWorkCoordinator:
             "completed": self._completed,
             "failed": self._failed,
             "timed_out": self._timed_out,
+            "abandoned_by_priority": dict(self._abandoned_by_priority),
             "cancelled": self._cancelled,
             "rejected": self._rejected,
             "wait_seconds_total": self._wait_seconds_total,

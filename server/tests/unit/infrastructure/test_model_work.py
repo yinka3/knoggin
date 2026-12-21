@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -228,3 +229,103 @@ async def test_model_work_shutdown_is_bounded_when_work_ignores_cancel():
     submitted.cancel()
     await asyncio.gather(submitted, return_exceptions=True)
     executor.shutdown(wait=True)
+
+
+@pytest.mark.no_network
+async def test_model_work_foreground_timeout_frees_the_lane_for_the_next_call():
+    executor = ThreadPoolExecutor(max_workers=2)
+    coordinator = ModelWorkCoordinator(
+        executor, foreground_concurrency=1, foreground_timeout_seconds=0.05
+    )
+    release = threading.Event()
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await coordinator.run_blocking(
+                lambda: release.wait(5),
+                priority=ModelWorkPriority.FOREGROUND,
+                name="hung",
+            )
+
+        result = await asyncio.wait_for(
+            coordinator.run_blocking(
+                lambda: "next",
+                priority=ModelWorkPriority.FOREGROUND,
+                name="next",
+            ),
+            2,
+        )
+        assert result == "next"
+        snapshot = coordinator.snapshot()
+        assert snapshot["timed_out"] == 1
+        assert snapshot["abandoned_by_priority"]["foreground"] == 1
+        assert snapshot["in_flight"] == 0
+
+        release.set()
+        for _ in range(100):
+            if coordinator.snapshot()["abandoned_by_priority"]["foreground"] == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert coordinator.snapshot()["abandoned_by_priority"]["foreground"] == 0
+    finally:
+        release.set()
+        await coordinator.shutdown()
+        executor.shutdown(wait=True)
+
+
+@pytest.mark.no_network
+async def test_model_work_abandoned_operations_are_bounded_and_fail_fast():
+    executor = ThreadPoolExecutor(max_workers=4)
+    coordinator = ModelWorkCoordinator(
+        executor, foreground_concurrency=1, foreground_timeout_seconds=0.05
+    )
+    coordinator.MAX_ABANDONED_PER_LANE = 2
+    release = threading.Event()
+    try:
+        for _ in range(2):
+            with pytest.raises(asyncio.TimeoutError):
+                await coordinator.run_blocking(
+                    lambda: release.wait(5),
+                    priority=ModelWorkPriority.FOREGROUND,
+                    name="hung",
+                )
+
+        with pytest.raises(ModelWorkRejected) as error:
+            await coordinator.run_blocking(
+                lambda: "never",
+                priority=ModelWorkPriority.FOREGROUND,
+                name="next",
+            )
+        assert error.value.details["reason"] == "abandoned_limit"
+        assert error.value.details["limit"] == 2
+
+        # The background lane has its own budget and still works.
+        assert (
+            await asyncio.wait_for(
+                coordinator.run_blocking(
+                    lambda: "bg",
+                    priority=ModelWorkPriority.BACKGROUND,
+                    name="bg",
+                ),
+                2,
+            )
+            == "bg"
+        )
+
+        release.set()
+        for _ in range(100):
+            if coordinator.snapshot()["abandoned_by_priority"]["foreground"] == 0:
+                break
+            await asyncio.sleep(0.01)
+        # Once the hung operations finish, the lane accepts work again.
+        assert (
+            await coordinator.run_blocking(
+                lambda: "again",
+                priority=ModelWorkPriority.FOREGROUND,
+                name="next",
+            )
+            == "again"
+        )
+    finally:
+        release.set()
+        await coordinator.shutdown()
+        executor.shutdown(wait=True)
