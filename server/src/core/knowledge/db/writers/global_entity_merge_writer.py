@@ -152,7 +152,7 @@ class GlobalEntityMergeWriter:
                 active_cur,
                 """
                 SELECT ref.message_id, ref.entity_id, message.project_id,
-                       message.session_id
+                       message.session_id, ref.occurrence_provenance_complete
                 FROM public.message_entity_refs ref
                 JOIN public.messages message ON message.message_id = ref.message_id
                 WHERE message.user_name = %s AND ref.entity_id = ANY(%s)
@@ -164,7 +164,7 @@ class GlobalEntityMergeWriter:
                 active_cur,
                 """
                 SELECT episode_id, project_id, entity_id, source_message_count,
-                       first_seen_at, last_seen_at
+                       first_seen_at, last_seen_at, occurrence_provenance_complete
                 FROM public.episode_entities
                 WHERE entity_id = ANY(%s)
                 ORDER BY project_id, episode_id, entity_id
@@ -514,11 +514,15 @@ class GlobalEntityMergeWriter:
             for ref in before["message_refs"]:
                 if int(ref["entity_id"]) != retired_id:
                     continue
-                survivor_ref_existed = any(
-                    int(existing["message_id"]) == int(ref["message_id"])
-                    and int(existing["entity_id"]) == survivor_id
-                    for existing in before["message_refs"]
+                survivor_ref = next(
+                    (
+                        existing for existing in before["message_refs"]
+                        if int(existing["message_id"]) == int(ref["message_id"])
+                        and int(existing["entity_id"]) == survivor_id
+                    ),
+                    None,
                 )
+                survivor_ref_existed = survivor_ref is not None
                 await active_cur.execute(
                     """
                     INSERT INTO public.message_entity_refs (message_id, entity_id)
@@ -538,9 +542,17 @@ class GlobalEntityMergeWriter:
                     f"{ref['message_id']}:{retired_id}",
                     ref,
                     {
-                        **ref,
+                        **{
+                            key: value for key, value in ref.items()
+                            if key != "occurrence_provenance_complete"
+                        },
                         "entity_id": survivor_id,
                         "created": not survivor_ref_existed,
+                        # The merge clears the flag below; rollback restores it.
+                        "survivor_provenance_complete_before": (
+                            bool(survivor_ref["occurrence_provenance_complete"])
+                            if survivor_ref is not None else None
+                        ),
                     },
                 )
             merged_message_ids = [
@@ -1558,13 +1570,20 @@ class GlobalEntityMergeWriter:
             retired_id = int(before["entity_id"])
             survivor_id = int(after["entity_id"])
             await cur.execute(
-                "INSERT INTO public.message_entity_refs (message_id, entity_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                (message_id, retired_id),
+                "INSERT INTO public.message_entity_refs (message_id, entity_id, occurrence_provenance_complete) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                (message_id, retired_id, bool(before.get("occurrence_provenance_complete", False))),
             )
             if after.get("created"):
                 await cur.execute(
                     "DELETE FROM public.message_entity_refs WHERE message_id = %s AND entity_id = %s",
                     (message_id, survivor_id),
+                )
+            elif after.get("survivor_provenance_complete_before") is not None:
+                await cur.execute(
+                    """UPDATE public.message_entity_refs
+                       SET occurrence_provenance_complete = %s
+                       WHERE message_id = %s AND entity_id = %s""",
+                    (bool(after["survivor_provenance_complete_before"]), message_id, survivor_id),
                 )
         elif kind == "episode_entity":
             project_id, episode_id, _ = key.split(":", 2)
@@ -1582,10 +1601,12 @@ class GlobalEntityMergeWriter:
                 await cur.execute(
                     """UPDATE public.episode_entities
                        SET source_message_count = %s,
-                           first_seen_at = %s, last_seen_at = %s
+                           first_seen_at = %s, last_seen_at = %s,
+                           occurrence_provenance_complete = COALESCE(%s, occurrence_provenance_complete)
                        WHERE project_id = %s AND episode_id = %s AND entity_id = %s""",
                     (survivor_before["source_message_count"],
                      survivor_before["first_seen_at"], survivor_before["last_seen_at"],
+                     survivor_before.get("occurrence_provenance_complete"),
                      project_id, episode_id, survivor_id),
                 )
             else:
@@ -1598,12 +1619,15 @@ class GlobalEntityMergeWriter:
                 )
             await cur.execute(
                 """INSERT INTO public.episode_entities
-                   (episode_id, project_id, entity_id, source_message_count, first_seen_at, last_seen_at)
-                   VALUES (%s, %s, %s, %s, %s, %s)
+                   (episode_id, project_id, entity_id, source_message_count, first_seen_at, last_seen_at,
+                    occurrence_provenance_complete)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)
                    ON CONFLICT (episode_id, entity_id) DO UPDATE SET
                      source_message_count = EXCLUDED.source_message_count,
-                     first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at""",
-                (episode_id, project_id, retired_id, before["source_message_count"], before["first_seen_at"], before["last_seen_at"]),
+                     first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at,
+                     occurrence_provenance_complete = EXCLUDED.occurrence_provenance_complete""",
+                (episode_id, project_id, retired_id, before["source_message_count"], before["first_seen_at"], before["last_seen_at"],
+                 bool(before.get("occurrence_provenance_complete", False))),
             )
         elif kind == "relationship":
             if before is not None:

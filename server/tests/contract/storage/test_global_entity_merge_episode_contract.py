@@ -266,6 +266,43 @@ async def test_merged_references_no_longer_claim_exact_occurrence_provenance(
 @pytest.mark.storage
 @pytest.mark.requires_postgres
 @pytest.mark.no_network
+async def test_rolling_back_a_merge_restores_occurrence_provenance_flags(
+    real_postgres_client,
+):
+    await _seed_episode_merge_collision(real_postgres_client)
+    await real_postgres_client.execute(
+        """UPDATE public.message_entity_refs SET occurrence_provenance_complete = true;
+           UPDATE public.episode_entities SET occurrence_provenance_complete = true"""
+    )
+    flag_queries = (
+        """SELECT message_id, entity_id, occurrence_provenance_complete
+           FROM public.message_entity_refs ORDER BY message_id, entity_id""",
+        """SELECT episode_id, entity_id, occurrence_provenance_complete
+           FROM public.episode_entities ORDER BY episode_id, entity_id""",
+    )
+    before = [await real_postgres_client.fetch_all(q) for q in flag_queries]
+    assert before[0] and before[1]
+    assert all(row["occurrence_provenance_complete"] for rows in before for row in rows)
+    writer = GlobalEntityMergeWriter(real_postgres_client)
+    merge_id = str(uuid4())
+
+    await writer.merge(user_name="ada", survivor_id=2, retired_id=3, merge_id=merge_id)
+    merged = [await real_postgres_client.fetch_all(q) for q in flag_queries]
+    assert not all(row["occurrence_provenance_complete"] for row in merged[0])
+
+    plan = await writer.plan_rollback(merge_id=merge_id, user_name="ada")
+    assert plan["conflicting_mutations"] == []
+    result = await writer.rollback_safe(
+        merge_id=merge_id, user_name="ada", safe_mutation_ids=plan["safe_mutation_ids"],
+    )
+
+    assert result["rolled_back"] is True
+    assert [await real_postgres_client.fetch_all(q) for q in flag_queries] == before
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
 async def test_global_merge_restores_a_collapsed_self_relationship_link(
     real_postgres_client,
 ):
