@@ -263,6 +263,21 @@ async def test_known_names_are_mentions_and_the_model_is_told_to_skip_them():
 
 @pytest.mark.unit
 @pytest.mark.no_network
+async def test_a_known_alias_stored_with_odd_whitespace_still_matches():
+    llm = FakeEntityLLM([])
+    semantic_build = build(episode("ep-1", message(1, "Acme Labs signed.")))
+    text_processor = processor(
+        llm, aliases={"  Acme 	 Labs ": 701},
+        profiles={701: project_profile("Acme Labs")},
+    )
+
+    mentions = await text_processor.extract_mentions(semantic_build)
+
+    assert [(m.name, m.origin) for m in mentions] == [("Acme Labs", "known_alias")]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
 async def test_a_name_known_only_in_another_project_is_left_for_the_model_to_type():
     llm = FakeEntityLLM([{"messages": ["M1"], "name": "Acme Labs", "type": "Company"}])
     semantic_build = build(episode("ep-1", message(1, "Acme Labs signed.")))

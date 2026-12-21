@@ -106,7 +106,7 @@ class TextProcessor:
             return self._phrase_matcher_cache
 
         aliases = {
-            alias.strip().casefold(): entity_id
+            " ".join(alias.split()).casefold(): entity_id
             for alias, entity_id in self.get_known_aliases().items()
             if alias and alias.strip()
         }
