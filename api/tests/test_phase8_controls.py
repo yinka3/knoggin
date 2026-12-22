@@ -91,6 +91,7 @@ def test_spending_returns_bounded_ledger_summary():
                 "reserved_usd": 1.0, "remaining_usd": 7.0,
                 "request_count": 3, "enforced": True, "internal_token": "hidden",
                 "prompt_cache": {"m1": {"requests": 2, "hit_rate": 0.9}},
+                "provider": {"limit_source": "openrouter_credits", "remaining_usd": 4.5},
             }
 
     runtime = SimpleNamespace(resources=SimpleNamespace(llm_service=LLM()))
@@ -98,6 +99,7 @@ def test_spending_returns_bounded_ledger_summary():
     assert response.status_code == 200
     assert json.loads(response.body)["remaining_usd"] == 7.0
     assert json.loads(response.body)["prompt_cache"]["m1"]["hit_rate"] == 0.9
+    assert json.loads(response.body)["provider"]["remaining_usd"] == 4.5
     assert "hidden" not in response.body.decode()
 
 

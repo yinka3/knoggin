@@ -46,3 +46,16 @@ def test_database_url():
     url = server_database_url(TEST_DATABASE_NAME)
     migrate(url)
     return url
+
+
+@pytest.fixture(autouse=True)
+def _no_openrouter_balance_requests(monkeypatch):
+    """Tests never ask OpenRouter for a real balance; a test that needs one
+    passes its own fetch to OpenRouterBalance."""
+
+    async def unknown(_base_url, _api_key):
+        return {}
+
+    monkeypatch.setattr(
+        "infrastructure.openrouter_balance.fetch_openrouter_limits", unknown
+    )

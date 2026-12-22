@@ -124,6 +124,24 @@ def run(coro):
     return asyncio.run(coro, loop_factory=asyncio.SelectorEventLoop)
 
 
+def test_a_released_reservation_is_given_back_and_not_counted(budget_database_url):
+    async def check():
+        async with open_ledger(budget_database_url, settings("released", limit=1)) as ledger:
+            sent, never_sent = await reserve(ledger), await reserve(ledger)
+            await ledger.release(never_sent)
+            await ledger.release(never_sent)  # a second release changes nothing
+            snapshot = await ledger.snapshot()
+            assert snapshot["reserved_usd"] == pytest.approx(sent.reserved_cost_usd)
+            await record(ledger, sent)
+            await ledger.release(sent)  # already recorded: stays charged
+            snapshot = await ledger.snapshot()
+            assert snapshot["reserved_usd"] == 0
+            assert snapshot["spent_usd"] == pytest.approx(0.0001)
+            assert snapshot["request_count"] == 1
+
+    run(check())
+
+
 def test_cap_toggles_keep_origin_and_prior_spend(budget_database_url):
     async def check():
         async with open_ledger(budget_database_url, settings("toggles")) as ledger:

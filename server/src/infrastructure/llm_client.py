@@ -52,6 +52,7 @@ from infrastructure.external_model_budget import (
     ExternalModelSpendingLedger,
     _BudgetReservation,
 )
+from infrastructure.openrouter_balance import OpenRouterBalance
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # Overrides llm.base_url without saving it to knoggin.yml, so the API in Compose
@@ -209,6 +210,10 @@ class LLMService:
         self._spending_ledger = ExternalModelSpendingLedger(
             spending_budget, postgres_client=postgres_client
         )
+        # OpenRouter's own limits; they can only lower Knoggin's cap.
+        self._openrouter_balance = OpenRouterBalance()
+        if self._is_openrouter:
+            self._openrouter_balance.configure(self._base_url, self._api_key)
         self._client = None
         self._raw_client = None
         self._tokenizer = None
@@ -295,6 +300,10 @@ class LLMService:
         """Return bounded server-wide LLM spend and reservation state."""
 
         snapshot = await self._spending_ledger.snapshot()
+        # What OpenRouter still allows, when it says; None otherwise.
+        snapshot["provider"] = (
+            await self._openrouter_balance.snapshot() if self._is_openrouter else None
+        )
         snapshot["prompt_cache"] = {
             model: {
                 **counts,
@@ -422,6 +431,9 @@ class LLMService:
             self._listed_parameters = None
             self._model_list_retry_at = 0.0
             self._spending_ledger.set_listed_prices({})
+            self._openrouter_balance.configure(
+                *((self._base_url, self._api_key) if self._is_openrouter else ("", ""))
+            )
             self._serves_ollama_ps = None
             self._retire_client(previous_raw)
             logger.info(f"LLMService: API configuration updated ({self._base_url})")
@@ -660,13 +672,22 @@ class LLMService:
     ) -> _BudgetReservation:
         if self._is_openrouter:
             await self._load_model_list()
-        return await self._spending_ledger.reserve(
+        reservation = await self._spending_ledger.reserve(
             model=model,
             estimated_prompt_tokens=(
                 self.count_tokens(f"{system}\n{user}")
                 + max(additional_prompt_tokens, 0)
             ),
         )
+        if self._is_openrouter:
+            try:
+                await self._openrouter_balance.admit(
+                    reservation.token, reservation.reserved_cost_usd
+                )
+            except BaseException:
+                await self._spending_ledger.release(reservation)
+                raise
+        return reservation
 
     @staticmethod
     def _may_be_billed(exc: BaseException | None, *, responded: bool = False) -> bool:
@@ -737,15 +758,27 @@ class LLMService:
             counts["prompt_tokens"] += int(prompt_tokens or 0)
             counts["cached_prompt_tokens"] += read
             counts["cache_write_tokens"] += written
-        await self._spending_ledger.record(
-            reservation,
-            model=model,
-            prompt_tokens=int(prompt_tokens or 0),
-            completion_tokens=int(completion_tokens or 0),
-            approximate_usage=approximate,
-            failed=failed,
-            reported_cost_usd=None if approximate else reported_cost(provider_usage),
-        )
+        charged_cost = None if approximate else reported_cost(provider_usage)
+        try:
+            await self._spending_ledger.record(
+                reservation,
+                model=model,
+                prompt_tokens=int(prompt_tokens or 0),
+                completion_tokens=int(completion_tokens or 0),
+                approximate_usage=approximate,
+                failed=failed,
+                reported_cost_usd=charged_cost,
+            )
+        finally:
+            self._openrouter_balance.settle(
+                reservation.token,
+                self._spending_ledger.cost_of(
+                    reservation,
+                    prompt_tokens=int(prompt_tokens or 0),
+                    completion_tokens=int(completion_tokens or 0),
+                    reported_cost_usd=charged_cost,
+                ),
+            )
         if aac_budget is not None:
             aac_budget.record(
                 {

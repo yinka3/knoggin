@@ -200,6 +200,51 @@ class ExternalModelSpendingLedger:
             if len(self._records) > self.MAX_RECORDS:
                 del self._records[: len(self._records) - self.MAX_RECORDS]
 
+    def cost_of(
+        self,
+        reservation: _BudgetReservation,
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+        reported_cost_usd: float | None = None,
+    ) -> float:
+        """What `record` charges for these numbers."""
+
+        if reported_cost_usd is not None:
+            return reported_cost_usd
+        return self._cost_for(prompt_tokens, completion_tokens, reservation.price)
+
+    async def release(self, reservation: _BudgetReservation) -> None:
+        """Give back a reservation for a call that was never sent."""
+
+        if reservation.storage == "postgres":
+            if self._postgres is None:
+                raise RuntimeError("Durable reservation has no storage owner")
+            async with self._postgres.transaction() as cur:
+                # Window first, as admission and recording lock it.
+                await cur.execute(
+                    "SELECT 1 FROM public.llm_budget_windows WHERE reset_key = %s FOR UPDATE",
+                    (reservation.reset_key,),
+                )
+                await cur.execute(
+                    "DELETE FROM public.llm_budget_reservations WHERE reservation_id = %s AND status = 'active' RETURNING reserved_usd",
+                    (reservation.token,),
+                )
+                row = await cur.fetchone()
+                if row is not None:
+                    await cur.execute(
+                        "UPDATE public.llm_budget_windows SET reserved_usd = GREATEST(0, reserved_usd - %s), updated_at = now() WHERE reset_key = %s",
+                        (float(row["reserved_usd"]), reservation.reset_key),
+                    )
+            return
+        async with self._lock:
+            if reservation.generation != self._generation:
+                return
+            if self._pending_reservations.pop(reservation.token, None) is not None:
+                self._reserved_usd = max(
+                    0.0, self._reserved_usd - reservation.reserved_cost_usd
+                )
+
     async def _reserve_durable(
         self,
         settings: LLMSpendingBudgetSettings,
