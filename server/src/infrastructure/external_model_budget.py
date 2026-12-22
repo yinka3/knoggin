@@ -90,13 +90,18 @@ class ExternalModelSpendingLedger:
         estimated_prompt_tokens: int,
         estimated_output_tokens: int | None = None,
     ) -> _BudgetReservation:
+        if self._storage == "postgres":
+            # The window row lock serializes admission, in every process; an
+            # in-process lock as well would only queue each call behind
+            # another's database round trip.
+            return await self._reserve_durable(
+                self._settings,
+                generation=self._generation,
+                model=model,
+                estimated_prompt_tokens=estimated_prompt_tokens,
+                estimated_output_tokens=estimated_output_tokens,
+            )
         async with self._lock:
-            if self._storage == "postgres":
-                return await self._reserve_durable(
-                    model=model,
-                    estimated_prompt_tokens=estimated_prompt_tokens,
-                    estimated_output_tokens=estimated_output_tokens,
-                )
             limit = self._settings.limit_usd
             if limit is not None and self._spent_usd + self._reserved_usd >= limit:
                 raise LLMBudgetExceededError(
@@ -121,13 +126,8 @@ class ExternalModelSpendingLedger:
                 ),
                 price,
             )
-            # Explicit estimates (JEV) must fit before sending. Preserve the
-            # pre-existing LLM in-memory admission behavior in this extraction.
-            if (
-                estimated_output_tokens is not None
-                and limit is not None
-                and self._spent_usd + self._reserved_usd + reserved_cost > limit
-            ):
+            # A request must fit before sending, as durable admission requires.
+            if limit is not None and self._spent_usd + self._reserved_usd + reserved_cost > limit:
                 raise LLMBudgetExceededError(
                     "The configured global LLM spending budget cannot cover this request.",
                     details=self._snapshot_unlocked(),
@@ -159,17 +159,17 @@ class ExternalModelSpendingLedger:
         """Record one attempt. A provider-reported cost is what was billed,
         so it wins over a price from settings."""
 
+        if reservation.storage == "postgres":
+            if self._postgres is None:
+                raise RuntimeError("Durable reservation has no storage owner")
+            await self._record_durable(
+                reservation,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                reported_cost_usd=reported_cost_usd,
+            )
+            return
         async with self._lock:
-            if reservation.storage == "postgres":
-                if self._postgres is None:
-                    raise RuntimeError("Durable reservation has no storage owner")
-                await self._record_durable(
-                    reservation,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    reported_cost_usd=reported_cost_usd,
-                )
-                return
             # A reset explicitly starts a new user-controlled accounting period.
             # Do not let an older in-flight request charge that new period.
             if reservation.generation != self._generation:
@@ -202,25 +202,29 @@ class ExternalModelSpendingLedger:
 
     async def _reserve_durable(
         self,
+        settings: LLMSpendingBudgetSettings,
         *,
+        generation: int,
         model: str,
         estimated_prompt_tokens: int,
         estimated_output_tokens: int | None = None,
     ) -> _BudgetReservation:
-        price = self._price_for(model)
-        if self._settings.limit_usd is not None and price is None:
+        # `settings` is one snapshot: a settings change mid-admission must not
+        # mix two limits or two reset keys.
+        price = self._price_for(model, settings)
+        if settings.limit_usd is not None and price is None:
             raise ConfigurationError(
                 f"The configured LLM spending budget has no price for model '{model}'."
             )
         reserved = self._cost_for(
             estimated_prompt_tokens,
-            self._settings.reservation_output_tokens
+            settings.reservation_output_tokens
             if estimated_output_tokens is None
             else estimated_output_tokens,
             price,
         )
         reservation_id = str(uuid.uuid4())
-        reset_key = self._settings.reset_key
+        reset_key = settings.reset_key
         async with self._postgres.transaction() as cur:
             await cur.execute(
                 "INSERT INTO public.llm_budget_windows (reset_key) VALUES (%s) ON CONFLICT DO NOTHING",
@@ -242,11 +246,11 @@ class ExternalModelSpendingLedger:
                 (reset_key,),
             )
             window = await cur.fetchone()
-            if self._settings.limit_usd is not None and (
+            if settings.limit_usd is not None and (
                 float(window["spent_usd"]) + float(window["reserved_usd"]) + reserved
-                > self._settings.limit_usd
+                > settings.limit_usd
                 or float(window["spent_usd"]) + float(window["reserved_usd"])
-                >= self._settings.limit_usd
+                >= settings.limit_usd
             ):
                 raise LLMBudgetExceededError(
                     "The configured global LLM spending budget has been reached."
@@ -260,7 +264,7 @@ class ExternalModelSpendingLedger:
                 (reserved, reset_key),
             )
         return _BudgetReservation(
-            reservation_id, reserved, price, self._generation, self._storage, reset_key
+            reservation_id, reserved, price, generation, self._storage, reset_key
         )
 
     async def _record_durable(
@@ -307,24 +311,26 @@ class ExternalModelSpendingLedger:
             )
 
     async def snapshot(self) -> dict[str, Any]:
-        async with self._lock:
-            if self._storage == "postgres":
-                async with self._postgres.transaction() as cur:
-                    await cur.execute(
-                        "SELECT spent_usd, reserved_usd FROM public.llm_budget_windows WHERE reset_key = %s",
-                        (self._reset_key,),
-                    )
-                    row = await cur.fetchone()
-                    await cur.execute(
-                        "SELECT count(*) AS request_count FROM public.llm_budget_reservations WHERE reset_key = %s AND status = 'recorded'",
-                        (self._reset_key,),
-                    )
-                    count = await cur.fetchone()
-                return self._snapshot_values(
-                    float(row["spent_usd"]) if row else 0,
-                    float(row["reserved_usd"]) if row else 0,
-                    int(count["request_count"]),
+        if self._storage == "postgres":
+            settings = self._settings
+            async with self._postgres.transaction() as cur:
+                await cur.execute(
+                    "SELECT spent_usd, reserved_usd FROM public.llm_budget_windows WHERE reset_key = %s",
+                    (settings.reset_key,),
                 )
+                row = await cur.fetchone()
+                await cur.execute(
+                    "SELECT count(*) AS request_count FROM public.llm_budget_reservations WHERE reset_key = %s AND status = 'recorded'",
+                    (settings.reset_key,),
+                )
+                count = await cur.fetchone()
+            return self._snapshot_values(
+                float(row["spent_usd"]) if row else 0,
+                float(row["reserved_usd"]) if row else 0,
+                int(count["request_count"]),
+                settings=settings,
+            )
+        async with self._lock:
             return self._snapshot_unlocked()
 
     def _snapshot_unlocked(self) -> dict[str, Any]:
@@ -332,8 +338,8 @@ class ExternalModelSpendingLedger:
             self._spent_usd, self._reserved_usd, len(self._records)
         )
 
-    def _snapshot_values(self, spent_usd, reserved_usd, request_count):
-        limit = self._settings.limit_usd
+    def _snapshot_values(self, spent_usd, reserved_usd, request_count, *, settings=None):
+        limit = (settings or self._settings).limit_usd
         return {
             "configured_limit_usd": limit,
             "spent_usd": round(spent_usd, 8),
@@ -347,11 +353,12 @@ class ExternalModelSpendingLedger:
             "enforced": limit is not None,
         }
 
-    def _price_for(self, model: str):
+    def _price_for(self, model: str, settings: LLMSpendingBudgetSettings | None = None):
+        settings = settings or self._settings
         return (
-            self._settings.model_pricing.get(model)
+            settings.model_pricing.get(model)
             or self._listed_prices.get(model)
-            or self._settings.fallback_pricing
+            or settings.fallback_pricing
         )
 
     @staticmethod

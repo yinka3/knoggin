@@ -1,3 +1,6 @@
+import asyncio
+from contextlib import asynccontextmanager
+
 import pytest
 
 from common.exceptions import LLMBudgetExceededError
@@ -101,3 +104,58 @@ def test_reported_cost_reads_openrouter_usage_and_ignores_junk():
     assert reported_cost(SimpleNamespace()) is None
     assert reported_cost({"cost": -1}) is None
     assert reported_cost({"cost": True}) is None
+
+
+class _SlowWindowPostgres:
+    """Durable storage whose transactions wait until released."""
+
+    def __init__(self):
+        self.open = 0
+        self.most_open = 0
+        self.release = asyncio.Event()
+
+    @asynccontextmanager
+    async def transaction(self):
+        self.open += 1
+        self.most_open = max(self.most_open, self.open)
+        try:
+            await self.release.wait()
+
+            class Cursor:
+                async def execute(self, query, params=None):
+                    pass
+
+                async def fetchone(self):
+                    return {"spent_usd": 0, "reserved_usd": 0, "request_count": 0}
+
+            yield Cursor()
+        finally:
+            self.open -= 1
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_durable_calls_do_not_queue_behind_each_others_database_work():
+    postgres = _SlowWindowPostgres()
+    ledger = ExternalModelSpendingLedger(
+        LLMSpendingBudgetSettings(
+            limit_usd=1.0,
+            fallback_pricing=LLMModelPricing(
+                input_usd_per_million_tokens=1.0,
+                output_usd_per_million_tokens=1.0,
+            ),
+        ),
+        postgres_client=postgres,
+    )
+    calls = [
+        asyncio.create_task(ledger.reserve(model="m", estimated_prompt_tokens=10)),
+        asyncio.create_task(ledger.reserve(model="m", estimated_prompt_tokens=10)),
+        asyncio.create_task(ledger.snapshot()),
+    ]
+    for _ in range(5):
+        await asyncio.sleep(0)
+    # The window row lock serializes admission in the database; in-process
+    # callers all reach it instead of waiting on one another.
+    assert postgres.most_open == 3
+    postgres.release.set()
+    await asyncio.gather(*calls)
