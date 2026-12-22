@@ -37,6 +37,8 @@ class ConfigurationApplyStatus:
     """Value-free diagnostics for the latest publication attempt."""
 
     generation: int
+    # The active settings are the ones in the file on disk: true after a save
+    # and after a reload read them from it, not only when this call wrote it.
     persisted: bool
     activated: bool
     failed_subscriptions: tuple[int, ...] = ()
