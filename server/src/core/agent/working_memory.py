@@ -40,8 +40,9 @@ _QUESTION_LABELS = {
 @dataclass
 class WorkingMemory:
     lines: List[str] = field(default_factory=list)
-    # Items shown, whose outcome the brain stage judges later.
+    # Items shown; the answer names the ones it followed by label (BR1).
     shown_item_ids: List[str] = field(default_factory=list)
+    handles: Dict[str, str] = field(default_factory=dict)
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -91,8 +92,11 @@ def select_working_memory(
     memory = WorkingMemory()
 
     def add(item: Dict[str, Any], line: str) -> None:
-        memory.lines.append(f"- {line}{_label(item, project_id, projects)}")
+        # Not B1: the brain stage labels its own list that way.
+        handle = f"BR{len(memory.lines) + 1}"
+        memory.lines.append(f"- [{handle}] {line}{_label(item, project_id, projects)}")
         memory.shown_item_ids.append(str(item["item_id"]))
+        memory.handles[handle] = str(item["item_id"])
 
     by_layer: Dict[str, List[Dict[str, Any]]] = {}
     for item in items:

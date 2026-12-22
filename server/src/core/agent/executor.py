@@ -1636,6 +1636,7 @@ class AgentExecutor:
             return
         self.ctx.working_memory = memory.text()
         self.ctx.brain_items_shown = memory.shown_item_ids
+        self.ctx.brain_handles = memory.handles
 
     async def _guess_question_type(self, store: BrainStore) -> None:
         """Embed the question once and guess its type from similar past ones.

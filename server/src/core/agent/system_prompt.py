@@ -100,7 +100,9 @@ not evidence and says nothing about what is true.
         working_memory_block = f"""<working_memory>
 What you have learned working with this user, across projects, that bears on
 this question. These are tendencies with their record, not facts: when the
-project's Context or sources disagree, they win.
+project's Context or sources disagree, they win. When your answer follows a
+line, list its label (BR1) in cited_references; leave out lines you did not
+use.
 {working_memory}
 </working_memory>
 """

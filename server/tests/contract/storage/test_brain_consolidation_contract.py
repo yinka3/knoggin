@@ -44,7 +44,7 @@ async def _seed(client):
              NULL, 'sealed', 'closed', 'user_only', 103);
         """
     )
-    # agent-1 was shown that the user wants detail while answering message 101.
+    # agent-1 followed that the user wants detail while answering message 101.
     await client.execute(
         "INSERT INTO public.brain_items (item_id, user_name, agent_id, layer, item_key, "
         "status, payload, learned_in, strength, uses, successes) VALUES "
@@ -53,8 +53,8 @@ async def _seed(client):
         (_OLD_ITEM,),
     )
     await client.execute(
-        "INSERT INTO public.brain_item_exposures (item_id, project_id, user_message_id) "
-        "VALUES (%s, 'project-1', 101)",
+        "INSERT INTO public.brain_item_exposures (item_id, project_id, user_message_id, used) "
+        "VALUES (%s, 'project-1', 101, true)",
         (_OLD_ITEM,),
     )
     window = SemanticWindowRecord(
@@ -104,7 +104,7 @@ async def test_a_window_teaches_each_agent_once_from_its_own_messages(real_postg
     # Each agent saw only its own conversation.
     researcher, helper = sorted(llm.calls, key=lambda call: "Helper chat" in call)
     assert "[M1] user: Too long." in researcher and "Helper chat" not in researcher
-    assert "[B1] user tends to: wants detailed answers (shown for M1)" in researcher
+    assert "[B1] user tends to: wants detailed answers (followed for M1)" in researcher
     assert "[M1] user: Helper chat hello" in helper
 
     items = {

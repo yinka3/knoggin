@@ -492,6 +492,9 @@ class AgentRun:
     # The agent's working memory for this question, and the Brain items in it.
     working_memory: str = ""
     brain_items_shown: List[str] = field(default_factory=list)
+    # Working-memory labels (BR1) to item IDs, and the items the answer cited.
+    brain_handles: Dict[str, str] = field(default_factory=dict)
+    brain_items_used: Tuple[str, ...] = ()
     # The question embedded once at the start, the configuration that made the
     # vector, and the question type guessed from similar past questions.
     question_embedding: Optional[List[float]] = None
@@ -1046,7 +1049,8 @@ class AgentRun:
 
         Handles the model shows (D2, WR1) resolve to notebook references; ones
         that name nothing in the notebook are dropped rather than failing the
-        answer. Research coverage references count as cited too.
+        answer. Research coverage references count as cited too. Working-
+        memory labels (BR1) name the Brain items the answer followed.
         """
 
         self._require_active()
@@ -1062,6 +1066,14 @@ class AgentRun:
                         item for item in entry["supporting_references"]
                         if isinstance(item, str)
                     )
+        brain = [
+            self.brain_handles.get(handle.strip().upper()) for handle in handles
+        ]
+        self.brain_items_used = tuple(dict.fromkeys(item for item in brain if item))
+        handles = [
+            handle for handle in handles
+            if handle.strip().upper() not in self.brain_handles
+        ]
         resolved = (self.notebook.resolve_reference(handle) for handle in handles)
         self.cited_references = tuple(
             dict.fromkeys(reference for reference in resolved if reference)

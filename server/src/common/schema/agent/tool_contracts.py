@@ -1317,8 +1317,9 @@ TOOL_SCHEMAS = [
                         "description": (
                             "Notebook handles (such as D2, WR1, M3, FL1 for a file "
                             "passage or grep match, CMD1 for command output) of the "
-                            "evidence this answer relies on. Leave out what you looked "
-                            "at but did not use."
+                            "evidence this answer relies on, and the working-memory "
+                            "labels (BR1) of lines it followed. Leave out what you "
+                            "looked at but did not use."
                         ),
                     },
                     "question_type": {

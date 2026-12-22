@@ -56,19 +56,23 @@ def test_only_items_bearing_on_the_question_are_shown_with_their_record():
     )
 
     assert memory.lines == [
-        "- Approach that has worked (held up 8 of 9) for what was decided about "
+        "- [BR1] Approach that has worked (held up 8 of 9) for what was decided about "
         "something: search_episodes; read_episode_messages; cite the messages. "
         "Pitfall: search_knowledge_messages alone misses indirect decisions.",
-        '- "sarah" here usually means sarah okafor.',
-        "- Dates: wrong before; read the source message before stating one. "
+        '- [BR2] "sarah" here usually means sarah okafor.',
+        "- [BR3] Dates: wrong before; read the source message before stating one. "
         "[learned in Knoggin]",
-        "- For past conversations, search_episodes results were used 11 of 14 times. "
+        "- [BR4] For past conversations, search_episodes results were used 11 of 14 times. "
         "[learned in Knoggin]",
-        "- The user tends to: want the conclusion first, briefly (held up 6 of 7) "
+        "- [BR5] The user tends to: want the conclusion first, briefly (held up 6 of 7) "
         "[learned in Knoggin]",
     ]
     # The code procedure did not match; weak tool statistics stay hidden.
     assert memory.shown_item_ids == ["proc", "vocab", "dates", "tools", "brief"]
+    # Each line has a label the answer can cite.
+    assert memory.handles == {
+        "BR1": "proc", "BR2": "vocab", "BR3": "dates", "BR4": "tools", "BR5": "brief",
+    }
 
 
 @pytest.mark.unit
@@ -79,14 +83,14 @@ def test_a_label_names_the_other_project_and_its_description():
         projects=PROJECTS,
     )
     assert memory.text() == (
-        "- The user tends to: want the conclusion first, briefly (held up 6 of 7) "
+        "- [BR1] The user tends to: want the conclusion first, briefly (held up 6 of 7) "
         "[learned in Thesis (literature review on urban heat islands)]"
     )
     unknown = select_working_memory(
         [ITEMS[-1] | {"learned_in": ["deleted"], "uses": 0}], query="hi",
         project_id="home", projects=PROJECTS,
     )
-    assert unknown.text() == "- The user tends to: want the conclusion first, briefly"
+    assert unknown.text() == "- [BR1] The user tends to: want the conclusion first, briefly"
     assert select_working_memory([], query="hi", project_id="p", projects={}).text() == ""
 
 
@@ -95,6 +99,7 @@ def test_a_label_names_the_other_project_and_its_description():
 def test_working_memory_is_framed_as_tendencies_below_context():
     prompt = get_agent_prompt(user_name="ada", working_memory="- The user tends to: x")
     assert "<working_memory>" in prompt and "not facts" in prompt
+    assert "list its label (BR1) in cited_references" in prompt
     assert "<working_memory>" not in get_agent_prompt(user_name="ada")
 
 
@@ -125,14 +130,16 @@ async def test_the_executor_loads_working_memory_and_never_fails_on_it(monkeypat
         instance.ctx = SimpleNamespace(
             user_name="ada", project_id="knoggin", user_query="hi", is_community=False,
             agent=SimpleNamespace(config=SimpleNamespace(id=agent_id)),
-            working_memory="", brain_items_shown=[], question_type_guess=None,
+            working_memory="", brain_items_shown=[], brain_handles={},
+            question_type_guess=None,
         )
         return instance
 
     loaded = executor()
     await loaded._load_working_memory()
-    assert loaded.ctx.working_memory.startswith("- The user tends to")
+    assert loaded.ctx.working_memory.startswith("- [BR1] The user tends to")
     assert loaded.ctx.brain_items_shown == ["brief"]
+    assert loaded.ctx.brain_handles == {"BR1": "brief"}
 
     Store.fail = True
     for quiet in (executor(), executor(postgres=False), executor(agent_id="")):

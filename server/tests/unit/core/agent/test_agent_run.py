@@ -947,6 +947,34 @@ def test_research_coverage_counts_as_cited_and_a_bad_question_type_is_other():
 
 @pytest.mark.unit
 @pytest.mark.no_network
+def test_working_memory_labels_name_the_brain_items_the_answer_followed():
+    from core.agent.brain_outcomes import derive_outcome
+
+    run = make_run()
+    admission = run.accumulate_tool_result(
+        "search_project_documents",
+        {"data": [{"document_id": "doc-a", "content": "Alpha.", "document_name": "a.md"}]},
+    )
+    run.note_admitted_call("search_project_documents", "call-1", {}, admission)
+    run.brain_items_shown = ["item-1", "item-2", "item-3"]
+    run.brain_handles = {"BR1": "item-1", "BR2": "item-2", "BR3": "item-3"}
+
+    run.note_answer_citations(
+        [admission.references[0], " br3 ", "BR1", "BR1", "BR9"],
+        [{"subquestion": "q", "supporting_references": ["BR3"]}],
+        "project_files",
+    )
+
+    assert run.brain_items_used == ("item-3", "item-1")
+    # Brain labels are not notebook evidence.
+    assert run.cited_references == (admission.references[0],)
+    outcome = derive_outcome(run)
+    assert outcome.shown_item_ids == ["item-1", "item-2", "item-3"]
+    assert outcome.used_item_ids == ["item-3", "item-1"]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
 def test_a_call_without_item_positions_is_cited_as_a_whole():
     from core.agent.notebook import NotebookApplyResult
 

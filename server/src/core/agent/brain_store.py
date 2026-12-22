@@ -172,33 +172,45 @@ class BrainStore:
                 if result.cited:
                     supported.append(result.item_key)
             if outcome.shown_item_ids and support_message_id is not None:
+                # Every shown item is recorded; only the ones the answer
+                # followed are marked used. A row that turns used here is
+                # returned, so each item counts one use per message.
                 await cursor.execute(
                     """
-                    INSERT INTO public.brain_item_exposures (
-                        item_id, project_id, user_message_id
+                    INSERT INTO public.brain_item_exposures AS exposure (
+                        item_id, project_id, user_message_id, used
                     )
-                    SELECT item.item_id, %(project_id)s, %(message_id)s
+                    SELECT item.item_id, %(project_id)s, %(message_id)s,
+                           item.item_id = ANY(%(used_ids)s::uuid[])
                     FROM public.brain_items AS item
                     WHERE item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
                       AND item.item_id = ANY(%(item_ids)s::uuid[])
-                    ON CONFLICT DO NOTHING
+                    ON CONFLICT (item_id, project_id, user_message_id) DO UPDATE
+                    SET used = true
+                    WHERE EXCLUDED.used AND NOT exposure.used
+                    RETURNING exposure.item_id, exposure.used
                     """,
                     self._params(
                         project_id=project_id, message_id=support_message_id,
                         item_ids=list(outcome.shown_item_ids),
+                        used_ids=list(outcome.used_item_ids),
                     ),
                 )
+                newly_used = [
+                    str(row["item_id"]) for row in await cursor.fetchall() if row["used"]
+                ]
                 # Vocabulary and tool statistics count their own uses.
-                await cursor.execute(
-                    """
-                    UPDATE public.brain_items
-                    SET uses = uses + 1, updated_at = now()
-                    WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-                      AND item_id = ANY(%(item_ids)s::uuid[])
-                      AND layer <> 'vocabulary' AND item_key NOT LIKE 'tools:%%'
-                    """,
-                    self._params(item_ids=list(outcome.shown_item_ids)),
-                )
+                if newly_used:
+                    await cursor.execute(
+                        """
+                        UPDATE public.brain_items
+                        SET uses = uses + 1, updated_at = now()
+                        WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+                          AND item_id = ANY(%(item_ids)s::uuid[])
+                          AND layer <> 'vocabulary' AND item_key NOT LIKE 'tools:%%'
+                        """,
+                        self._params(item_ids=newly_used),
+                    )
             if outcome.question_example is not None:
                 example = outcome.question_example
                 await cursor.execute(
@@ -483,7 +495,8 @@ class BrainStore:
     ) -> Dict[str, List[Dict[str, Any]]]:
         """What the brain stage reads for one agent and one window.
 
-        - shown: items shown while answering these user messages, not yet judged;
+        - shown: items the answers to these user messages followed, not yet
+          judged (shown but unused items are not judged);
         - suspended: items whose evidence in this project changed, with the
           current text of their remaining supporting messages;
         - current: the strongest active and candidate items it may retire.
@@ -500,7 +513,7 @@ class BrainStore:
             JOIN public.brain_items AS item ON item.item_id = exposure.item_id
             WHERE exposure.project_id = %(project_id)s
               AND exposure.user_message_id = ANY(%(message_ids)s)
-              AND NOT exposure.judged
+              AND NOT exposure.judged AND exposure.used
               AND item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
               AND item.status <> 'retired'
             ORDER BY item.item_id, exposure.user_message_id

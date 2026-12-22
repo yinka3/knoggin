@@ -26,10 +26,10 @@ rather than guess.
 - domain_lessons: a kind of claim the agent got wrong and was corrected on
   (dates, versions, names), the lesson to apply next time, and keywords.
 - judgments, for items with B handles:
-  - ITEMS SHOWN: held_up when the answer followed the item and the user went
-    along; pushed_back when the user corrected or rejected what it led to.
-    Leave out items whose effect is unclear. retire one only when this
-    window clearly contradicts it.
+  - ITEMS THE AGENT'S ANSWERS FOLLOWED: held_up when the user went along;
+    pushed_back when the user corrected or rejected what it led to. Leave
+    out items whose effect is unclear. retire one only when this window
+    clearly contradicts it.
   - SUSPENDED: their evidence changed. confirm only when this window's
     messages still support them; otherwise retire.
   - CURRENT: confirm one when this window shows it again, citing the

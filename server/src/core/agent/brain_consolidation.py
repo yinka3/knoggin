@@ -141,8 +141,8 @@ def build_prompt_input(
 
     by_message = {m["message_id"]: h for h, m in window.handles.items()}
     section(
-        "ITEMS SHOWN TO THE AGENT WHILE ANSWERING", view["shown"], "shown",
-        lambda row: f" (shown for {by_message.get(row['user_message_id'], 'an earlier message')})",
+        "ITEMS THE AGENT'S ANSWERS FOLLOWED", view["shown"], "shown",
+        lambda row: f" (followed for {by_message.get(row['user_message_id'], 'an earlier message')})",
     )
     section(
         "SUSPENDED (their evidence changed)", view["suspended"], "suspended",

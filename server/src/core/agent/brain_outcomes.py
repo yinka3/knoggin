@@ -135,8 +135,10 @@ class BrainOutcome:
     tool_uses: list[ToolUse] = field(default_factory=list)
     rewordings: list[Rewording] = field(default_factory=list)
     vocabulary_results: list[VocabularyResult] = field(default_factory=list)
-    # Items shown in working memory; the brain stage judges them later.
+    # Items shown in working memory, and those the answer said it followed;
+    # the brain stage judges only the used ones later.
     shown_item_ids: list[str] = field(default_factory=list)
+    used_item_ids: list[str] = field(default_factory=list)
     # The question with the agent's label, to guess later questions' types,
     # and whether this run's guess matched that label (None: no guess).
     question_example: QuestionExample | None = None
@@ -249,4 +251,5 @@ def derive_outcome(run: "AgentRun") -> BrainOutcome:
         rewordings=_rewordings(run.admitted_calls, cited_calls),
         vocabulary_results=applied,
         shown_item_ids=list(getattr(run, "brain_items_shown", ()) or ()),
+        used_item_ids=list(getattr(run, "brain_items_used", ()) or ()),
     )
