@@ -237,6 +237,11 @@ class FolderStaging:
             intake.active_uploads -= 1
             intake.last_activity = time.monotonic()
             temporary_path.unlink(missing_ok=True)
+            # A delete or expiry that ran while this file streamed may have
+            # left folders the upload was still writing into: the last upload
+            # out removes what remains.
+            if intake.active_uploads == 0 and self._intakes.get(intake.intake_id) is not intake:
+                await asyncio.to_thread(shutil.rmtree, intake.directory, ignore_errors=True)
 
     async def preview(self, project_id: str, intake_id: str, service):
         intake = await self._enter(project_id, intake_id)

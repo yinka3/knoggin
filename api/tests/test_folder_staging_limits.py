@@ -53,6 +53,46 @@ def test_a_stalled_upload_does_not_block_other_intakes():
     asyncio.run(exercise())
 
 
+def test_deleting_an_intake_mid_upload_leaves_no_folder_behind():
+    from folder_staging import IntakeNotFound
+
+    async def exercise():
+        staging = FolderStaging(lambda: DocumentSettings())
+        try:
+            intake = await staging.create("project-1", SimpleNamespace(
+                folder_name="notes",
+                files=[SimpleNamespace(relative_path="notes/a.txt", size_bytes=4)],
+                force_include_paths=[], session_id=None,
+            ))
+            directory = staging._intakes[intake["intake_id"]].directory
+            sent_first_chunk = asyncio.Event()
+            release = asyncio.Event()
+
+            async def stalled_stream():
+                yield b"ab"
+                sent_first_chunk.set()
+                await release.wait()
+                yield b"cd"
+
+            upload = asyncio.create_task(
+                staging.upload("project-1", intake["intake_id"], "0", stalled_stream())
+            )
+            await asyncio.wait_for(sent_first_chunk.wait(), 1)
+            await staging.delete("project-1", intake["intake_id"])
+            # What the delete can miss while the upload still writes, as on
+            # Windows, where an open file cannot be removed.
+            (directory / "notes").mkdir(parents=True, exist_ok=True)
+            (directory / "notes" / "left.part").write_bytes(b"ab")
+            release.set()
+            with pytest.raises(IntakeNotFound):
+                await asyncio.wait_for(upload, 1)
+            assert not directory.exists()
+        finally:
+            await staging.close()
+
+    asyncio.run(exercise())
+
+
 def test_folder_staging_uses_live_capacity_settings():
     async def exercise():
         settings = DocumentSettings(max_staged_folder_bytes=10, max_active_folder_intakes=1)
