@@ -12,7 +12,6 @@ delays memory building, and a pass that fails is not retried.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Sequence
 
@@ -20,7 +19,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
 from common.utils.prompt_loader import load_named_prompt
-from core.agent.brain_store import BrainStore
+from core.agent.brain_store import BrainStore, normalize_text
 from core.project.open_loops import OpenLoopStore
 
 _MESSAGE_CHARS = 2_000
@@ -31,7 +30,12 @@ class _Draft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ProcedureDraft(_Draft):
+class _Proposal(_Draft):
+    # The B handle of a listed item this proposal is another version of.
+    same_as: Optional[str] = Field(default=None, max_length=10)
+
+
+class ProcedureDraft(_Proposal):
     when: str = Field(min_length=1, max_length=200)
     steps: List[str] = Field(min_length=1, max_length=6)
     pitfall: Optional[str] = Field(default=None, max_length=300)
@@ -39,12 +43,12 @@ class ProcedureDraft(_Draft):
     evidence: List[str] = Field(min_length=1, max_length=10)
 
 
-class StatementDraft(_Draft):
+class StatementDraft(_Proposal):
     statement: str = Field(min_length=1, max_length=300)
     evidence: List[str] = Field(min_length=1, max_length=10)
 
 
-class DomainDraft(_Draft):
+class DomainDraft(_Proposal):
     topic: str = Field(min_length=1, max_length=80)
     lesson: str = Field(min_length=1, max_length=300)
     keywords: List[str] = Field(min_length=1, max_length=6)
@@ -73,8 +77,7 @@ class BrainConsolidation(_Draft):
     open_loops: List[LoopDraft] = Field(default_factory=list, max_length=3)
 
 
-def _normalize(text: str) -> str:
-    return " ".join(re.sub(r"[^\w\s'-]", " ", text.casefold()).split())[:250]
+_normalize = normalize_text
 
 
 @dataclass
@@ -132,6 +135,8 @@ def build_prompt_input(
             handle = f"B{len(items) + 1}"
             items[handle] = {**row, "kind": kind}
             detail = extra(row) if extra else ""
+            if row.get("status") == "candidate":
+                detail += " (unconfirmed)"
             lines.append(f"[{handle}] {_describe(row)}{detail}")
 
     by_message = {m["message_id"]: h for h, m in window.handles.items()}
@@ -268,39 +273,12 @@ class BrainConsolidator:
 
         touched: List[str] = []
         retire: List[str] = []
+        # Items this window already counted a success for: one window
+        # confirms an item once, however often it repeats it.
+        confirmed: set[str] = set()
         async with self._postgres.transaction() as cursor:
-            learned = (
-                [("procedure", f"procedure:{_normalize(d.when)}", {
-                    "when": d.when, "steps": d.steps, "pitfall": d.pitfall,
-                    "keywords": d.keywords,
-                }, d.evidence) for d in output.procedures]
-                + [("user_model", f"user:{_normalize(d.statement)}", {
-                    "statement": d.statement,
-                }, d.evidence) for d in output.user_model]
-                + [("track_record", f"domain:{_normalize(d.topic)}", {
-                    "kind": "domain", "topic": d.topic, "lesson": d.lesson,
-                    "keywords": d.keywords,
-                }, d.evidence) for d in output.domain_lessons]
-            )
-            seen_keys: set[str] = set()
-            for layer, key, payload, handles in learned:
-                ids = evidence_ids(handles)
-                # One window confirms an item once, however often it repeats it.
-                if not ids or not key.split(":", 1)[1] or key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                await store.learn(
-                    cursor, layer=layer, key=key, payload=payload,
-                    project_id=project_id, evidence_message_ids=ids,
-                )
-                applied += 1
-            await cursor.execute(
-                "SELECT item_id FROM public.brain_items WHERE user_name = %(u)s "
-                "AND agent_id = %(a)s AND item_key = ANY(%(keys)s)",
-                {"u": store.user_name, "a": store.agent_id, "keys": list(seen_keys)},
-            )
-            touched.extend(str(row["item_id"]) for row in await cursor.fetchall())
-
+            # Judgments first, so a proposal meets the state the model meant:
+            # a lesson it retired here can be proposed again as a new version.
             for judgment in output.judgments:
                 item = items.get(judgment.item)
                 if item is None or not _allowed(item["kind"], judgment.verdict):
@@ -314,6 +292,8 @@ class BrainConsolidator:
                     project_id=project_id, evidence_message_ids=ids,
                 )
                 touched.append(item_id)
+                if judgment.verdict in {"held_up", "confirm"}:
+                    confirmed.add(item_id)
                 # Push-back retires a statement about the user outright.
                 if judgment.verdict == "retire" or (
                     judgment.verdict == "pushed_back" and item["layer"] == "user_model"
@@ -321,6 +301,47 @@ class BrainConsolidator:
                     retire.append(item_id)
                 applied += 1
             await store.rescore(cursor, list(dict.fromkeys(touched)), retire=retire)
+
+            learned = (
+                [("procedure", f"procedure:{_normalize(d.when)}", {
+                    "when": d.when, "steps": d.steps, "pitfall": d.pitfall,
+                    "keywords": d.keywords,
+                }, d) for d in output.procedures]
+                + [("user_model", f"user:{_normalize(d.statement)}", {
+                    "statement": d.statement,
+                }, d) for d in output.user_model]
+                + [("track_record", f"domain:{_normalize(d.topic)}", {
+                    "kind": "domain", "topic": d.topic, "lesson": d.lesson,
+                    "keywords": d.keywords,
+                }, d) for d in output.domain_lessons]
+            )
+            learned_ids: List[str] = []
+            for layer, key, payload, draft in learned:
+                ids = evidence_ids(draft.evidence)
+                if not ids or not key.split(":", 1)[1]:
+                    continue
+                target = _same_as_target(items.get(draft.same_as or ""), layer)
+                if target is not None and target in confirmed:
+                    continue
+                outcome = None
+                if target is not None:
+                    outcome = await store.confirm_listed(
+                        cursor, item_id=target, layer=layer, payload=payload,
+                        project_id=project_id, evidence_message_ids=ids,
+                    )
+                    item_id = target
+                if outcome is None:
+                    outcome, item_id = await store.learn(
+                        cursor, layer=layer, key=key, payload=payload,
+                        project_id=project_id, evidence_message_ids=ids,
+                        skip_item_ids=confirmed,
+                    )
+                if item_id is None or outcome in {"conflict", "skipped"}:
+                    continue
+                confirmed.add(item_id)
+                learned_ids.append(item_id)
+                applied += 1
+            await store.rescore(cursor, learned_ids)
             await store.mark_judged(
                 cursor, project_id=project_id, user_message_ids=window.user_message_ids
             )
@@ -344,9 +365,23 @@ class BrainConsolidator:
         return applied
 
 
+def _same_as_target(item: Optional[Dict[str, Any]], layer: str) -> Optional[str]:
+    """The listed item a proposal names as its earlier version, if it is one.
+
+    It must be the same kind of lesson: a procedure for a procedure, a
+    statement for a statement, a domain lesson for a domain lesson.
+    """
+    if item is None or item.get("layer") != layer:
+        return None
+    if layer == "track_record" and (item.get("payload") or {}).get("kind") != "domain":
+        return None
+    return str(item["item_id"])
+
+
 def _allowed(kind: str, verdict: str) -> bool:
     return verdict in {
-        "shown": {"held_up", "pushed_back"},
+        # Retiring a shown item lets the window replace what it says.
+        "shown": {"held_up", "pushed_back", "retire"},
         "suspended": {"confirm", "retire"},
         "current": {"confirm", "retire"},
     }[kind]

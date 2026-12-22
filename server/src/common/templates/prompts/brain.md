@@ -28,13 +28,21 @@ rather than guess.
 - judgments, for items with B handles:
   - ITEMS SHOWN: held_up when the answer followed the item and the user went
     along; pushed_back when the user corrected or rejected what it led to.
-    Leave out items whose effect is unclear.
+    Leave out items whose effect is unclear. retire one only when this
+    window clearly contradicts it.
   - SUSPENDED: their evidence changed. confirm only when this window's
     messages still support them; otherwise retire.
   - CURRENT: confirm one when this window shows it again, citing the
     messages; retire one only when this window clearly contradicts it.
-- When the window supports an item already listed with a B handle, confirm
-  that item instead of proposing it again in other words.
+- When a procedure, user_model statement, or domain lesson you propose is a
+  version of an item already listed with a B handle, set same_as to that
+  handle (for example "B4") instead of writing it as a new item. It must be
+  the same kind of item. An item marked (unconfirmed) takes your wording;
+  an established one keeps its own.
+- To change what an established item says (other steps, another lesson, the
+  opposite statement), retire it with a judgment and propose the new
+  version without same_as. Proposing different content for an established
+  item without retiring it changes nothing.
 - open_loops: a commitment the agent made, or something the user is waiting
   on, that is not already listed under OPEN LOOPS. Use at_next_session unless
   a name the user will mention clearly fits.

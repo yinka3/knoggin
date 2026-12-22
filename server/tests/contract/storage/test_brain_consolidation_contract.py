@@ -194,3 +194,156 @@ def test_the_reply_shape_is_bounded():
     with pytest.raises(ValueError):
         BrainConsolidation.model_validate({"judgments": [{"item": "B1", "verdict": "maybe"}]})
     assert BrainConsolidation.model_validate({}).judgments == []
+
+
+async def _item(client, item_id, layer, key, status, payload, strength, successes=1):
+    import json
+
+    await client.execute(
+        "INSERT INTO public.brain_items (item_id, user_name, agent_id, layer, item_key, "
+        "status, payload, learned_in, strength, uses, successes) VALUES "
+        "(%s, 'ada', 'agent-1', %s, %s, %s, %s::jsonb, ARRAY['project-0'], %s, 0, %s)",
+        (item_id, layer, key, status, json.dumps(payload), strength, successes),
+    )
+    await client.execute(
+        "INSERT INTO public.brain_item_supports (item_id, support_kind, ref_id, project_id) "
+        "VALUES (%s, 'message', '999', 'project-1')",
+        (item_id,),
+    )
+
+
+_CANDIDATE = "00000000-0000-0000-0000-0000000000c1"
+_ACTIVE = "00000000-0000-0000-0000-0000000000c2"
+_RETIRED = "00000000-0000-0000-0000-0000000000c3"
+_DOMAIN = "00000000-0000-0000-0000-0000000000c4"
+
+
+async def _items(client):
+    return {
+        str(row["item_id"]): row for row in await client.fetch_all(
+            "SELECT item_id, item_key, status, payload, successes, failures, learned_in, "
+            "(SELECT array_agg(ref_id ORDER BY ref_id) FROM public.brain_item_supports AS s "
+            " WHERE s.item_id = i.item_id) AS supports "
+            "FROM public.brain_items AS i"
+        )
+    }
+
+
+async def _run_window(client, reply):
+    llm = ScriptedLLM({"Keep answers short": reply})
+    result = await BrainConsolidator(llm, postgres=client).consolidate_window(
+        window_id=await _seed_with_lessons(client), user_name="ada", project_id="project-1"
+    )
+    return result, llm.calls
+
+
+async def _seed_with_lessons(client):
+    window_id = await _seed(client)
+    # Listed after the shown B1, strongest first: B2, B3, B4.
+    await _item(client, _ACTIVE, "procedure", "procedure:finding code", "active",
+                {"when": "finding code", "steps": ["grep"], "keywords": ["code"]}, 0.9, 3)
+    await _item(client, _DOMAIN, "track_record", "domain:versions", "active",
+                {"kind": "domain", "topic": "versions", "lesson": "read the lockfile",
+                 "keywords": ["version"]}, 0.8, 3)
+    await _item(client, _CANDIDATE, "procedure", "procedure:what was decided", "candidate",
+                {"when": "what was decided", "steps": ["search episodes"],
+                 "keywords": ["decided"]}, 0.5)
+    await _item(client, _RETIRED, "track_record", "domain:dates", "retired",
+                {"kind": "domain", "topic": "dates", "lesson": "old lesson",
+                 "keywords": ["date"]}, 0.1)
+    return window_id
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_a_proposal_confirms_a_key_only_when_it_says_the_same_thing(real_postgres_client):
+    client = real_postgres_client
+    result, calls = await _run_window(client, {
+        "procedures": [
+            # A candidate with other steps: the new version replaces it.
+            {"when": "What was decided?", "steps": ["read messages"],
+             "keywords": ["decided"], "evidence": ["M1"]},
+            # An active item with other steps: nothing changes.
+            {"when": "finding code", "steps": ["read every file"],
+             "keywords": ["code"], "evidence": ["M1"]},
+        ],
+        "domain_lessons": [
+            # The same lesson as the active item: it is confirmed.
+            {"topic": "Versions", "lesson": "Read the lockfile.", "keywords": ["v"],
+             "evidence": ["M2"]},
+            # A retired item comes back only as a new candidate.
+            {"topic": "dates", "lesson": "check the source", "keywords": ["date"],
+             "evidence": ["M1"]},
+        ],
+    })
+
+    assert "(unconfirmed)" in calls[0] and "[B2] procedure for finding code" in calls[0]
+    assert result["applied"] == 3
+    items = await _items(client)
+    replaced = items[_CANDIDATE]
+    assert replaced["payload"]["steps"] == ["read messages"]
+    assert (replaced["status"], replaced["successes"], replaced["supports"]) == (
+        "candidate", 1, ["101"],
+    )
+    assert replaced["learned_in"] == ["project-1"]
+    kept = items[_ACTIVE]
+    assert (kept["payload"]["steps"], kept["successes"], kept["status"]) == (
+        ["grep"], 3, "active",
+    )
+    confirmed = items[_DOMAIN]
+    assert (confirmed["successes"], sorted(confirmed["supports"])) == (4, ["102", "999"])
+    assert sorted(confirmed["learned_in"]) == ["project-0", "project-1"]
+    restarted = items[_RETIRED]
+    assert (restarted["status"], restarted["successes"], restarted["failures"]) == (
+        "candidate", 1, 0,
+    )
+    assert restarted["payload"]["lesson"] == "check the source"
+    assert restarted["supports"] == ["101"]
+    assert len(items) == 5  # no new keys
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_same_as_names_the_earlier_version_and_a_retired_item_can_be_replaced(
+    real_postgres_client,
+):
+    client = real_postgres_client
+    result, _ = await _run_window(client, {
+        "judgments": [{"item": "B2", "verdict": "retire"}],
+        "procedures": [
+            # Other words for the unconfirmed B4: it takes the new wording.
+            {"when": "past decisions", "steps": ["search episodes", "read messages"],
+             "keywords": ["decision"], "evidence": ["M1"], "same_as": "B4"},
+            # B2 was retired above, so the new version starts over.
+            {"when": "finding code", "steps": ["read every file"],
+             "keywords": ["code"], "evidence": ["M1"]},
+            # same_as naming another kind of item, or nothing, is ignored.
+            {"when": "short questions", "steps": ["answer"], "keywords": ["short"],
+             "evidence": ["M1"], "same_as": "B1"},
+        ],
+        "domain_lessons": [
+            # The established B3 keeps its own wording.
+            {"topic": "package versions", "lesson": "check what is installed",
+             "keywords": ["v"], "evidence": ["M2"], "same_as": "B3"},
+            {"topic": "names", "lesson": "spell names as the user does",
+             "keywords": ["name"], "evidence": ["M1"], "same_as": "B99"},
+        ],
+    })
+
+    assert result["applied"] == 6
+    items = await _items(client)
+    merged = items[_CANDIDATE]
+    assert merged["item_key"] == "procedure:what was decided"
+    assert merged["payload"]["when"] == "past decisions"
+    assert merged["successes"] == 2 and merged["supports"] == ["101", "999"]
+    replaced = items[_ACTIVE]
+    assert (replaced["status"], replaced["successes"], replaced["payload"]["steps"]) == (
+        "candidate", 1, ["read every file"],
+    )
+    domain = items[_DOMAIN]
+    assert domain["payload"]["lesson"] == "read the lockfile" and domain["successes"] == 4
+    keys = {row["item_key"] for row in items.values()}
+    assert {"procedure:short questions", "domain:names"} <= keys
+    assert len(items) == 7

@@ -18,7 +18,8 @@ inside the correcting transaction.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Sequence
+import re
+from typing import Any, Collection, Dict, List, Sequence
 
 from common.scoping import require_scope_value
 from common.utils.agent_identity import (
@@ -66,6 +67,30 @@ _RESCORE_BY_ID = _RESCORE.replace(
 )
 # The layers the brain stage writes and judges, and what it may re-check.
 CONSOLIDATED_LAYERS = ("procedure", "user_model", "track_record")
+
+
+def normalize_text(text: object) -> str:
+    """Lowercase words only, for comparing and keying what a model wrote."""
+    return " ".join(re.sub(r"[^\w\s'-]", " ", str(text or "").casefold()).split())[:250]
+
+
+def same_content(layer: str, old: Dict[str, Any], new: Dict[str, Any]) -> bool:
+    """Whether two versions of an item under one key teach the same thing.
+
+    The key holds what a lesson is about; this compares what it says: a
+    procedure's steps, a domain lesson's lesson, a statement's wording.
+    Pitfalls and keywords may differ between versions of one lesson.
+    """
+    if layer == "procedure":
+        def steps(payload: Dict[str, Any]) -> list[str]:
+            return [normalize_text(step) for step in payload.get("steps") or []]
+        return steps(old) == steps(new)
+    field_name = "statement" if layer == "user_model" else "lesson"
+    return normalize_text(old.get(field_name)) == normalize_text(new.get(field_name))
+
+
+def _payload(value: Any) -> Dict[str, Any]:
+    return json.loads(value) if isinstance(value, str) else dict(value or {})
 
 
 class BrainStore:
@@ -248,16 +273,140 @@ class BrainStore:
         payload: Dict[str, Any],
         project_id: str,
         evidence_message_ids: Sequence[int],
-    ) -> None:
-        """Propose or reconfirm one item from a window, citing its messages."""
+        skip_item_ids: Collection[str] = (),
+    ) -> tuple[str, str | None]:
+        """Propose or reconfirm one item from a window, citing its messages.
+
+        The key says which lesson this is; the content (a procedure's steps, a
+        domain lesson's text) must match too before a proposal confirms it:
+
+        - no item, or a retired one: the proposal starts as a new candidate;
+        - same content: it confirms the item;
+        - different content on a candidate: the new version replaces it and
+          starts over, since nothing was settled yet;
+        - different content on an active or suspended item: nothing changes
+          ("conflict"). To change it, the window must retire it first.
+
+        An item in ``skip_item_ids`` (already counted this window) is left
+        as it is ("skipped"). Returns what happened and the item's ID (None
+        for a conflict).
+        """
         await cursor.execute(
-            _UPSERT,
-            self._params(
-                layer=layer, key=key, payload=json.dumps(payload), project_id=project_id,
-                uses=0, successes=1, failures=0, confirmed=True,
-            ),
+            "SELECT item_id, status, payload FROM public.brain_items "
+            "WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s "
+            "AND layer = %(layer)s AND item_key = %(key)s FOR UPDATE",
+            self._params(layer=layer, key=key),
         )
-        await self._add_supports(cursor, project_id, evidence_message_ids, key=key)
+        existing = await cursor.fetchone()
+        if existing is None:
+            await cursor.execute(
+                _UPSERT,
+                self._params(
+                    layer=layer, key=key, payload=json.dumps(payload), project_id=project_id,
+                    uses=0, successes=1, failures=0, confirmed=True,
+                ),
+            )
+            await self._add_supports(cursor, project_id, evidence_message_ids, key=key)
+            await cursor.execute(
+                "SELECT item_id FROM public.brain_items WHERE user_name = %(user_name)s "
+                "AND agent_id = %(agent_id)s AND layer = %(layer)s AND item_key = %(key)s",
+                self._params(layer=layer, key=key),
+            )
+            created = await cursor.fetchone()
+            return "created", str(created["item_id"]) if created else None
+        item_id = str(existing["item_id"])
+        if item_id in skip_item_ids:
+            return "skipped", item_id
+        if existing["status"] == "retired" or (
+            existing["status"] == "candidate"
+            and not same_content(layer, _payload(existing["payload"]), payload)
+        ):
+            await self._restart(cursor, item_id, payload, project_id, evidence_message_ids)
+            return "restarted", item_id
+        if not same_content(layer, _payload(existing["payload"]), payload):
+            return "conflict", None
+        await self._confirm(cursor, item_id, project_id, evidence_message_ids)
+        return "confirmed", item_id
+
+    async def confirm_listed(
+        self,
+        cursor,
+        *,
+        item_id: str,
+        layer: str,
+        payload: Dict[str, Any],
+        project_id: str,
+        evidence_message_ids: Sequence[int],
+    ) -> str | None:
+        """Confirm an item the window's model named as the same lesson.
+
+        A candidate takes the new wording, since nothing was settled yet; an
+        active item keeps its own. None when the item is not this agent's,
+        is of another layer, or is retired: the proposal stands on its own.
+        """
+        await cursor.execute(
+            "SELECT status FROM public.brain_items WHERE user_name = %(user_name)s "
+            "AND agent_id = %(agent_id)s AND item_id = %(item_id)s AND layer = %(layer)s "
+            "FOR UPDATE",
+            self._params(item_id=item_id, layer=layer),
+        )
+        row = await cursor.fetchone()
+        if row is None or row["status"] == "retired":
+            return None
+        if row["status"] == "candidate":
+            await cursor.execute(
+                "UPDATE public.brain_items SET payload = %(payload)s::jsonb "
+                "WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s "
+                "AND item_id = %(item_id)s",
+                self._params(item_id=item_id, payload=json.dumps(payload)),
+            )
+        await self._confirm(cursor, item_id, project_id, evidence_message_ids)
+        return "confirmed"
+
+    async def _confirm(
+        self, cursor, item_id: str, project_id: str, message_ids: Sequence[int]
+    ) -> None:
+        await cursor.execute(
+            """
+            UPDATE public.brain_items AS item
+            SET successes = item.successes + 1, last_confirmed_at = now(), updated_at = now(),
+                learned_in = ARRAY(
+                    SELECT DISTINCT project FROM unnest(item.learned_in || ARRAY[%(project_id)s])
+                        AS project
+                )
+            WHERE item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
+              AND item.item_id = %(item_id)s
+            """,
+            self._params(item_id=item_id, project_id=project_id),
+        )
+        await self._add_supports(cursor, project_id, message_ids, item_id=item_id)
+
+    async def _restart(
+        self, cursor, item_id: str, payload: Dict[str, Any], project_id: str,
+        message_ids: Sequence[int],
+    ) -> None:
+        """Replace an item with a new version that has to earn its place again.
+
+        What taught or exposed the old version no longer bears on it.
+        """
+        params = self._params(item_id=item_id, project_id=project_id,
+                              payload=json.dumps(payload))
+        await cursor.execute(
+            """
+            UPDATE public.brain_items
+            SET payload = %(payload)s::jsonb, learned_in = ARRAY[%(project_id)s]::text[],
+                status = 'candidate', strength = 0, uses = 0, successes = 1, failures = 0,
+                last_confirmed_at = now(), updated_at = now()
+            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+              AND item_id = %(item_id)s
+            """,
+            params,
+        )
+        for table in ("brain_item_supports", "brain_item_exposures"):
+            await cursor.execute(
+                f"DELETE FROM public.{table} WHERE item_id = %(item_id)s", params
+            )
+        await self._add_supports(cursor, project_id, message_ids, item_id=item_id)
 
     async def judge(
         self,
@@ -346,7 +495,7 @@ class BrainStore:
         shown = await self.client.fetch_all(
             """
             SELECT DISTINCT ON (item.item_id) item.item_id, item.layer, item.payload,
-                   exposure.user_message_id
+                   item.status, exposure.user_message_id
             FROM public.brain_item_exposures AS exposure
             JOIN public.brain_items AS item ON item.item_id = exposure.item_id
             WHERE exposure.project_id = %(project_id)s
@@ -380,7 +529,7 @@ class BrainStore:
         )
         current = await self.client.fetch_all(
             """
-            SELECT item_id, layer, payload FROM public.brain_items
+            SELECT item_id, layer, payload, status FROM public.brain_items
             WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
               AND status IN ('active', 'candidate')
               AND layer = ANY(%(layers)s)
