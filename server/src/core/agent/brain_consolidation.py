@@ -133,8 +133,9 @@ def build_prompt_input(
             lines.append("(none)")
         for row in rows:
             handle = f"B{len(items) + 1}"
-            items[handle] = {**row, "kind": kind}
+            row = dict(row)
             detail = extra(row) if extra else ""
+            items[handle] = {**row, "kind": kind}
             if row.get("status") == "candidate":
                 detail += " (unconfirmed)"
             lines.append(f"[{handle}] {_describe(row)}{detail}")
@@ -144,11 +145,33 @@ def build_prompt_input(
         "ITEMS THE AGENT'S ANSWERS FOLLOWED", view["shown"], "shown",
         lambda row: f" (followed for {by_message.get(row['user_message_id'], 'an earlier message')})",
     )
+    evidence_count = 0
+
+    def suspended_evidence(row: Dict[str, Any]) -> str:
+        """The item's evidence as it now reads; only the user's words get a label.
+
+        A confirm may cite these E labels: the edited text still says it.
+        The agent's own replies are shown for context but cannot be cited.
+        """
+        nonlocal evidence_count
+        if not row.get("evidence"):
+            return "; its evidence is gone"
+        row["evidence_handles"] = {}
+        parts = ["; evidence now reads:"]
+        for message in row["evidence"]:
+            text = str(message.get("content") or "")[:400]
+            if message.get("role") == "user":
+                evidence_count += 1
+                handle = f"E{evidence_count}"
+                row["evidence_handles"][handle] = message.get("message_id")
+                parts.append(f"\n    [{handle}] user: {text}")
+            else:
+                parts.append(f"\n    ({message.get('role')}: {text})")
+        return "".join(parts)
+
     section(
         "SUSPENDED (their evidence changed)", view["suspended"], "suspended",
-        lambda row: "; evidence now reads: " + " | ".join(
-            text[:400] for text in (row.get("evidence") or [])
-        ) if row.get("evidence") else "; its evidence is gone",
+        suspended_evidence,
     )
     section("CURRENT", view["current"], "current")
     lines.extend(["", "OPEN LOOPS:"])
@@ -294,7 +317,18 @@ class BrainConsolidator:
                 item_id = str(item["item_id"])
                 ids = evidence_ids(judgment.evidence)
                 if judgment.verdict == "confirm" and not ids:
-                    continue  # a suspended item comes back only on evidence
+                    # A suspended item may come back on its own evidence as
+                    # it now reads (its E labels): no new success, and it
+                    # keeps the supports it has. Otherwise it needs evidence.
+                    own = item.get("evidence_handles") or {}
+                    if item["kind"] == "suspended" and any(
+                        handle in own for handle in judgment.evidence
+                    ):
+                        touched.append(item_id)
+                        confirmed.add(item_id)
+                        tally["restored"] = tally.get("restored", 0) + 1
+                        applied += 1
+                    continue
                 await store.judge(
                     cursor, item_id=item_id, verdict=judgment.verdict,
                     project_id=project_id, evidence_message_ids=ids,

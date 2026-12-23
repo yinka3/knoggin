@@ -497,8 +497,8 @@ class BrainStore:
 
         - shown: items the answers to these user messages followed, not yet
           judged (shown but unused items are not judged);
-        - suspended: items whose evidence in this project changed, with the
-          current text of their remaining supporting messages;
+        - suspended: items whose evidence in this project changed, with their
+          remaining supporting messages as they now read (ID, role, text);
         - current: the strongest active and candidate items it may retire.
         """
         params = self._params(
@@ -523,8 +523,11 @@ class BrainStore:
         suspended = await self.client.fetch_all(
             """
             SELECT item.item_id, item.layer, item.payload,
-                   array_agg(message.content ORDER BY message.message_id)
-                       FILTER (WHERE message.content IS NOT NULL) AS evidence
+                   COALESCE(json_agg(json_build_object(
+                       'message_id', message.message_id, 'role', message.role,
+                       'content', message.content
+                   ) ORDER BY message.message_id)
+                       FILTER (WHERE message.content IS NOT NULL), '[]'::json) AS evidence
             FROM public.brain_items AS item
             JOIN public.brain_item_supports AS support
               ON support.item_id = item.item_id AND support.project_id = %(project_id)s
@@ -559,8 +562,9 @@ class BrainStore:
             items = []
             for row in found:
                 item = dict(row)
-                if isinstance(item["payload"], str):
-                    item["payload"] = json.loads(item["payload"])
+                for key in ("payload", "evidence"):
+                    if isinstance(item.get(key), str):
+                        item[key] = json.loads(item[key])
                 items.append(item)
             return items
 
@@ -751,10 +755,30 @@ async def forget_messages_in_brain(cursor, *, project_id: str, message_ids: Sequ
     )
 
 
+_WORD = re.compile(r"\w+(?:[.,']\w+)*")
+
+
+def changes_meaning(before: str | None, after: str | None) -> bool:
+    """Whether an edit could change what a message says.
+
+    An edit that only changes spacing, punctuation between words, or letter
+    case does not: the same words in the same order remain. Anything else,
+    even one word ("not"), might, so it counts. A number keeps its decimal
+    point or separators ("3.5" is not "35").
+    """
+    def words(text: str | None) -> list[str]:
+        return _WORD.findall((text or "").casefold())
+
+    return words(before) != words(after)
+
+
 async def mark_messages_changed_in_brain(
     cursor, *, project_id: str, message_ids: Sequence[int]
 ) -> None:
-    """An edited message may no longer say what an item learned from it."""
+    """An edited message may no longer say what an item learned from it.
+
+    Callers skip edits that cannot change the meaning (``changes_meaning``).
+    """
     if not message_ids:
         return
     await cursor.execute(

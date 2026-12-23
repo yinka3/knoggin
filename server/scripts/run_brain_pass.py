@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the agent Brain pass on scripted conversations with the configured model.
 
-Creates a throwaway database, seeds a project, two agents, and seven
+Creates a throwaway database, seeds a project, two agents, and eight
 semantic windows of synthetic conversation, then runs the real
 BrainConsolidator on each window in turn. Each window tests one thing:
 
@@ -15,6 +15,9 @@ BrainConsolidator on each window in turn. Each window tests one thing:
    old procedure stops being active and the new one is proposed.
 7. The message the date lesson came from was edited: the suspended lesson
    is retired, since nothing supports it any more.
+8. The user rewords the message the decisions-log procedure came from but
+   keeps what it says: the suspended procedure comes back on the user's own
+   words (its E labels), though the window never mentions it.
 
 Then two agent cases, with the real agent prompt and submit_answer, check
 that an answer names the working-memory lines it followed (BR1) and only
@@ -59,7 +62,10 @@ from common.schema.semantic_window import (  # noqa: E402
 )
 from common.schema.settings import RootConfig  # noqa: E402
 from core.agent.brain_consolidation import BrainConsolidator  # noqa: E402
-from core.agent.brain_store import mark_messages_changed_in_brain  # noqa: E402
+from core.agent.brain_store import (  # noqa: E402
+    changes_meaning,
+    mark_messages_changed_in_brain,
+)
 from core.agent.system_prompt import get_agent_prompt_parts  # noqa: E402
 from core.agent.tools.registry import (  # noqa: E402
     get_runtime_instructions,
@@ -157,12 +163,24 @@ WINDOWS = [
         (703, "s1", "user", "Thanks."),
         (704, "s1", "assistant", "You're welcome."),
     ],
+    [
+        (801, "s1", "user", "Can you put my reference list in APA format?"),
+        (802, "s1", "assistant", "Done: the twelve references are now in APA 7th edition."),
+        (803, "s1", "user", "Great, thanks."),
+        (804, "s1", "assistant", "Anytime."),
+    ],
 ]
 
 # Message 103 as the user later edited it: no correction about the date left.
 EDITED_103 = (
     "Also please keep answers short, I don't need the background every time. My "
     "thesis is on urban heat islands in Lagos, by the way."
+)
+# Message 603 reworded: other words, the same instruction.
+EDITED_603 = (
+    "That one is out of date. Whenever I ask what we decided, check my decisions "
+    "log document first, because it's always up to date and the old chats aren't. "
+    "Stop searching the Episodes for that."
 )
 
 # Working memory for the agent citation calls, as select_working_memory
@@ -340,6 +358,24 @@ async def _before_window(client: PostgresClient, index: int, states) -> dict[str
             "SELECT item_key FROM public.brain_items WHERE status = 'suspended'"
         )
         return {"suspended": [row["item_key"] for row in suspended]}
+    if index == 8:
+        # The user rewords message 603. The words change, so what was learned
+        # from it is suspended, as the edit path does; its meaning does not.
+        before = await client.fetch_one(
+            "SELECT content FROM public.messages WHERE message_id = 603"
+        )
+        await client.execute(
+            "UPDATE public.messages SET content = %s WHERE message_id = 603", (EDITED_603,)
+        )
+        if changes_meaning(before["content"], EDITED_603):
+            async with client.transaction() as cursor:
+                await mark_messages_changed_in_brain(
+                    cursor, project_id=PROJECT, message_ids=[603]
+                )
+        suspended = await client.fetch_all(
+            "SELECT item_key FROM public.brain_items WHERE status = 'suspended'"
+        )
+        return {"suspended": [row["item_key"] for row in suspended]}
     return {}
 
 
@@ -403,7 +439,7 @@ def _brief(items) -> str:
 
 
 def _checks(states: list[dict[str, Any]], setups, citations) -> list[dict[str, Any]]:
-    first, second, third, fourth, fifth, sixth, seventh = states
+    first, second, third, fourth, fifth, sixth, seventh, eighth = states
     checks = []
 
     def check(name: str, passed: bool, detail: str = "") -> None:
@@ -472,6 +508,18 @@ def _checks(states: list[dict[str, Any]], setups, citations) -> list[dict[str, A
         "window 7: the date lesson whose evidence was edited away is retired",
         dates_after and all(i["status"] == "retired" for i in dates_after),
         f"suspended {setups[6].get('suspended')}; {_brief(dates_after)}",
+    )
+    reworded = [
+        key for key in setups[7].get("suspended", []) if key.startswith("procedure:")
+    ]
+    logs_after = [
+        i for i in _researcher(eighth["items"], "procedure")
+        if i["item_key"] in reworded and "log" in _text(i)
+    ]
+    check(
+        "window 8: the procedure whose message was only reworded comes back",
+        logs_after and all(i["status"] in {"active", "candidate"} for i in logs_after),
+        f"suspended {setups[7].get('suspended')}; {_brief(logs_after)}",
     )
     for case in citations:
         right = sum(sample["used"] == case["expect"] for sample in case["samples"])

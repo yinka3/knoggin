@@ -371,3 +371,56 @@ async def test_held_up_on_an_item_no_answer_followed_counts_as_a_confirm(
     assert (items[_CANDIDATE]["successes"], items[_CANDIDATE]["status"]) == (2, "active")
     assert items[_DOMAIN]["successes"] == 3
     assert items[_ACTIVE]["failures"] == 0
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_a_suspended_item_comes_back_on_the_users_own_words_as_they_now_read(
+    real_postgres_client,
+):
+    client = real_postgres_client
+    window_id = await _seed(client)
+    restored, other = (
+        "00000000-0000-0000-0000-0000000000d1", "00000000-0000-0000-0000-0000000000d2",
+    )
+    for item_id, key, supports, age in (
+        (restored, "user:wants brevity", ("101", "102"), 1),
+        (other, "user:wants tables", ("103",), 2),
+    ):
+        await client.execute(
+            "INSERT INTO public.brain_items (item_id, user_name, agent_id, layer, item_key, "
+            "status, payload, learned_in, strength, successes, updated_at) VALUES "
+            "(%s, 'ada', 'agent-1', 'user_model', %s, 'suspended', "
+            "jsonb_build_object('statement', %s::text), ARRAY['project-1'], 0.6, 2, "
+            "now() - make_interval(hours => %s))",
+            (item_id, key, key.removeprefix("user:"), age),
+        )
+        for ref in supports:
+            await client.execute(
+                "INSERT INTO public.brain_item_supports (item_id, support_kind, ref_id, "
+                "project_id) VALUES (%s, 'message', %s, 'project-1')",
+                (item_id, ref),
+            )
+    llm = ScriptedLLM({"Keep answers short": {"judgments": [
+        # B2's own evidence still says it: it comes back.
+        {"item": "B2", "verdict": "confirm", "evidence": ["E1"]},
+        # Another item's evidence does not count for B3.
+        {"item": "B3", "verdict": "confirm", "evidence": ["E1"]},
+    ]}})
+
+    result = await BrainConsolidator(llm, postgres=client).consolidate_window(
+        window_id=window_id, user_name="ada", project_id="project-1"
+    )
+
+    researcher = next(call for call in llm.calls if "Keep answers short" in call)
+    assert "[B2] user tends to: wants brevity; evidence now reads:" in researcher
+    assert "[E1] user: Too long. Keep answers short please." in researcher
+    # The agent's reply is context, without a label to cite.
+    assert "(assistant: Sure, short from now on.)" in researcher
+    assert "[E2] user: Helper chat hello" in researcher
+    assert result["applied"] == 1
+    items = await _items(client)
+    assert (items[restored]["status"], items[restored]["successes"]) == ("active", 2)
+    assert items[restored]["supports"] == ["101", "102"]
+    assert items[other]["status"] == "suspended"

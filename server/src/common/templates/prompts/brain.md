@@ -30,9 +30,11 @@ rather than guess.
     pushed_back when the user corrected or rejected what it led to. Leave
     out items whose effect is unclear. retire one only when this window
     clearly contradicts it.
-  - SUSPENDED: their evidence changed. Judge every one: confirm only when
-    this window's messages show it again, citing them by M handle (its old
-    evidence alone is not enough); otherwise retire it.
+  - SUSPENDED: the user edited a message they came from. Judge every one:
+    confirm when this window's messages show it again (cite them by M
+    handle), or when the user's own words in its evidence as it now reads
+    still say it (cite those E handles). The agent's replies, shown in
+    brackets without a handle, are not evidence. Otherwise retire it.
   - CURRENT: confirm one when this window shows it again, citing the
     messages; retire one only when this window clearly contradicts it.
 - When a procedure, user_model statement, or domain lesson you propose is a

@@ -13,6 +13,7 @@ from common.exceptions import IdempotencyConflictError
 from common.scoping import require_scope_value
 from common.utils.time_utils import get_now_ms
 from core.agent.brain_store import (
+    changes_meaning,
     forget_messages_in_brain,
     mark_messages_changed_in_brain,
 )
@@ -785,14 +786,15 @@ class MessageLifecycleWriter:
             # snapshot, so concurrent edits see the preceding committed revision.
             await cur.execute(
                 """
-                SELECT message_id FROM public.messages
+                SELECT message_id, content FROM public.messages
                 WHERE user_name = %s AND project_id = %s AND session_id = %s
                   AND message_id = %s AND role = 'user'
                 FOR UPDATE
                 """,
                 (user_name, project_id, session_id, message_id),
             )
-            if await cur.fetchone() is None:
+            before = await cur.fetchone()
+            if before is None:
                 raise ValueError("Message is no longer editable")
             await cur.execute(
                 """
@@ -854,9 +856,11 @@ class MessageLifecycleWriter:
                     now_ms,
                 ),
             )
-            await mark_messages_changed_in_brain(
-                cur, project_id=project_id, message_ids=[message_id]
-            )
+            # Spacing, punctuation, or case alone cannot change what was learned.
+            if changes_meaning(before["content"], content):
+                await mark_messages_changed_in_brain(
+                    cur, project_id=project_id, message_ids=[message_id]
+                )
         return revision
 
     async def select_user_message_revision(
@@ -877,6 +881,16 @@ class MessageLifecycleWriter:
             raise ValueError("revision must be a positive integer")
         now_ms = self._now_ms()
         async with self.client.transaction() as cur:
+            await cur.execute(
+                """
+                SELECT content FROM public.messages
+                WHERE user_name = %s AND project_id = %s AND session_id = %s
+                  AND message_id = %s AND role = 'user'
+                FOR UPDATE
+                """,
+                (user_name, project_id, session_id, message_id),
+            )
+            before = await cur.fetchone()
             await cur.execute(
                 """
                 UPDATE public.messages AS message
@@ -918,9 +932,10 @@ class MessageLifecycleWriter:
             updated = await cur.fetchone()
             if updated is None:
                 raise ValueError("Message revision is not selectable")
-            await mark_messages_changed_in_brain(
-                cur, project_id=project_id, message_ids=[message_id]
-            )
+            if before is None or changes_meaning(before["content"], updated["content"]):
+                await mark_messages_changed_in_brain(
+                    cur, project_id=project_id, message_ids=[message_id]
+                )
             return str(updated["content"])
 
     @staticmethod

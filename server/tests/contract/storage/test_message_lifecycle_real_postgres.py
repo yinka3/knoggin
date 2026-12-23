@@ -768,3 +768,52 @@ async def test_startup_closes_exchanges_left_open_by_a_previous_process(
     ]
     assert rows[0]["terminal_error"] == {"code": "run_failed", "retryable": True}
     assert await writer.close_orphaned_open_exchanges(user_name="ada") == 0
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_only_an_edit_that_changes_the_words_suspends_what_was_learned_from_it(
+    real_postgres_client,
+):
+    client = real_postgres_client
+    await _seed_session(client, "session-brain-edit")
+    await client.execute(
+        "INSERT INTO public.agents (agent_id, user_name, name, is_default) "
+        "VALUES ('agent-1', 'ada', 'Researcher', true)"
+    )
+    item_id = "00000000-0000-0000-0000-0000000000e1"
+    await client.execute(
+        "INSERT INTO public.brain_items (item_id, user_name, agent_id, layer, item_key, "
+        "status, payload, learned_in, strength, successes) VALUES "
+        "(%s, 'ada', 'agent-1', 'user_model', 'user:wants brevity', 'active', "
+        "'{\"statement\": \"wants brevity\"}', ARRAY['project-1'], 0.7, 2)",
+        (item_id,),
+    )
+    await client.execute(
+        "INSERT INTO public.brain_item_supports (item_id, support_kind, ref_id, project_id) "
+        "VALUES (%s, 'message', '911', 'project-1')",
+        (item_id,),
+    )
+    writer = MessageLifecycleWriter(client, MessageWriter(client))
+    scope = dict(user_name="ada", project_id="project-1", session_id="session-brain-edit")
+    await writer.create_editable_user_message(
+        {
+            **scope, "id": 911, "role": "user", "content": "Keep answers short please",
+            "timestamp": 1000, "metadata": {}, "acceptance_key": "content:brain-edit",
+        },
+        edit_window_seconds=600,
+    )
+
+    async def status():
+        row = await client.fetch_one(
+            "SELECT status FROM public.brain_items WHERE item_id = %s", (item_id,)
+        )
+        return row["status"]
+
+    await writer.edit_user_message(**scope, message_id=911, content="keep answers short, please!")
+    await writer.select_user_message_revision(**scope, message_id=911, revision=1)
+    assert await status() == "active"
+
+    await writer.edit_user_message(**scope, message_id=911, content="Keep answers detailed please")
+    assert await status() == "suspended"
