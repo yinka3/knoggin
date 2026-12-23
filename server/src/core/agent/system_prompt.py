@@ -100,9 +100,10 @@ not evidence and says nothing about what is true.
         working_memory_block = f"""<working_memory>
 What you have learned working with this user, across projects, that bears on
 this question. These are tendencies with their record, not facts: when the
-project's Context or sources disagree, they win. When your answer follows a
-line, list its label (BR1) in cited_references; leave out lines you did not
-use.
+project's Context or sources disagree, they win. Each line has a label
+(BR1). In cited_references, list the label of every line your answer
+followed, as well as your evidence: that includes a preference about length,
+format, or tone you applied. Leave out lines you did not use.
 {working_memory}
 </working_memory>
 """

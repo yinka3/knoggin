@@ -276,12 +276,20 @@ class BrainConsolidator:
         # Items this window already counted a success for: one window
         # confirms an item once, however often it repeats it.
         confirmed: set[str] = set()
+        # What happened, for one log line per agent and window.
+        tally: Dict[str, int] = {}
         async with self._postgres.transaction() as cursor:
             # Judgments first, so a proposal meets the state the model meant:
             # a lesson it retired here can be proposed again as a new version.
             for judgment in output.judgments:
                 item = items.get(judgment.item)
-                if item is None or not _allowed(item["kind"], judgment.verdict):
+                if item is None:
+                    continue
+                # held_up on an item no answer followed means the window
+                # supports it again: a confirm, which still needs evidence.
+                if judgment.verdict == "held_up" and item["kind"] != "shown":
+                    judgment = judgment.model_copy(update={"verdict": "confirm"})
+                if not _allowed(item["kind"], judgment.verdict):
                     continue
                 item_id = str(item["item_id"])
                 ids = evidence_ids(judgment.evidence)
@@ -291,6 +299,7 @@ class BrainConsolidator:
                     cursor, item_id=item_id, verdict=judgment.verdict,
                     project_id=project_id, evidence_message_ids=ids,
                 )
+                tally[judgment.verdict] = tally.get(judgment.verdict, 0) + 1
                 touched.append(item_id)
                 if judgment.verdict in {"held_up", "confirm"}:
                     confirmed.add(item_id)
@@ -336,6 +345,9 @@ class BrainConsolidator:
                         project_id=project_id, evidence_message_ids=ids,
                         skip_item_ids=confirmed,
                     )
+                else:
+                    outcome = "same_as"
+                tally[f"{layer}:{outcome}"] = tally.get(f"{layer}:{outcome}", 0) + 1
                 if item_id is None or outcome in {"conflict", "skipped"}:
                     continue
                 confirmed.add(item_id)
@@ -362,6 +374,14 @@ class BrainConsolidator:
                 applied += 1
             except ValueError as exc:
                 logger.info("Brain pass skipped an open loop: {}", exc)
+            else:
+                tally["open_loops"] = tally.get("open_loops", 0) + 1
+        logger.info(
+            "Brain pass for agent {} over {} messages: {}",
+            window.agent_id, len(window.messages),
+            ", ".join(f"{key} {count}" for key, count in sorted(tally.items()))
+            or "no changes",
+        )
         return applied
 
 

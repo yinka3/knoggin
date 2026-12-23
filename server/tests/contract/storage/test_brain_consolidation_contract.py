@@ -347,3 +347,27 @@ async def test_same_as_names_the_earlier_version_and_a_retired_item_can_be_repla
     keys = {row["item_key"] for row in items.values()}
     assert {"procedure:short questions", "domain:names"} <= keys
     assert len(items) == 7
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_held_up_on_an_item_no_answer_followed_counts_as_a_confirm(
+    real_postgres_client,
+):
+    client = real_postgres_client
+    result, _ = await _run_window(client, {
+        "judgments": [
+            {"item": "B4", "verdict": "held_up", "evidence": ["M1"]},
+            # Without evidence a listed item is not confirmed.
+            {"item": "B3", "verdict": "held_up"},
+            # Push-back counts only against items an answer followed.
+            {"item": "B2", "verdict": "pushed_back", "evidence": ["M1"]},
+        ],
+    })
+
+    assert result["applied"] == 1
+    items = await _items(client)
+    assert (items[_CANDIDATE]["successes"], items[_CANDIDATE]["status"]) == (2, "active")
+    assert items[_DOMAIN]["successes"] == 3
+    assert items[_ACTIVE]["failures"] == 0

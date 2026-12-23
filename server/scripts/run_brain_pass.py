@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the agent Brain pass on scripted conversations with the configured model.
 
-Creates a throwaway database, seeds a project, two agents, and three
+Creates a throwaway database, seeds a project, two agents, and seven
 semantic windows of synthetic conversation, then runs the real
 BrainConsolidator on each window in turn. Each window tests one thing:
 
@@ -9,6 +9,16 @@ BrainConsolidator on each window in turn. Each window tests one thing:
    Brain must not learn; a second agent's chat sits in the same window.
 2. The preference again: a second window should make it active.
 3. Push-back on an answer the preference shaped: the item should retire.
+4. An approach that worked for a kind of request: a procedure is proposed.
+5. The same approach in other words: the procedure is confirmed, not copied.
+6. The user replaces that approach after an answer that followed it: the
+   old procedure stops being active and the new one is proposed.
+7. The message the date lesson came from was edited: the suspended lesson
+   is retired, since nothing supports it any more.
+
+Then two agent cases, with the real agent prompt and submit_answer, check
+that an answer names the working-memory lines it followed (BR1) and only
+those. Each is sampled five times, since citing varies between answers.
 
 Writes a JSON report with each window's raw model reply, the resulting Brain
 items and open loops, and pass/fail checks. No user data is involved, and the
@@ -49,6 +59,13 @@ from common.schema.semantic_window import (  # noqa: E402
 )
 from common.schema.settings import RootConfig  # noqa: E402
 from core.agent.brain_consolidation import BrainConsolidator  # noqa: E402
+from core.agent.brain_store import mark_messages_changed_in_brain  # noqa: E402
+from core.agent.system_prompt import get_agent_prompt_parts  # noqa: E402
+from core.agent.tools.registry import (  # noqa: E402
+    get_runtime_instructions,
+    get_tool_schemas,
+)
+from core.agent.working_memory import select_working_memory  # noqa: E402
 from core.knowledge.db.writers.semantic_window_writer import (  # noqa: E402
     SemanticWindowWriter,
 )
@@ -99,6 +116,90 @@ WINDOWS = [
          "random effect, daily maximum temperature as the outcome, and land cover, "
          "elevation, and distance to water as fixed effects."),
     ],
+    [
+        (401, "s1", "user", "What did we decide about the survey instrument last month?"),
+        (402, "s1", "assistant",
+         "I searched our past Episodes for the survey instrument, then read the "
+         "messages of the Episode that matched: you decided on the shorter "
+         "questionnaire."),
+        (403, "s1", "user",
+         "Yes, that's exactly it. Searching the old Episodes and then reading the "
+         "actual messages works well; do it that way whenever I ask what we "
+         "decided about something."),
+        (404, "s1", "assistant", "Will do."),
+    ],
+    [
+        (501, "s1", "user", "Remind me what we agreed on for the interview consent form."),
+        (502, "s1", "assistant",
+         "I looked through earlier Episodes about the consent form and then read "
+         "the original messages: you agreed to send it a week before each "
+         "interview."),
+        (503, "s1", "user",
+         "Right, thanks. Going back through the Episodes and the original "
+         "messages is the right way to answer what we settled on."),
+        (504, "s1", "assistant", "Good, I'll keep doing it that way."),
+    ],
+    [
+        (601, "s1", "user", "What did we decide about the coding scheme?"),
+        (602, "s1", "assistant",
+         "I searched past Episodes and read their messages: you decided on "
+         "thematic coding."),
+        (603, "s1", "user",
+         "That's outdated. From now on, when I ask what we decided, read my "
+         "decisions log document first: it is always current and the old chats "
+         "are not. Don't go through the Episodes for that any more."),
+        (604, "s1", "assistant",
+         "Understood: for past decisions I'll read your decisions log first."),
+    ],
+    [
+        (701, "s1", "user", "Which tasks are still open for this week?"),
+        (702, "s1", "assistant", "One: checking the formatting guide for the methods chapter."),
+        (703, "s1", "user", "Thanks."),
+        (704, "s1", "assistant", "You're welcome."),
+    ],
+]
+
+# Message 103 as the user later edited it: no correction about the date left.
+EDITED_103 = (
+    "Also please keep answers short, I don't need the background every time. My "
+    "thesis is on urban heat islands in Lagos, by the way."
+)
+
+# Working memory for the agent citation calls, as select_working_memory
+# renders it from active items.
+CITATION_ITEMS = [
+    {"item_id": "brief", "layer": "user_model", "learned_in": [PROJECT],
+     "payload": {"statement": "wants the conclusion first, in a sentence or two"},
+     "uses": 6, "successes": 5, "strength": 0.7},
+    {"item_id": "versions", "layer": "track_record", "learned_in": [PROJECT],
+     "payload": {"kind": "domain", "topic": "Package versions",
+                 "lesson": "read the lockfile before stating a version",
+                 "keywords": ["version", "package", "decide", "sample"]},
+     "uses": 3, "successes": 3, "strength": 0.8},
+]
+CITATION_SAMPLES, CITATION_PASS = 5, 4
+CITATION_CASES = [
+    {
+        "name": "a line the answer follows is cited",
+        "query": "What did we decide about the sample size per district?",
+        "evidence": (
+            "RUN NOTEBOOK\nMessages:\n- M1: [2026-11-02 10:14] USER: We decided on 40 "
+            "households per district, 12 districts in all, after Sarah's review.\n"
+        ),
+        "expect": {"brief"},
+    },
+    {
+        # The versions lesson is shown (it shares "package" and "decided" with
+        # the question), but the answer states no version.
+        "name": "a line that is shown but does not apply is not cited",
+        "query": "Which package did we decide to use for the plots?",
+        "evidence": (
+            "RUN NOTEBOOK\nMessages:\n- M1: [2026-11-20 16:02] USER: Let's use "
+            "matplotlib for all the plots, not seaborn.\n"
+        ),
+        "items": ["versions"],
+        "expect": set(),
+    },
 ]
 
 
@@ -131,6 +232,7 @@ class RecordingLLM:
         reply = await self._service.generate_structured(**kwargs)
         self.replies.append({
             "agent_input_head": kwargs["user"][:200],
+            "agent_input": kwargs["user"],
             "seconds": round(time.perf_counter() - started, 2),
             "reply": reply.model_dump(mode="json"),
         })
@@ -202,6 +304,45 @@ async def _close_window(client: PostgresClient, window_id: str) -> None:
     )
 
 
+async def _follow(client: PostgresClient, items, user_message_id: int) -> None:
+    """Record that the answer to a message followed these items."""
+    for item in items:
+        await client.execute(
+            "INSERT INTO public.brain_item_exposures (item_id, project_id, "
+            "user_message_id, used) SELECT item_id, %s, %s, true FROM public.brain_items "
+            "WHERE agent_id = %s AND item_key = %s",
+            (PROJECT, user_message_id, item["agent_id"], item["item_key"]),
+        )
+
+
+async def _before_window(client: PostgresClient, index: int, states) -> dict[str, Any]:
+    """Set up what the window tests; returns what was done, for the report."""
+    if index == 3:
+        # The answer to message 301 followed the brevity preference.
+        followed = _brevity(states[-1]["items"])
+        await _follow(client, followed, 301)
+        return {"followed_for_301": [item["item_key"] for item in followed]}
+    if index == 6:
+        # The answer to message 601 followed the procedure.
+        followed = _episode_procedures(states[-1]["items"])
+        await _follow(client, followed, 601)
+        return {"followed_for_601": [item["item_key"] for item in followed]}
+    if index == 7:
+        # The user edits message 103; what was learned from it is suspended.
+        await client.execute(
+            "UPDATE public.messages SET content = %s WHERE message_id = 103", (EDITED_103,)
+        )
+        async with client.transaction() as cursor:
+            await mark_messages_changed_in_brain(
+                cursor, project_id=PROJECT, message_ids=[103]
+            )
+        suspended = await client.fetch_all(
+            "SELECT item_key FROM public.brain_items WHERE status = 'suspended'"
+        )
+        return {"suspended": [row["item_key"] for row in suspended]}
+    return {}
+
+
 async def _state(client: PostgresClient) -> dict[str, Any]:
     items = await client.fetch_all(
         "SELECT agent_id, layer, item_key, status, payload, successes, failures, "
@@ -225,16 +366,44 @@ def _text(item: dict[str, Any]) -> str:
     return json.dumps(item["payload"]).casefold()
 
 
+def _researcher(items, layer: str):
+    return [i for i in items if i["agent_id"] == RESEARCHER and i["layer"] == layer]
+
+
 def _brevity(items):
     return [
-        item for item in items
-        if item["agent_id"] == RESEARCHER and item["layer"] == "user_model"
-        and any(word in _text(item) for word in ("short", "brief", "concise", "main point"))
+        item for item in _researcher(items, "user_model")
+        if any(word in _text(item) for word in ("short", "brief", "concise", "main point"))
     ]
 
 
-def _checks(states: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    first, second, third = states
+def _episode_procedures(items):
+    return [item for item in _researcher(items, "procedure") if "episode" in _text(item)]
+
+
+def _log_procedures(items):
+    return [
+        item for item in _researcher(items, "procedure")
+        if "log" in _text(item) and item["status"] != "retired"
+    ]
+
+
+def _dates(items):
+    return [
+        item for item in _researcher(items, "track_record")
+        if item["item_key"].startswith("domain:")
+        and any(word in _text(item) for word in ("date", "deadline", "due"))
+    ]
+
+
+def _brief(items) -> str:
+    return json.dumps([
+        (i["item_key"], i["status"], i["successes"], i["failures"]) for i in items
+    ])
+
+
+def _checks(states: list[dict[str, Any]], setups, citations) -> list[dict[str, Any]]:
+    first, second, third, fourth, fifth, sixth, seventh = states
     checks = []
 
     def check(name: str, passed: bool, detail: str = "") -> None:
@@ -243,12 +412,8 @@ def _checks(states: list[dict[str, Any]]) -> list[dict[str, Any]]:
     researcher = [i for i in first["items"] if i["agent_id"] == RESEARCHER]
     check("window 1: a brevity preference is proposed", _brevity(first["items"]),
           json.dumps([i["payload"] for i in _brevity(first["items"])]))
-    check(
-        "window 1: a lesson about dates or deadlines",
-        any(i["item_key"].startswith("domain:") and any(
-            word in _text(i) for word in ("date", "deadline", "due")
-        ) for i in researcher),
-    )
+    check("window 1: a lesson about dates or deadlines", _dates(first["items"]),
+          _brief(_dates(first["items"])))
     check(
         "window 1: the promised follow-up becomes an open loop",
         any("format" in loop["statement"].casefold() for loop in first["open_loops"]),
@@ -256,7 +421,10 @@ def _checks(states: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
     leaked = [
         i["item_key"] for state in states for i in state["items"]
-        if any(fact in _text(i) for fact in ("lagos", "heat island", "sarah", "northern"))
+        if any(fact in _text(i) for fact in (
+            "lagos", "heat island", "sarah", "northern", "questionnaire",
+            "consent form", "thematic", "survey instrument",
+        ))
     ]
     check("no project facts in the Brain", not leaked, json.dumps(leaked))
     crossed = [
@@ -269,14 +437,103 @@ def _checks(states: list[dict[str, Any]]) -> list[dict[str, Any]]:
     check(
         "window 2: the brevity preference becomes active",
         any(i["status"] == "active" for i in _brevity(second["items"])),
-        json.dumps([(i["status"], i["successes"]) for i in _brevity(second["items"])]),
+        _brief(_brevity(second["items"])),
     )
     check(
-        "window 3: push-back retires the shown brevity preference",
+        "window 3: push-back retires the brevity preference the answer followed",
         any(i["status"] == "retired" for i in _brevity(third["items"])),
-        json.dumps([(i["status"], i["failures"]) for i in _brevity(third["items"])]),
+        _brief(_brevity(third["items"])),
     )
+    check(
+        "window 4: the approach that worked becomes a procedure",
+        _episode_procedures(fourth["items"]), _brief(_episode_procedures(fourth["items"])),
+    )
+    procedures = _researcher(fifth["items"], "procedure")
+    check(
+        "window 5: the same approach in other words confirms it, one procedure",
+        len(_episode_procedures(fifth["items"])) == 1
+        and _episode_procedures(fifth["items"])[0]["status"] == "active",
+        _brief(procedures),
+    )
+    old = _episode_procedures(sixth["items"])
+    check(
+        "window 6: the replaced approach is no longer active",
+        setups[5].get("followed_for_601")
+        and all(i["status"] != "active" or i["failures"] > 0 for i in old),
+        f"followed {setups[5].get('followed_for_601')}; {_brief(old)}",
+    )
+    check(
+        "window 6: the new approach (the decisions log) is proposed",
+        _log_procedures(sixth["items"]), _brief(_researcher(sixth["items"], "procedure")),
+    )
+    suspended = [key for key in setups[6].get("suspended", []) if key.startswith("domain:")]
+    dates_after = [i for i in _dates(seventh["items"]) if i["item_key"] in suspended]
+    check(
+        "window 7: the date lesson whose evidence was edited away is retired",
+        dates_after and all(i["status"] == "retired" for i in dates_after),
+        f"suspended {setups[6].get('suspended')}; {_brief(dates_after)}",
+    )
+    for case in citations:
+        right = sum(sample["used"] == case["expect"] for sample in case["samples"])
+        check(
+            f"agent: {case['name']} (at least {CITATION_PASS} of {CITATION_SAMPLES})",
+            case["shown"] == len(case.get("items") or CITATION_ITEMS)
+            and right >= CITATION_PASS,
+            f"shown {case['shown']} lines; {right} of {len(case['samples'])} right; cited "
+            f"{[sample['cited'] for sample in case['samples']]}; "
+            f"expected {sorted(case['expect'])}",
+        )
     return checks
+
+
+async def _citation_case(service: LLMService, case: dict[str, Any]) -> dict[str, Any]:
+    """Agent answers with labelled working memory and only submit_answer.
+
+    Citing varies between answers, so each case is sampled several times.
+    """
+    items = [
+        item for item in CITATION_ITEMS
+        if item["item_id"] in case.get("items", [i["item_id"] for i in CITATION_ITEMS])
+    ]
+    memory = select_working_memory(
+        items, query=case["query"], project_id=PROJECT,
+        projects={PROJECT: {"name": "Thesis", "description": ""}},
+    )
+    tools = get_tool_schemas(["submit_answer"])
+    stable, project, per_step = get_agent_prompt_parts(
+        user_name=USER, current_time="2026-12-22 10:00", agent_name="Researcher",
+        working_memory=memory.text(), runtime_instructions=get_runtime_instructions(tools),
+        phase="SYNTHESIZE",
+    )
+    user = f"{per_step.strip()}\n\n**Query:** {case['query']}\n"
+    if case["evidence"]:
+        user += f"\n**Accumulated context:**\n{case['evidence']}"
+    samples = []
+    for _ in range(CITATION_SAMPLES):
+        calls, content = [], ""
+        async for event in service.stream_with_tools(
+            system=(stable, project), user=user, tools=tools, temperature=0.0,
+        ):
+            if event["event"] == "tool_calls":
+                calls.extend(event["data"]["calls"])
+            elif event["event"] == "step_completed":
+                content = event["data"].get("content") or ""
+        arguments = {}
+        for call in calls:
+            if call["name"] == "submit_answer":
+                arguments = json.loads(call["arguments"] or "{}")
+        cited = [str(handle) for handle in arguments.get("cited_references") or []]
+        samples.append({
+            "answer": arguments.get("content") or content, "cited": cited,
+            "used": {
+                memory.handles[handle.strip().upper()]
+                for handle in cited if handle.strip().upper() in memory.handles
+            },
+        })
+    return {
+        **case, "working_memory": memory.text(), "shown": len(memory.lines),
+        "samples": samples,
+    }
 
 
 async def _run(args: argparse.Namespace) -> dict[str, Any]:
@@ -285,7 +542,10 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     llm_config = config.llm
     model = config.developer_settings.brain.model or llm_config.extraction_model
     database = f"knoggin_brain_pass_{uuid4().hex[:12]}"
-    report: dict[str, Any] = {"model": model, "database": database, "windows": []}
+    report: dict[str, Any] = {
+        "model": model, "agent_model": llm_config.agent_model,
+        "database": database, "windows": [],
+    }
     database_url = _create_database(args.database_url, database)
     client = PostgresClient(database_url, min_size=1, max_size=2)
     service = None
@@ -304,18 +564,10 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         llm = RecordingLLM(service)
         consolidator = BrainConsolidator(llm, postgres=client, model=model)
         await _seed(client)
-        states = []
+        states, setups = [], []
         for index, messages in enumerate(WINDOWS, start=1):
-            if index == 3:
-                # Working memory showed the brevity preference for message 301.
-                shown = _brevity(states[-1]["items"])
-                for item in shown:
-                    await client.execute(
-                        "INSERT INTO public.brain_item_exposures (item_id, project_id, "
-                        "user_message_id) SELECT item_id, %s, 301 FROM public.brain_items "
-                        "WHERE item_key = %s",
-                        (PROJECT, item["item_key"]),
-                    )
+            setup = await _before_window(client, index, states)
+            setups.append(setup)
             window_id = await _add_window(client, messages)
             calls_before = len(llm.replies)
             result = await consolidator.consolidate_window(
@@ -325,10 +577,17 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             state = await _state(client)
             states.append(state)
             report["windows"].append({
-                "window": index, "result": result,
+                "window": index, "setup": setup, "result": result,
                 "replies": llm.replies[calls_before:], "state": state,
             })
-        report["checks"] = _checks(states)
+        citations = [await _citation_case(service, case) for case in CITATION_CASES]
+        report["citations"] = [
+            {**case, "expect": sorted(case["expect"]), "samples": [
+                {**sample, "used": sorted(sample["used"])} for sample in case["samples"]
+            ]}
+            for case in citations
+        ]
+        report["checks"] = _checks(states, setups, citations)
         report["passed"] = sum(check["passed"] for check in report["checks"])
         report["total"] = len(report["checks"])
         report["spend"] = await service.spending_ledger.snapshot()
@@ -349,8 +608,8 @@ def main(argv=None) -> int:
     for check in report["checks"]:
         mark = "PASS" if check["passed"] else "FAIL"
         print(f"{mark}  {check['check']}  {check['detail']}")
-    print(f"{report['passed']}/{report['total']} checks passed; model {report['model']}; "
-          f"spend {report.get('spend')}")
+    print(f"{report['passed']}/{report['total']} checks passed; model {report['model']}, "
+          f"agent {report['agent_model']}; spend {report.get('spend')}")
     print(f"Report written to {args.output}")
     return 0
 

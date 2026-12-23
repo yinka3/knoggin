@@ -1690,6 +1690,17 @@ class AgentExecutor:
             return
         try:
             outcome = derive_outcome(self.ctx)
+            if outcome.shown_item_ids:
+                followed = set(outcome.used_item_ids)
+                labels = [
+                    handle for handle, item_id in (getattr(self.ctx, "brain_handles", None) or {}).items()
+                    if item_id in followed
+                ]
+                logger.info(
+                    "Brain: the answer followed {} of {} working-memory lines{}",
+                    len(followed), len(outcome.shown_item_ids),
+                    f" ({', '.join(labels)})" if labels else "",
+                )
             await BrainStore(
                 postgres, user_name=self.ctx.user_name, agent_id=agent_id
             ).record(

@@ -99,7 +99,7 @@ def test_a_label_names_the_other_project_and_its_description():
 def test_working_memory_is_framed_as_tendencies_below_context():
     prompt = get_agent_prompt(user_name="ada", working_memory="- The user tends to: x")
     assert "<working_memory>" in prompt and "not facts" in prompt
-    assert "list its label (BR1) in cited_references" in prompt
+    assert "list the label of every line your answer" in prompt
     assert "<working_memory>" not in get_agent_prompt(user_name="ada")
 
 
