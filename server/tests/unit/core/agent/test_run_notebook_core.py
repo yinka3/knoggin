@@ -660,3 +660,46 @@ def test_a_large_grep_adds_a_bounded_number_of_citable_matches():
     again = notebook.apply("grep_project_files", {"data": {"matches": matches[:1]}})
     assert again.references == result.references[:1]
     assert len(notebook.section_items("file_passages")) == 20
+
+
+def test_applying_a_result_keeps_the_previous_page_as_it_was():
+    notebook = RunNotebook(
+        capacity=NotebookCapacity(max_messages=2, max_render_tokens=1000)
+    )
+    notebook.apply(
+        "search_knowledge_messages",
+        {"data": [{"id": "m1", "message": "first page evidence"}]},
+    )
+    notebook.rollover()
+    kept = notebook._previous_page
+    kept_state = kept.fingerprint()
+
+    assert notebook.apply(
+        "search_knowledge_messages",
+        {"data": [{"id": "m2", "message": "second page evidence"}]},
+    ).changed
+    held = notebook.fingerprint()
+    rejected = notebook.apply(
+        "search_knowledge_messages",
+        {"data": [{"id": f"x{n}", "message": "too many"} for n in range(5)]},
+    )
+
+    # The page is shared, not copied, on each apply, and never changes.
+    assert notebook._previous_page is kept
+    assert kept.fingerprint() == kept_state
+    assert rejected.accepted is False
+    assert notebook.fingerprint() == held
+
+
+def test_notebook_state_views_stay_detached():
+    notebook = RunNotebook()
+    notebook.apply(
+        "search_knowledge_messages",
+        {"data": [{"id": "m1", "message": "evidence"}]},
+    )
+    before = notebook.fingerprint()
+
+    state = notebook.as_dict()
+    next(iter(state["evidence"]["messages"].values()))["message"] = "changed"
+
+    assert notebook.fingerprint() == before

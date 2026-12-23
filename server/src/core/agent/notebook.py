@@ -195,6 +195,14 @@ class RunNotebook:
     def __deepcopy__(self, memo: dict[int, Any]) -> "RunNotebook":
         """Copy state without cloning the live model tokenizer or service."""
 
+        clone = self._copy_page(memo)
+        clone._previous_page = deepcopy(self._previous_page, memo)
+        return clone
+
+    def _copy_page(self, memo: dict[int, Any] | None = None) -> "RunNotebook":
+        """Copy this page's own state; the previous page is left out."""
+
+        memo = {} if memo is None else memo
         clone = type(self)(
             capacity=self.capacity,
             generation=self.generation,
@@ -207,10 +215,18 @@ class RunNotebook:
         clone._actions = deepcopy(self._actions, memo)
         clone.possible_next_steps = deepcopy(self.possible_next_steps, memo)
         clone.summary = deepcopy(self.summary, memo)
-        clone._previous_page = deepcopy(self._previous_page, memo)
         clone.show_previous_page = self.show_previous_page
         clone._last_applied_references = self._last_applied_references
         clone._contribution_history = deepcopy(self._contribution_history, memo)
+        return clone
+
+    def _working_copy(self) -> "RunNotebook":
+        """A copy to apply a result to before adopting it. It shares the
+        previous page: nothing changes a kept page, only rollover replaces
+        it, so copying it on every apply was wasted work."""
+
+        clone = self._copy_page()
+        clone._previous_page = self._previous_page
         return clone
 
     def section_items(self, section: str) -> tuple[dict[str, Any], ...]:
@@ -1036,7 +1052,7 @@ class RunNotebook:
             return NotebookApplyResult(False)
 
         before = self.fingerprint()
-        candidate = deepcopy(self)
+        candidate = self._working_copy()
         applied = candidate._apply_unchecked(tool_name, result)
         if candidate._fits_capacity():
             applied = NotebookApplyResult(
@@ -1048,7 +1064,7 @@ class RunNotebook:
             return applied
 
         for carried in self._carryover_options():
-            rolled = deepcopy(self)
+            rolled = self._working_copy()
             try:
                 rollover = rolled.rollover(
                     active_references=carried, recent_contributions=0
@@ -1286,8 +1302,7 @@ class RunNotebook:
 
         if recent_contributions < 0:
             raise ValueError("recent_contributions must not be negative")
-        previous_page = deepcopy(self)
-        previous_page._previous_page = None
+        previous_page = self._copy_page()
         previous_page.show_previous_page = False
         retained = self._bounded_retained_references(
             self._retain_references(active_references, recent_contributions)
@@ -1458,55 +1473,42 @@ class RunNotebook:
         )
 
     def fingerprint(self) -> str:
+        # Serializing reads the state without changing it, so it needs no copy.
         return json.dumps(
-            self.as_dict(), sort_keys=True, default=str, separators=(",", ":")
+            self._state(), sort_keys=True, default=str, separators=(",", ":")
         )
 
     def as_dict(self) -> dict[str, Any]:
+        """A detached copy of this page's state."""
+
+        return deepcopy(self._state())
+
+    def _state(self) -> dict[str, Any]:
+        """This page's state, sharing the live records."""
+
+        def section(name: str) -> dict[str, Any]:
+            return {
+                reference: self._records[name][reference]
+                for reference in self._orders[name]
+            }
+
         return {
             "generation": self.generation,
-            "knowledge": {
-                section: {
-                    reference: deepcopy(self._records[section][reference])
-                    for reference in self._orders[section]
-                }
-                for section in _KNOWLEDGE_SECTIONS
-            },
+            "knowledge": {name: section(name) for name in _KNOWLEDGE_SECTIONS},
             "evidence": {
-                "messages": {
-                    reference: deepcopy(self._records["messages"][reference])
-                    for reference in self._orders["messages"]
-                },
-                "documents": {
-                    reference: deepcopy(self._records["documents"][reference])
-                    for reference in self._orders["documents"]
-                },
-                "observation_supports": {
-                    reference: deepcopy(self._records["observation_supports"][reference])
-                    for reference in self._orders["observation_supports"]
-                },
+                "messages": section("messages"),
+                "documents": section("documents"),
+                "observation_supports": section("observation_supports"),
                 "web": {
-                    "discoveries": {
-                        reference: deepcopy(self._records["web_discoveries"][reference])
-                        for reference in self._orders["web_discoveries"]
-                    },
-                    "reads": {
-                        reference: deepcopy(self._records["web_reads"][reference])
-                        for reference in self._orders["web_reads"]
-                    },
+                    "discoveries": section("web_discoveries"),
+                    "reads": section("web_reads"),
                 },
-                "files": {
-                    reference: deepcopy(self._records["file_passages"][reference])
-                    for reference in self._orders["file_passages"]
-                },
-                "commands": {
-                    reference: deepcopy(self._records["command_outputs"][reference])
-                    for reference in self._orders["command_outputs"]
-                },
+                "files": section("file_passages"),
+                "commands": section("command_outputs"),
             },
-            "entity_pages": deepcopy(self._entity_pages),
-            "actions": deepcopy(self._actions),
-            "possible_next_steps": deepcopy(self.possible_next_steps),
+            "entity_pages": self._entity_pages,
+            "actions": self._actions,
+            "possible_next_steps": self.possible_next_steps,
             "summary": self.summary.as_dict(),
         }
 
