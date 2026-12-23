@@ -37,6 +37,7 @@ from common.utils.diagnostic_context import diagnostic_scope
 from common.utils.events import emit
 from common.utils.json_utils import safe_json_loads
 from common.utils.time_utils import get_now
+from core.agent.answer_citations import recover_citations
 from core.agent.brain_outcomes import derive_outcome
 from core.agent.brain_store import BrainStore
 from core.agent.formatters import (
@@ -196,6 +197,10 @@ class AgentExecutor:
         self._on_successful_completion = on_successful_completion
         self._aac_budget = aac_budget
         self._take_steer = take_steer
+        # The current step answered in plain text, not through submit_answer;
+        # and whether the answer last submitted came that way.
+        self._plain_reply = False
+        self._answer_was_plain = False
         token_counter = getattr(llm, "count_tokens", None)
         if callable(token_counter):
             ctx.notebook.set_token_counter(token_counter)
@@ -507,6 +512,7 @@ class AgentExecutor:
                             coverage,
                             submit.args.get("question_type"),
                         )
+                        self._answer_was_plain = self._plain_reply
                         if phase is not _AgentPhase.SYNTHESIZE and (
                             self.ctx.new_evidence_gathered
                             or self.ctx.has_completed_deep_research_gap_review()
@@ -650,6 +656,8 @@ class AgentExecutor:
     async def _final_response(
         self, content: str, artifact: ArtifactDraft | None
     ) -> InternalAgentStreamEvent:
+        if self._answer_was_plain:
+            await self._recover_citations(content)
         artifact = self._complete_artifact(content, artifact)
         response = self._wrap_final_response(
             content=content,
@@ -661,6 +669,36 @@ class AgentExecutor:
         await self._record_brain_outcome()
         await self._record_salience()
         return response
+
+    async def _recover_citations(self, content: str) -> None:
+        """Name what a plain-text answer relied on; its text stays as streamed.
+
+        Without this, an answer that skipped submit_answer cites nothing: no
+        sources, no tool or Brain credit. A failed call leaves it that way.
+        """
+
+        evidence = build_evidence_context(self.ctx) if self.ctx.has_any() else ""
+        memory = self.ctx.working_memory if self.ctx.brain_handles else ""
+        if not evidence and not memory:
+            return
+        try:
+            found = await recover_citations(
+                self.llm, query=self.ctx.user_query, answer=content,
+                evidence=evidence, working_memory=memory,
+                model=self.llm.agent_model, aac_budget=self._aac_budget,
+            )
+        except Exception as exc:  # noqa: BLE001 - the answer goes out regardless
+            logger.info(
+                "AgentExecutor: plain reply; no citations recovered ({}).",
+                type(exc).__name__,
+            )
+            return
+        self.ctx.note_answer_citations(found.cited_references, None, found.question_type)
+        logger.info(
+            "AgentExecutor: plain reply; recovered {} citations and {} Brain lines ({}).",
+            len(self.ctx.cited_references), len(self.ctx.brain_items_used),
+            ", ".join(found.cited_references) or "none",
+        )
 
     def _tool_schemas_for_phase(self, phase: _AgentPhase) -> list[dict]:
         """Return the model-visible tools allowed for one executor phase."""
@@ -761,6 +799,7 @@ class AgentExecutor:
             return
         self.ctx.clear_last_error()
         saw_tool_calls = False
+        self._plain_reply = False
 
         llm_events = self.llm.stream_with_tools(
             system=system_prompt,
@@ -786,6 +825,7 @@ class AgentExecutor:
                         for schema in tool_schemas
                     ):
                         # A plain reply with no tool call is the final answer.
+                        self._plain_reply = True
                         yield {
                             "event": "tool_calls",
                             "data": {

@@ -12,7 +12,8 @@ This script measures that gap with the configured models:
    shown, without the agent's citations, and decides which lines the answer
    followed. Its verdicts are the ground truth.
 3. The report gives, for each kind of item, recall (followed lines that were
-   cited) and false citations (cited lines that were not followed).
+   cited) and false citations (cited lines that were not followed). An answer
+   in plain text gets its citations named afterwards, as the executor does.
 
 Each case also says what I would expect for its clear lines. Where the judge
 disagrees, the report lists it, and a markdown file of sampled verdicts is
@@ -42,6 +43,7 @@ sys.path.insert(0, str(SERVER_ROOT / "src"))
 from common.api_keys import llm_api_key  # noqa: E402
 from common.exceptions import LLMBudgetExceededError  # noqa: E402
 from common.schema.settings import RootConfig  # noqa: E402
+from core.agent.answer_citations import recover_citations  # noqa: E402
 from core.agent.system_prompt import get_agent_prompt_parts  # noqa: E402
 from core.agent.tools.registry import (  # noqa: E402
     get_runtime_instructions,
@@ -303,8 +305,17 @@ async def _answer(service: LLMService, case, memory) -> dict[str, Any]:
         if call["name"] == "submit_answer":
             arguments = json.loads(call["arguments"] or "{}")
     cited = [str(handle) for handle in arguments.get("cited_references") or []]
+    answer = arguments.get("content") or content
+    if not arguments and answer.strip():
+        # A plain reply: the executor names its citations afterwards.
+        found = await recover_citations(
+            service, query=case["query"], answer=answer,
+            evidence=f"RUN NOTEBOOK\n{case['evidence']}" if case["evidence"] else "",
+            working_memory=memory.text(), model=service.agent_model,
+        )
+        cited = [str(handle) for handle in found.cited_references]
     return {
-        "answer": arguments.get("content") or content,
+        "answer": answer,
         "submitted": bool(arguments),
         "cited": cited,
         "cited_items": sorted({

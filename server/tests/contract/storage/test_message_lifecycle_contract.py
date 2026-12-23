@@ -16,8 +16,15 @@ def _writer(client=None):
 
 @pytest.mark.storage
 @pytest.mark.no_network
-async def test_revision_selection_returns_the_saved_content():
-    client = RecordingPostgresClient(fetch_one_results=[{"content": "First draft"}])
+@pytest.mark.parametrize(
+    ("current", "changes_brain"),
+    [("A second draft", True), ("first draft!", False)],
+)
+async def test_revision_selection_returns_the_saved_content(current, changes_brain):
+    # The message as it reads now, then the selected revision.
+    client = RecordingPostgresClient(
+        fetch_one_results=[{"content": current}, {"content": "First draft"}]
+    )
     assert (
         await _writer(client).select_user_message_revision(
             user_name="ada",
@@ -28,6 +35,10 @@ async def test_revision_selection_returns_the_saved_content():
         )
         == "First draft"
     )
+    # Only a revision whose words differ can change what the Brain learned.
+    assert any(
+        "brain_item_supports" in str(call[1]) for call in client.calls
+    ) is changes_brain
 
 
 @pytest.mark.storage
