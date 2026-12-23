@@ -129,3 +129,61 @@ async def test_an_openrouter_call_with_credits_left_runs_and_releases_its_hold(o
     assert raw_client.chat.completions.create.await_count == 1
     assert service._openrouter_balance._in_flight == {}
     assert (await service.spending_snapshot())["provider"]["remaining_usd"] == 4.0
+
+
+def _refused(limit_source):
+    import httpx
+    from openai import APIStatusError
+
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    return APIStatusError(
+        "Insufficient credits",
+        response=httpx.Response(402, request=request),
+        body={"message": "Insufficient credits", "code": 402,
+              "metadata": {"limit_source": limit_source}},
+    )
+
+
+async def test_a_402_from_openrouter_ends_the_call_without_retries(openrouter_service):
+    service, raw_client = openrouter_service
+    fetch = _Fetch(_limits(credits=5.0, usage=1.0))
+    service._openrouter_balance._fetch = fetch
+    raw_client.chat.completions.create.side_effect = _refused("openrouter_key_limit")
+
+    with pytest.raises(LLMBudgetExceededError, match="key's spending limit") as refused:
+        await service.generate_text(system="system", user="user")
+
+    assert refused.value.details == {"limit_source": "openrouter_key_limit"}
+    assert raw_client.chat.completions.create.await_count == 1
+    # The next call reads the balance again instead of trusting the old one.
+    await service.spending_snapshot()
+    assert fetch.calls == 2
+
+
+async def test_a_402_mid_stream_stops_the_run_as_a_spent_budget(openrouter_service):
+    service, raw_client = openrouter_service
+    service._openrouter_balance._fetch = _Fetch(_limits(credits=5.0, usage=1.0))
+    raw_client.chat.completions.create.side_effect = _refused("openrouter_credits")
+
+    events = [e async for e in service.stream_with_tools(system="s", user="u", tools=[])]
+
+    assert events == [{"event": "step_error", "data": {
+        "kind": "provider",
+        "message": "OpenRouter refused the request: the account is out of credits. "
+                   "Add credits on OpenRouter.",
+        "code": "llm_budget_exhausted",
+        "retryable": False,
+    }}]
+    assert raw_client.chat.completions.create.await_count == 1
+
+
+async def test_a_budget_refusal_before_a_stream_carries_the_budget_code(openrouter_service):
+    service, raw_client = openrouter_service
+    service._openrouter_balance._fetch = _Fetch(_limits(credits=5.0, usage=5.0))
+
+    [event] = [e async for e in service.stream_with_tools(system="s", user="u", tools=[])]
+
+    assert event["event"] == "step_error"
+    assert event["data"]["code"] == "llm_budget_exhausted"
+    assert event["data"]["retryable"] is False
+    assert raw_client.chat.completions.create.await_count == 0

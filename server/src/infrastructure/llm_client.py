@@ -699,6 +699,45 @@ class LLMService:
             return True  # sent, and possibly processed
         return False  # refused (4xx, 429) or never reached the provider
 
+    # What OpenRouter's 402 means, by the limit it names.
+    _OPENROUTER_REFUSALS = {
+        "openrouter_credits": (
+            "OpenRouter refused the request: the account is out of credits. "
+            "Add credits on OpenRouter."
+        ),
+        "openrouter_key_limit": (
+            "OpenRouter refused the request: this key's spending limit is used up. "
+            "Raise the key's limit on OpenRouter."
+        ),
+        "openrouter_in_flight_budget": (
+            "OpenRouter refused the request: requests already running would use up "
+            "the remaining budget. Try again once they finish."
+        ),
+    }
+
+    def _credit_refusal(self, exc: BaseException) -> LLMBudgetExceededError | None:
+        """OpenRouter answers 402 when credits or a spending limit ran out;
+        no retry can succeed, so it ends the call as a spent budget."""
+
+        if not (
+            self._is_openrouter
+            and isinstance(exc, APIStatusError)
+            and exc.status_code == 402
+        ):
+            return None
+        self._openrouter_balance.refresh_soon()
+        body = getattr(exc, "body", None)
+        error = body.get("error", body) if isinstance(body, dict) else None
+        metadata = error.get("metadata") if isinstance(error, dict) else None
+        source = metadata.get("limit_source") if isinstance(metadata, dict) else None
+        return LLMBudgetExceededError(
+            self._OPENROUTER_REFUSALS.get(
+                source,
+                "OpenRouter refused the request for lack of credits (HTTP 402).",
+            ),
+            details={"limit_source": source or "unknown"},
+        )
+
     async def _record_external_attempt(
         self,
         reservation: _BudgetReservation,
@@ -939,6 +978,8 @@ class LLMService:
                             aac_budget=aac_budget,
                         )
                         recorded = True
+                    if (refusal := self._credit_refusal(exc)) is not None:
+                        raise refusal from exc
                     if attempt < TRANSPORT_RETRIES - 1:
                         logger.warning(
                             f"LLM text call failed: {exc}. Retrying "
@@ -1053,6 +1094,8 @@ class LLMService:
                         )
                         recorded = True
                     if provider_exc is not None:
+                        if (refusal := self._credit_refusal(provider_exc)) is not None:
+                            raise refusal from exc
                         if (
                             self._is_transient_provider_error(provider_exc)
                             and transport_failures < TRANSPORT_RETRIES - 1
@@ -1118,6 +1161,8 @@ class LLMService:
                             aac_budget=aac_budget,
                         )
                         recorded = True
+                    if (refusal := self._credit_refusal(exc)) is not None:
+                        raise refusal from exc
                     if (
                         self._is_transient_provider_error(exc)
                         and transport_failures < TRANSPORT_RETRIES - 1
@@ -1331,9 +1376,16 @@ class LLMService:
                     additional_prompt_tokens=tool_schema_tokens,
                 )
             except LLMBudgetExceededError as exc:
+                # The code ends the run; without it the executor retried the
+                # step until it gave up with a generic failure.
                 yield {
                     "event": "step_error",
-                    "data": {"kind": "budget", "message": str(exc)},
+                    "data": {
+                        "kind": "provider",
+                        "message": str(exc),
+                        "code": "llm_budget_exhausted",
+                        "retryable": False,
+                    },
                 }
                 return
             except ConfigurationError as exc:
@@ -1517,6 +1569,17 @@ class LLMService:
                         aac_budget=aac_budget,
                     )
                     recorded = True
+                if (refusal := self._credit_refusal(exc)) is not None:
+                    yield {
+                        "event": "step_error",
+                        "data": {
+                            "kind": "provider",
+                            "message": str(refusal),
+                            "code": "llm_budget_exhausted",
+                            "retryable": False,
+                        },
+                    }
+                    return
                 if isinstance(exc, APIStatusError) and exc.status_code in {400, 413, 422}:
                     detail = str(getattr(exc, "body", "") or exc).lower()
                     if any(marker in detail for marker in (
