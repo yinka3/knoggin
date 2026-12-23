@@ -407,13 +407,20 @@ class EpisodeReader:
                            AND m.session_id = em.session_id
             WHERE e.project_id = %s AND p.user_name = %s
               AND m.lifecycle_state = 'forgotten'
-              -- Compare database times only. An Episode's created_at is the
-              -- server's clock when it was built, which can come after the
-              -- forget although its window, and so its text, held the
-              -- message: never rewritten, it kept the forgotten words.
-              AND m.forgotten_at > COALESCE(
-                  (e.generator_metadata ->> 'forgotten_rewritten_at')::timestamptz,
-                  '-infinity'::timestamptz)
+              -- A rewrite records the forgotten messages it left out. No time
+              -- can say that: a message forgotten while a rewrite waits on the
+              -- model is forgotten before that rewrite is stored, yet still in
+              -- its text; and an Episode's created_at, the server's clock when
+              -- it was built, can come after a forget its window held.
+              -- Episodes rewritten before the list existed carry only a time.
+              AND CASE
+                  WHEN e.generator_metadata ? 'forgotten_rewritten_ids'
+                  THEN NOT (e.generator_metadata -> 'forgotten_rewritten_ids')
+                           @> to_jsonb(m.message_id)
+                  ELSE m.forgotten_at > COALESCE(
+                      (e.generator_metadata ->> 'forgotten_rewritten_at')::timestamptz,
+                      '-infinity'::timestamptz)
+              END
             GROUP BY e.episode_id
             ORDER BY e.episode_id
             """,

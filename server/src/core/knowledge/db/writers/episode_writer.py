@@ -353,7 +353,36 @@ class EpisodeWriter:
                     updates = %s::jsonb,
                     unresolved = %s::jsonb,
                     embedding = %s::vector,
-                    generator_metadata = generator_metadata || jsonb_build_object('forgotten_rewritten_at', NOW()),
+                    -- The forgotten messages this text leaves out: the ones
+                    -- just handled, those handled before, and for an Episode
+                    -- rewritten before the list existed, those its time covered.
+                    generator_metadata = generator_metadata || jsonb_build_object(
+                        'forgotten_rewritten_at', NOW(),
+                        'forgotten_rewritten_ids', (
+                            SELECT COALESCE(jsonb_agg(DISTINCT handled.id ORDER BY handled.id), '[]'::jsonb)
+                            FROM (
+                                SELECT value::bigint AS id
+                                FROM jsonb_array_elements_text(COALESCE(
+                                    episode.generator_metadata -> 'forgotten_rewritten_ids',
+                                    '[]'::jsonb))
+                                UNION
+                                SELECT unnest(%s::bigint[])
+                                UNION
+                                SELECT message.message_id
+                                FROM episode_messages AS link
+                                JOIN messages AS message
+                                  ON message.message_id = link.message_id
+                                 AND message.project_id = link.project_id
+                                WHERE link.episode_id = episode.episode_id
+                                  AND link.project_id = episode.project_id
+                                  AND NOT (episode.generator_metadata ? 'forgotten_rewritten_ids')
+                                  AND message.lifecycle_state = 'forgotten'
+                                  AND message.forgotten_at <= (
+                                      episode.generator_metadata ->> 'forgotten_rewritten_at'
+                                  )::timestamptz
+                            ) AS handled
+                        )
+                    ),
                     updated_at = NOW()
                 WHERE episode.episode_id = %s
                   AND episode.project_id = %s
@@ -371,6 +400,7 @@ class EpisodeWriter:
                     json.dumps([value.strip() for value in updates if value.strip()]),
                     json.dumps([value.strip() for value in unresolved if value.strip()]),
                     json.dumps(validated_embedding),
+                    [int(message_id) for message_id in forgotten_message_ids],
                     episode_id,
                     project_id,
                     expected_updated_at,

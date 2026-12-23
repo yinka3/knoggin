@@ -402,3 +402,98 @@ async def test_an_episode_built_after_the_forget_is_still_rewritten(real_postgre
     assert [row["episode_id"] for row in rows] == ["late"]
     assert rows[0]["forgotten_ids"] == [1]
 
+
+async def _episode_holding(client, episode_id, *message_ids, metadata="{}"):
+    await client.execute(
+        """INSERT INTO public.episodes
+               (episode_id, project_id, summary, source_message_count,
+                created_at, updated_at, generator_metadata)
+           VALUES (%s, 'project-1', %s, %s, now() - interval '1 hour', now(), %s::jsonb)""",
+        (episode_id, f"Ada said: {SECRET}", len(message_ids), metadata),
+    )
+    for position, message_id in enumerate(message_ids):
+        await client.execute(
+            """INSERT INTO public.episode_messages
+                   (episode_id, project_id, session_id, message_id, message_position)
+               VALUES (%s, 'project-1', 'chat-1', %s, %s)""",
+            (episode_id, message_id, position),
+        )
+
+
+async def _rewrite(client, row):
+    from core.knowledge.db.writers.episode_writer import EpisodeWriter
+
+    return await EpisodeWriter(client).forget_in_episode(
+        episode_id=row["episode_id"], user_name="ada", project_id="project-1",
+        summary="Ada noted something.", new_developments=[], updates=[], unresolved=[],
+        embedding=[0.1] * 768, forgotten_message_ids=list(row["forgotten_ids"]),
+        expected_updated_at=row["updated_at"],
+    )
+
+
+async def _forgotten_episodes(client):
+    from core.knowledge.db.readers.episode_reader import EpisodeReader
+
+    return await EpisodeReader(client).get_episodes_with_forgotten_sources(
+        user_name="ada", project_id="project-1"
+    )
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_a_message_forgotten_while_a_rewrite_waits_is_rewritten_next(
+    real_postgres_client,
+):
+    client = real_postgres_client
+    await _seed(client)
+    await _episode_holding(client, "ep", 1, 3)
+    await _forget(client, 1)
+    [read] = await _forgotten_episodes(client)
+    assert read["forgotten_ids"] == [1]
+
+    # Message 3 is forgotten while the rewrite for message 1 waits on the
+    # model, so the rewrite stored after it still holds message 3's words.
+    await _forget(client, 3)
+    assert await _rewrite(client, read) is True
+
+    [again] = await _forgotten_episodes(client)
+    assert again["episode_id"] == "ep"
+    assert again["forgotten_ids"] == [3]
+    assert await _rewrite(client, again) is True
+    assert await _forgotten_episodes(client) == []
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_an_episode_rewritten_before_the_list_keeps_what_its_time_covered(
+    real_postgres_client,
+):
+    client = real_postgres_client
+    await _seed(client)
+    await _forget(client, 1)
+    # Rewritten for message 1 by an older version, which stored only a time.
+    await _episode_holding(
+        client, "old", 1, 3,
+        metadata=json.dumps({"forgotten_rewritten_at": (
+            datetime.now(timezone.utc) + timedelta(seconds=1)
+        ).isoformat()}),
+    )
+    assert await _forgotten_episodes(client) == []
+    await _forget(client, 3)
+    # Forgotten after that time, as a later forget is.
+    await client.execute(
+        """UPDATE public.messages SET forgotten_at = clock_timestamp() + interval '1 minute'
+           WHERE message_id = 3"""
+    )
+
+    [read] = await _forgotten_episodes(client)
+    assert read["forgotten_ids"] == [3]
+    assert await _rewrite(client, read) is True
+
+    metadata = await client.fetch_one(
+        "SELECT generator_metadata FROM public.episodes WHERE episode_id = 'old'"
+    )
+    assert metadata["generator_metadata"]["forgotten_rewritten_ids"] == [1, 3]
+    assert await _forgotten_episodes(client) == []
