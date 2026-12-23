@@ -1389,9 +1389,16 @@ class LLMService:
                 }
                 return
             except ConfigurationError as exc:
+                # No API key, or a spending cap with no price for this model:
+                # retrying the step cannot fix either, so the run must end.
                 yield {
                     "event": "step_error",
-                    "data": {"kind": "configuration", "message": str(exc)},
+                    "data": {
+                        "kind": "provider",
+                        "message": str(exc),
+                        "code": "model_not_configured",
+                        "retryable": False,
+                    },
                 }
                 return
             recorded = False

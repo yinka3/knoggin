@@ -187,3 +187,20 @@ async def test_a_budget_refusal_before_a_stream_carries_the_budget_code(openrout
     assert event["data"]["code"] == "llm_budget_exhausted"
     assert event["data"]["retryable"] is False
     assert raw_client.chat.completions.create.await_count == 0
+
+
+async def test_a_model_with_no_price_under_a_cap_ends_the_stream_as_unconfigured(
+    openrouter_service,
+):
+    from common.schema.settings import LLMSpendingBudgetSettings
+
+    service, raw_client = openrouter_service
+    await service._spending_ledger.update_settings(LLMSpendingBudgetSettings(limit_usd=5.0))
+
+    [event] = [e async for e in service.stream_with_tools(system="s", user="u", tools=[])]
+
+    assert event["event"] == "step_error"
+    assert event["data"]["kind"] == "provider"
+    assert event["data"]["code"] == "model_not_configured"
+    assert event["data"]["retryable"] is False
+    assert raw_client.chat.completions.create.await_count == 0

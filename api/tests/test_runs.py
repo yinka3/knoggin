@@ -435,6 +435,7 @@ def test_run_stream_explains_budget_failures_without_provider_details():
             ("prompt_budget_exceeded", "prompt budget"),
             ("provider_context_limit", "context limit"),
             ("llm_budget_exhausted", "spending budget"),
+            ("model_not_configured", "API key"),
         ):
             async def raw():
                 yield {"event": "error", "data": {"code": code, "message": "private provider detail"}}

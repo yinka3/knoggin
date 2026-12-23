@@ -77,7 +77,7 @@ class StepCompletedEvent(_StrictStreamDict):
 class StepErrorData(_StrictStreamDict):
     message: str
     kind: Literal["provider", "formatting"]
-    code: NotRequired[Literal["llm_budget_exhausted", "prompt_budget_exceeded", "provider_context_limit"]]
+    code: NotRequired[Literal["llm_budget_exhausted", "prompt_budget_exceeded", "provider_context_limit", "model_not_configured"]]
     retryable: NotRequired[StrictBool]
     usage: NotRequired[StreamUsage]
 
@@ -191,7 +191,7 @@ class ClarificationEvent(_StrictStreamDict):
 
 class ErrorData(_StrictStreamDict):
     message: NonBlankString
-    code: NotRequired[Literal["llm_budget_exhausted", "prompt_budget_exceeded", "provider_context_limit", "workspace_conflict"]]
+    code: NotRequired[Literal["llm_budget_exhausted", "prompt_budget_exceeded", "provider_context_limit", "model_not_configured", "workspace_conflict"]]
     retryable: NotRequired[StrictBool]
 
 

@@ -152,6 +152,7 @@ async def _events(raw: AsyncIterator, run_id: str, *, runtime=None, session=None
                     "llm_budget_exhausted": "The model spending budget is exhausted.",
                     "prompt_budget_exceeded": "The configured prompt budget is too small for this request.",
                     "provider_context_limit": "The prompt and response reserve exceed this model's context limit.",
+                    "model_not_configured": "The model is not set up: check the API key, and the model's price when a spending cap is on.",
                     "workspace_conflict": "Project files changed during this run.",
                 }
                 event, public = "run_failed", {

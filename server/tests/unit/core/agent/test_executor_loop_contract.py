@@ -5,6 +5,7 @@ import pytest
 
 from common.exceptions import (
     AgentBrainConflictError,
+    ConfigurationError,
     LLMBudgetExceededError,
     LLMProviderError,
     ToolExecutionError,
@@ -1713,7 +1714,10 @@ async def test_executor_reserves_one_synthesis_attempt_after_normal_budget(
 
 @pytest.mark.no_network
 @pytest.mark.parametrize(
-    "code", ["llm_budget_exhausted", "prompt_budget_exceeded", "provider_context_limit"],
+    "code", [
+        "llm_budget_exhausted", "prompt_budget_exceeded", "provider_context_limit",
+        "model_not_configured",
+    ],
 )
 async def test_synthesis_out_of_budget_keeps_the_submitted_answer(monkeypatch, code):
     llm = ScriptedLLM(
@@ -2786,3 +2790,36 @@ async def test_events_a_tool_sends_while_running_reach_the_run_stream(monkeypatc
     assert events[1]["data"] == {
         "text": "building...", "call_id": "c1", "tool": "search_knowledge_entities",
     }
+
+
+@pytest.mark.no_network
+@pytest.mark.parametrize("raised", [True, False])
+async def test_an_unconfigured_model_ends_the_run_without_step_retries(raised):
+    # A missing API key, or a spending cap with no price for the model, cannot
+    # be fixed by trying the step again.
+    class UnconfiguredLLM(ScriptedLLM):
+        async def stream_with_tools(self, **kwargs):
+            self.calls.append(kwargs)
+            if raised:
+                raise ConfigurationError("no price for model 'a'")
+            yield {"event": "step_error", "data": {
+                "kind": "provider", "message": "no price for model 'a'",
+                "code": "model_not_configured", "retryable": False,
+            }}
+
+    llm = UnconfiguredLLM([])
+    run = make_run(limits=AgentRunLimits(max_attempts=3, max_consecutive_errors=3))
+    executor = AgentExecutor(run, llm, SimpleNamespace(document_service=None))
+
+    events = [event async for event in executor.execute()]
+
+    assert len(llm.calls) == 1
+    assert events[-1] == {
+        "event": "error",
+        "data": {
+            "message": "The agent couldn't complete this request. Please try again.",
+            "code": "model_not_configured",
+            "retryable": False,
+        },
+    }
+    assert run.sealed is True

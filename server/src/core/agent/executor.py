@@ -371,7 +371,7 @@ class AgentExecutor:
                     self._accumulate_usage(data.get("usage"))
                     if data.get("code") in {
                         "llm_budget_exhausted", "prompt_budget_exceeded",
-                        "provider_context_limit",
+                        "provider_context_limit", "model_not_configured",
                     }:
                         if is_final_synthesis and synthesis_draft is not None:
                             # Synthesis only polishes an answer already
@@ -839,7 +839,18 @@ class AgentExecutor:
                     "retryable": False,
                 },
             }
-        except (ConfigurationError, LLMError) as e:
+        except ConfigurationError as e:
+            logger.error(f"LLM API Stream is not configured: {e}")
+            yield {
+                "event": "step_error",
+                "data": {
+                    "kind": "provider",
+                    "message": "LLM model is not configured",
+                    "code": "model_not_configured",
+                    "retryable": False,
+                },
+            }
+        except LLMError as e:
             logger.error(f"LLM API Stream failed: {e}")
             yield {
                 "event": "step_error",
