@@ -359,3 +359,46 @@ async def test_a_jev_verdict_is_kept_without_message_text(real_postgres_client):
         [2], visible_project_ids=["project-1"],
     )
     assert [ref["message_id"] for ref in relationship["evidence_refs"]] == [3]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_an_episode_built_after_the_forget_is_still_rewritten(real_postgres_client):
+    from core.knowledge.db.readers.episode_reader import EpisodeReader
+
+    client = real_postgres_client
+    await _seed(client)
+    # Both hold message 1. "late" was built after the forget, as when its
+    # window ran later or the server's clock is ahead of the database's;
+    # "cleaned" was rewritten after it.
+    await client.execute(
+        """INSERT INTO public.episodes
+               (episode_id, project_id, summary, source_message_count,
+                created_at, updated_at, generator_metadata)
+           VALUES ('late', 'project-1', %s, 1, now() + interval '1 hour', now(), '{}'),
+                  ('cleaned', 'project-1', 'Ada noted a diagnosis.', 1,
+                   now() - interval '1 hour', now(), '{}')""",
+        (f"Ada said: {SECRET}",),
+    )
+    for episode_id in ("late", "cleaned"):
+        await client.execute(
+            """INSERT INTO public.episode_messages
+                   (episode_id, project_id, session_id, message_id, message_position)
+               VALUES (%s, 'project-1', 'chat-1', 1, 0)""",
+            (episode_id,),
+        )
+    await _forget(client, 1)
+    await client.execute(
+        """UPDATE public.episodes SET generator_metadata = jsonb_build_object(
+               'forgotten_rewritten_at', clock_timestamp() + interval '1 second')
+           WHERE episode_id = 'cleaned'"""
+    )
+
+    rows = await EpisodeReader(client).get_episodes_with_forgotten_sources(
+        user_name="ada", project_id="project-1"
+    )
+
+    assert [row["episode_id"] for row in rows] == ["late"]
+    assert rows[0]["forgotten_ids"] == [1]
+

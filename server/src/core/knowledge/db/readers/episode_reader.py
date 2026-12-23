@@ -407,9 +407,13 @@ class EpisodeReader:
                            AND m.session_id = em.session_id
             WHERE e.project_id = %s AND p.user_name = %s
               AND m.lifecycle_state = 'forgotten'
+              -- Compare database times only. An Episode's created_at is the
+              -- server's clock when it was built, which can come after the
+              -- forget although its window, and so its text, held the
+              -- message: never rewritten, it kept the forgotten words.
               AND m.forgotten_at > COALESCE(
                   (e.generator_metadata ->> 'forgotten_rewritten_at')::timestamptz,
-                  e.created_at)
+                  '-infinity'::timestamptz)
             GROUP BY e.episode_id
             ORDER BY e.episode_id
             """,
