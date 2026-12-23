@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -81,4 +82,39 @@ async def test_an_archived_project_keeps_its_workspaces_unchanged(real_postgres_
         await manager.add_workspace(project_id, "frontend")
     assert await manager.update_workspace(project_id, "backend", {"read_only": True}) is None
     assert await manager.remove_workspace(project_id, "backend") is None
+    assert list((await manager.get_project(project_id))["workspaces"]) == ["backend"]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.requires_pgvector
+@pytest.mark.no_network
+async def test_a_workspace_is_not_removed_past_a_document_still_being_indexed(
+    real_postgres_client, tmp_path,
+):
+    manager = ProjectManager(
+        SimpleNamespace(postgres=real_postgres_client),
+        user_name="ada",
+        filesystem_factory=ProjectFilesystemFactory(tmp_path / "projects"),
+        config_manager=SimpleNamespace(config=RootConfig()),
+    )
+    project = await manager.create_project("Repos", domain_config=make_domain_config(version=0))
+    project_id = project["id"]
+    await manager.add_workspace(project_id, "backend")
+
+    async with real_postgres_client.transaction() as cur:
+        # An index of a new file in the workspace, not yet committed.
+        await cur.execute(
+            """INSERT INTO public.project_documents (
+                   document_id, project_id, original_name, relative_path, size_bytes,
+                   content_hash
+               ) VALUES (%s, %s, 'main.py', 'backend/main.py', 1, 'hash')""",
+            (uuid4(), project_id),
+        )
+        removal = asyncio.create_task(manager.remove_workspace(project_id, "backend"))
+        await asyncio.sleep(0.5)
+        assert not removal.done()  # waits for the insert to settle
+
+    with pytest.raises(WorkspaceConflictError):
+        await removal
     assert list((await manager.get_project(project_id))["workspaces"]) == ["backend"]

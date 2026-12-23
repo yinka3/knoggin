@@ -1008,37 +1008,42 @@ class ProjectManager:
     async def _remove_workspace_locked(
         self, project_id: str, name: str
     ) -> dict[str, WorkspaceSettings] | None:
-        # One statement checks for documents and removes the workspace, so a
-        # file indexed in between cannot slip past a separate check.
-        has_documents = """EXISTS (
-                   SELECT 1 FROM public.project_documents
-                   WHERE project_id = %(project_id)s AND status <> 'deleted'
-                     AND starts_with(relative_path, %(name)s || '/')
-               )"""
         params = {"user_name": self.user_name, "project_id": project_id, "name": name}
-        row = await self.pg.fetch_one(
-            f"""UPDATE public.projects
-               SET workspaces = workspaces - %(name)s, updated_at = now()
-               WHERE user_name = %(user_name)s AND project_id = %(project_id)s
-                 AND status = 'active'
-                 AND workspaces ? %(name)s
-                 AND NOT {has_documents}
-               RETURNING workspaces""",
-            params,
-        )
-        if row is not None:
-            return parse_workspaces(row["workspaces"])
-        row = await self.pg.fetch_one(
-            f"""SELECT {has_documents} AS has_documents
-               FROM public.projects
-               WHERE user_name = %(user_name)s AND project_id = %(project_id)s
-                 AND status = 'active'
-                 AND workspaces ? %(name)s""",
-            params,
-        )
-        if row is not None and row["has_documents"]:
-            raise WorkspaceConflictError(f"Workspace '{name}' still has documents")
-        return None
+        async with self.pg.transaction() as cur:
+            # Locking the project row first waits out any document insert
+            # still in progress (its foreign key check holds a share lock on
+            # the row) and holds new ones until this commits, so the check
+            # below sees every document. A check in the same statement as the
+            # update would not: it misses an insert not yet committed.
+            await cur.execute(
+                """SELECT workspaces ? %(name)s AS present FROM public.projects
+                   WHERE user_name = %(user_name)s AND project_id = %(project_id)s
+                     AND status = 'active'
+                   FOR UPDATE""",
+                params,
+            )
+            project = await cur.fetchone()
+            if project is None or not project["present"]:
+                return None
+            await cur.execute(
+                """SELECT EXISTS (
+                       SELECT 1 FROM public.project_documents
+                       WHERE project_id = %(project_id)s AND status <> 'deleted'
+                         AND starts_with(relative_path, %(name)s || '/')
+                   ) AS has_documents""",
+                params,
+            )
+            if (await cur.fetchone())["has_documents"]:
+                raise WorkspaceConflictError(f"Workspace '{name}' still has documents")
+            await cur.execute(
+                """UPDATE public.projects
+                   SET workspaces = workspaces - %(name)s, updated_at = now()
+                   WHERE user_name = %(user_name)s AND project_id = %(project_id)s
+                   RETURNING workspaces""",
+                params,
+            )
+            row = await cur.fetchone()
+        return parse_workspaces(row["workspaces"])
 
     async def _mutate_project(self, operation, *args, **kwargs):
         """Keep admission excluded until an already-started mutation settles."""
