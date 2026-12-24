@@ -141,6 +141,7 @@ async def _main(args: argparse.Namespace) -> int:
             recorded, model=args.model, tools=args.tools,
             count_tokens=service.count_tokens,
             live_llm=service if args.model == "live" else None,
+            agent_model=args.agent_model,
         )
         if args.grade:
             report["grade"] = await _grade(service, recorded, report)
@@ -163,6 +164,7 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--model", choices=("recorded", "live"), default="recorded")
     parser.add_argument("--tools", choices=("strict", "lenient"), default="strict")
+    parser.add_argument("--agent-model", help="replay with this model instead of the run's")
     parser.add_argument("--grade", action="store_true",
                         help="score both answers with the merge model")
     parser.add_argument("--out", type=Path, help="also write the report here")

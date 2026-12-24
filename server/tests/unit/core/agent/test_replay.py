@@ -105,7 +105,12 @@ async def test_replaying_a_run_on_the_same_code_builds_the_same_prompts(monkeypa
         assert step["original_prompt_tokens"] > 0
         assert step["delta"] == 0, step
         assert step["replay_calls"] == step["original_calls"]
-    assert [step["phase"] for step in report["steps"]] == ["PLAN", "EXECUTE", "SYNTHESIZE"]
+    assert [step["original_phase"] for step in report["steps"]] == [
+        "PLAN", "EXECUTE", "SYNTHESIZE",
+    ]
+    assert all(
+        step["replay_tool_count"] == step["original_tool_count"] for step in report["steps"]
+    )
 
 
 async def test_a_prompt_change_shows_as_a_per_step_token_delta(monkeypatch):
@@ -168,6 +173,13 @@ async def test_lenient_replay_tells_the_agent_and_goes_on(monkeypatch):
     assert report["replay"]["recorded_results_served"] == 1
     assert report["replay"]["status"] == "answered"
     assert report["replay"]["final_content"] == "Done."
+    # The agent is told plainly that the call was not recorded.
+    assert "Replay: no recorded result for search_knowledge_messages" in live.calls[1]["user"]
+    # Every replayed step's calls reach the report, the last one included.
+    assert [step["replay_calls"] for step in report["steps"]] == [
+        ["search_knowledge_messages"], ["search_knowledge_messages"],
+        ["submit_answer"], ["submit_answer"],
+    ]
 
 
 async def test_recorded_replay_stops_when_it_needs_a_step_the_run_never_took(monkeypatch):

@@ -147,10 +147,10 @@ class _RecordedTools:
             if self._mode == "strict" and self.divergence is None:
                 self.divergence = {"reason": reason, "tool": name, "args": args}
             raise ToolExecutionError(
-                f"Replay: no recorded result for {name} with these arguments."
+                name, f"Replay: no recorded result for {name} with these arguments."
             )
         if "error" in recorded:
-            raise ToolExecutionError(recorded["error"])
+            raise ToolExecutionError(name, str(recorded["error"]))
         self.served += 1
         return result
 
@@ -193,11 +193,19 @@ class ReplayLLM:
             "reasoning": kwargs.get("reasoning"),
         })
         output = {"text": "", "calls": [], "error": None, "usage": None}
+        # Registered now and filled as events arrive: the executor stops
+        # reading at step_completed without closing the stream, so nothing
+        # after the last yield can be relied on to run before the report.
+        self.outputs.append(output)
         if self._mode == "live":
-            async for event in self._live.stream_with_tools(**kwargs):
-                _note_output(output, event)
-                yield event
-            self.outputs.append(output)
+            try:
+                async for event in self._live.stream_with_tools(**kwargs):
+                    _note_output(output, event)
+                    yield event
+            except Exception as exc:
+                # The executor reports this only as "provider unavailable".
+                output["error"] = {"exception": f"{type(exc).__name__}: {exc}"}
+                raise
             return
         index = len(self.prompts) - 1
         recorded = self._steps[index].output if index < len(self._steps) else None
@@ -211,7 +219,6 @@ class ReplayLLM:
                 "code": "model_not_configured", "retryable": False,
             }}
             _note_output(output, event)
-            self.outputs.append(output)
             yield event
             return
         if recorded.get("text"):
@@ -227,7 +234,6 @@ class ReplayLLM:
                      "data": {"usage": recorded.get("usage") or dict(_ZERO_USAGE)}}
         _note_output(output, event)
         output.update(text=recorded.get("text") or "", calls=recorded.get("calls") or [])
-        self.outputs.append(output)
         yield event
 
     async def generate_text(self, **kwargs: Any) -> str:
@@ -334,8 +340,12 @@ async def replay(
     tools: ToolMode = "strict",
     count_tokens: Callable[[str], int],
     live_llm: Any = None,
+    agent_model: str | None = None,
 ) -> dict[str, Any]:
-    """Run the captured run again with the current code and compare."""
+    """Run the captured run again with the current code and compare.
+
+    ``agent_model`` replaces the model the run used, to compare models.
+    """
 
     from core.agent.executor import AgentExecutor
 
@@ -344,6 +354,8 @@ async def replay(
     llm = ReplayLLM(recorded, mode=model, count_tokens=count_tokens, live=live_llm)
     served = _RecordedTools(recorded, tools)
     run = build_run(recorded)
+    if agent_model:
+        run.model = agent_model
     executor = AgentExecutor(
         run, llm, SimpleNamespace(document_service=None, postgres=None),
         take_steer=None,
@@ -396,21 +408,25 @@ async def replay(
         finally:
             await stream.aclose()
 
-    return _report(recorded, steps, llm, served, run, terminal, divergence,
-                   model=model, tools=tools)
+    report = _report(recorded, steps, llm, served, run, terminal, divergence,
+                     model=model, tools=tools)
+    report["agent_model"] = {"original": recorded.inputs.get("model"), "replay": run.model}
+    return report
 
 
 def _report(recorded, steps, llm, served, run, terminal, divergence, *, model, tools):
     original_steps = [
         {
             "phase": step.step.get("phase"),
+            "tool_count": len(step.step.get("tools") or []),
             "prompt_tokens": (step.output or {}).get("prompt_tokens"),
             "calls": [call.get("name") for call in (step.output or {}).get("calls") or []],
         }
         for step in steps
     ]
     replay_steps = [
-        {**prompt, "calls": [call.get("name") for call in output.get("calls") or []]}
+        {**prompt, "calls": [call.get("name") for call in output.get("calls") or []],
+         "error": output.get("error"), "text": (output.get("text") or "")[:300]}
         for prompt, output in zip(llm.prompts, llm.outputs + [{}] * len(llm.prompts))
     ]
     comparison = []
@@ -423,7 +439,11 @@ def _report(recorded, steps, llm, served, run, terminal, divergence, *, model, t
         after_tokens = after["system"] + after["user"] if after else None
         comparison.append({
             "step": index + 1,
-            "phase": (before or {}).get("phase"),
+            # The replay's own phase is not observable from the model calls;
+            # a replay that answers differently may be in another phase.
+            "original_phase": (before or {}).get("phase"),
+            "original_tool_count": (before or {}).get("tool_count"),
+            "replay_tool_count": (after or {}).get("tool_count"),
             "original_prompt_tokens": before_tokens,
             "replay_prompt_tokens": after_tokens,
             "delta": (
@@ -432,6 +452,8 @@ def _report(recorded, steps, llm, served, run, terminal, divergence, *, model, t
             ),
             "original_calls": (before or {}).get("calls"),
             "replay_calls": (after or {}).get("calls"),
+            "replay_error": (after or {}).get("error"),
+            "replay_text": (after or {}).get("text") or None,
         })
     outcome = recorded.outcome or {}
     status = (
