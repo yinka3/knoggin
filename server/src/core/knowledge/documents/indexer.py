@@ -27,6 +27,7 @@ from core.knowledge.documents.constants import (
 )
 from core.knowledge.documents.extraction import (
     DocumentChunk,
+    code_chunking_fingerprints,
     embedding_text,
     extract_and_split_docling_document,
     extract_and_split_document,
@@ -656,6 +657,7 @@ class DocumentIndexer:
             standard_pdf_fingerprint=fingerprints[".pdf"],
             ocr_pdf_fingerprint=fingerprints[".pdf:ocr"],
             notebook_fingerprint=fingerprints[".ipynb"],
+            code_fingerprints=code_chunking_fingerprints(),
         )
         self._last_recovery_requeued = await self._writer.requeue_interrupted_indexes(
             updated_at=get_now_iso()

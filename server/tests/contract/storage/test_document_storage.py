@@ -8,6 +8,7 @@ from core.knowledge.db.readers.document_reader import DocumentReader
 from core.knowledge.db.writers.document_writer import DocumentWriter
 from core.knowledge.documents.extraction import (
     DocumentParseSnapshot,
+    code_chunking_fingerprints,
     locator_repair_fingerprints,
 )
 
@@ -81,6 +82,60 @@ async def _insert_snapshot(
         (snapshot_id, document_id),
     )
     return snapshot_id
+
+
+async def _insert_code_document(client, *, extension: str, fingerprint: str) -> str:
+    document_id = str(uuid.uuid4())
+    await _insert_document(client, document_id=document_id, status="indexed")
+    await client.execute(
+        "UPDATE public.project_documents SET extension = %s, relative_path = %s WHERE document_id = %s",
+        (extension, f"{document_id}{extension}", document_id),
+    )
+    await _insert_snapshot(
+        client,
+        document_id=document_id,
+        content_hash="a" * 64,
+        parser_fingerprint=fingerprint,
+    )
+    return document_id
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.requires_pgvector
+@pytest.mark.no_network
+async def test_code_files_chunked_by_an_older_revision_are_queued_once(real_postgres_client):
+    fingerprints = locator_repair_fingerprints()
+    code = code_chunking_fingerprints()
+    old_ts = await _insert_code_document(
+        real_postgres_client, extension=".ts", fingerprint="b" * 64
+    )
+    current_rs = await _insert_code_document(
+        real_postgres_client, extension=".rs", fingerprint=code[".rs"]
+    )
+    # Go's chunking did not change, so its fingerprint is not compared.
+    go = await _insert_code_document(
+        real_postgres_client, extension=".go", fingerprint="b" * 64
+    )
+    writer = DocumentWriter(real_postgres_client, "project-1")
+
+    async def queue() -> int:
+        return await writer.queue_legacy_locator_reindex(
+            standard_pdf_fingerprint=fingerprints[".pdf"],
+            ocr_pdf_fingerprint=fingerprints[".pdf:ocr"],
+            notebook_fingerprint=fingerprints[".ipynb"],
+            code_fingerprints=code,
+        )
+
+    assert await queue() == 1
+    rows = await real_postgres_client.fetch_all(
+        "SELECT document_id, status FROM public.project_documents WHERE document_id = ANY(%s)",
+        ([old_ts, current_rs, go],),
+    )
+    assert {str(row["document_id"]): row["status"] for row in rows} == {
+        old_ts: "queued", current_rs: "indexed", go: "indexed",
+    }
+    assert await queue() == 0
 
 
 @pytest.mark.storage

@@ -1,0 +1,373 @@
+{
+  "_about": "Queries for run_code_fixture_benchmark.py. Each query's expected text must appear in the chunk that should rank first. An edit inserts 30 comment lines before insert_before and renames one nearby method, then checks the passage is found again.",
+  "fixtures": {
+    "DocumentIndexCoordinator.ts": {
+      "queries": [
+        {
+          "kind": "exact symbol",
+          "query": "recoverPendingIndexes",
+          "expected": "recoverPendingIndexes("
+        },
+        {
+          "kind": "retry behaviour",
+          "query": "Which method retries a failed extraction?",
+          "expected": "retryFailedExtraction("
+        },
+        {
+          "kind": "chunk boundary",
+          "query": "Where are chunk boundaries validated?",
+          "expected": "validateChunkBoundaries("
+        }
+      ]
+    },
+    "DocumentIndexerRealistic.ts": {
+      "queries": [
+        {
+          "kind": "recovery",
+          "query": "How does the indexer recover documents left in the indexing state after a restart?",
+          "expected": "async recoverPendingIndexes()"
+        },
+        {
+          "kind": "embedding batch",
+          "query": "What happens when the embedding service returns fewer vectors than the batch it was given?",
+          "expected": "incomplete batch"
+        },
+        {
+          "kind": "stale claim",
+          "query": "What does indexing do when the file changed after the document was claimed?",
+          "expected": "private async reconcileStaleClaim("
+        }
+      ],
+      "edit": {
+        "query": 0,
+        "insert_before": "async recoverPendingIndexes()",
+        "rename": [
+          "drainPendingIndexes",
+          "drainQueuedIndexes"
+        ]
+      }
+    },
+    "DocumentIndexCoordinator.js": {
+      "queries": [
+        {
+          "kind": "exact symbol",
+          "query": "recoverPendingIndexes",
+          "expected": "recoverPendingIndexes("
+        },
+        {
+          "kind": "retry behaviour",
+          "query": "Which method retries a failed extraction?",
+          "expected": "retryFailedExtraction("
+        },
+        {
+          "kind": "chunk boundary",
+          "query": "Where are chunk boundaries validated?",
+          "expected": "validateChunkBoundaries("
+        }
+      ]
+    },
+    "DocumentIndexerRealistic.js": {
+      "queries": [
+        {
+          "kind": "recovery",
+          "query": "How does the indexer recover documents left in the indexing state after a restart?",
+          "expected": "async recoverPendingIndexes()"
+        },
+        {
+          "kind": "embedding batch",
+          "query": "What happens when the embedding service returns fewer vectors than the batch it was given?",
+          "expected": "incomplete batch"
+        },
+        {
+          "kind": "stale claim",
+          "query": "What does indexing do when the file changed after the document was claimed?",
+          "expected": "async reconcileStaleClaim(claimed)"
+        }
+      ],
+      "edit": {
+        "query": 0,
+        "insert_before": "async recoverPendingIndexes()",
+        "rename": [
+          "drainPendingIndexes",
+          "drainQueuedIndexes"
+        ]
+      }
+    },
+    "DocumentIndexCoordinator.java": {
+      "queries": [
+        {
+          "kind": "exact symbol",
+          "query": "recoverPendingIndexes",
+          "expected": "recoverPendingIndexes("
+        },
+        {
+          "kind": "retry behaviour",
+          "query": "Which method retries a failed extraction?",
+          "expected": "retryFailedExtraction("
+        },
+        {
+          "kind": "chunk boundary",
+          "query": "Where are chunk boundaries validated?",
+          "expected": "validateChunkBoundaries("
+        }
+      ]
+    },
+    "DocumentIndexerRealistic.java": {
+      "queries": [
+        {
+          "kind": "recovery",
+          "query": "How does the indexer recover documents left in the indexing state after a restart?",
+          "expected": "public int recoverPendingIndexes()"
+        },
+        {
+          "kind": "embedding batch",
+          "query": "What happens when the embedding service returns fewer vectors than the batch it was given?",
+          "expected": "incomplete batch"
+        },
+        {
+          "kind": "stale claim",
+          "query": "What does indexing do when the file changed after the document was claimed?",
+          "expected": "private Document reconcileStaleClaim("
+        }
+      ],
+      "edit": {
+        "query": 0,
+        "insert_before": "public int recoverPendingIndexes()",
+        "rename": [
+          "drainPendingIndexes",
+          "drainQueuedIndexes"
+        ]
+      }
+    },
+    "DocumentIndexCoordinator.cs": {
+      "queries": [
+        {
+          "kind": "exact symbol",
+          "query": "recoverPendingIndexes",
+          "expected": "recoverPendingIndexes("
+        },
+        {
+          "kind": "retry behaviour",
+          "query": "Which method retries a failed extraction?",
+          "expected": "retryFailedExtraction("
+        },
+        {
+          "kind": "chunk boundary",
+          "query": "Where are chunk boundaries validated?",
+          "expected": "validateChunkBoundaries("
+        }
+      ]
+    },
+    "DocumentIndexerRealistic.cs": {
+      "queries": [
+        {
+          "kind": "recovery",
+          "query": "How does the indexer recover documents left in the indexing state after a restart?",
+          "expected": "RecoverPendingIndexesAsync() {"
+        },
+        {
+          "kind": "embedding batch",
+          "query": "What happens when the embedding service returns fewer vectors than the batch it was given?",
+          "expected": "incomplete batch"
+        },
+        {
+          "kind": "stale claim",
+          "query": "What does indexing do when the file changed after the document was claimed?",
+          "expected": "ReconcileStaleClaimAsync(Document claimed) {"
+        }
+      ],
+      "edit": {
+        "query": 0,
+        "insert_before": "RecoverPendingIndexesAsync() {",
+        "rename": [
+          "DrainPendingIndexesAsync",
+          "DrainQueuedIndexesAsync"
+        ]
+      }
+    },
+    "DocumentIndexCoordinator.cpp": {
+      "queries": [
+        {
+          "kind": "exact symbol",
+          "query": "recoverPendingIndexes",
+          "expected": "recoverPendingIndexes("
+        },
+        {
+          "kind": "retry behaviour",
+          "query": "Which method retries a failed extraction?",
+          "expected": "retryFailedExtraction("
+        },
+        {
+          "kind": "chunk boundary",
+          "query": "Where are chunk boundaries validated?",
+          "expected": "validateChunkBoundaries("
+        }
+      ]
+    },
+    "DocumentIndexerRealistic.cpp": {
+      "queries": [
+        {
+          "kind": "recovery",
+          "query": "How does the indexer recover documents left in the indexing state after a restart?",
+          "expected": "std::size_t recoverPendingIndexes()"
+        },
+        {
+          "kind": "embedding batch",
+          "query": "What happens when the embedding service returns fewer vectors than the batch it was given?",
+          "expected": "incomplete batch"
+        },
+        {
+          "kind": "stale claim",
+          "query": "What does indexing do when the file changed after the document was claimed?",
+          "expected": "Document reconcileStaleClaim("
+        }
+      ],
+      "edit": {
+        "query": 0,
+        "insert_before": "std::size_t recoverPendingIndexes()",
+        "rename": [
+          "drainPendingIndexes",
+          "drainQueuedIndexes"
+        ]
+      }
+    },
+    "DocumentIndexCoordinator.go": {
+      "queries": [
+        {
+          "kind": "exact symbol",
+          "query": "recoverPendingIndexes",
+          "expected": "recoverPendingIndexes("
+        },
+        {
+          "kind": "retry behaviour",
+          "query": "Which method retries a failed extraction?",
+          "expected": "retryFailedExtraction("
+        },
+        {
+          "kind": "chunk boundary",
+          "query": "Where are chunk boundaries validated?",
+          "expected": "validateChunkBoundaries("
+        }
+      ]
+    },
+    "DocumentIndexerRealistic.go": {
+      "queries": [
+        {
+          "kind": "recovery",
+          "query": "How does the indexer recover documents left in the indexing state after a restart?",
+          "expected": "recoverPendingIndexes() (int, error)"
+        },
+        {
+          "kind": "embedding batch",
+          "query": "What happens when the embedding service returns fewer vectors than the batch it was given?",
+          "expected": "incomplete batch"
+        },
+        {
+          "kind": "stale claim",
+          "query": "What does indexing do when the file changed after the document was claimed?",
+          "expected": ") reconcileStaleClaim(claimed Document)"
+        }
+      ],
+      "edit": {
+        "query": 0,
+        "insert_before": "recoverPendingIndexes() (int, error)",
+        "rename": [
+          "drainPendingIndexes",
+          "drainQueuedIndexes"
+        ]
+      }
+    },
+    "DocumentIndexCoordinator.rs": {
+      "queries": [
+        {
+          "kind": "exact symbol",
+          "query": "recoverPendingIndexes",
+          "expected": "recoverPendingIndexes("
+        },
+        {
+          "kind": "retry behaviour",
+          "query": "Which method retries a failed extraction?",
+          "expected": "retryFailedExtraction("
+        },
+        {
+          "kind": "chunk boundary",
+          "query": "Where are chunk boundaries validated?",
+          "expected": "validateChunkBoundaries("
+        }
+      ]
+    },
+    "DocumentIndexerRealistic.rs": {
+      "queries": [
+        {
+          "kind": "recovery",
+          "query": "How does the indexer recover documents left in the indexing state after a restart?",
+          "expected": "pub fn recover_pending_indexes"
+        },
+        {
+          "kind": "embedding batch",
+          "query": "What happens when the embedding service returns fewer vectors than the batch it was given?",
+          "expected": "incomplete batch"
+        },
+        {
+          "kind": "stale claim",
+          "query": "What does indexing do when the file changed after the document was claimed?",
+          "expected": "fn reconcile_stale_claim("
+        }
+      ],
+      "edit": {
+        "query": 0,
+        "insert_before": "pub fn recover_pending_indexes",
+        "rename": [
+          "drain_pending_indexes",
+          "drain_queued_indexes"
+        ]
+      }
+    },
+    "DocumentIndexCoordinator.zig": {
+      "queries": [
+        {
+          "kind": "exact symbol",
+          "query": "recoverPendingIndexes",
+          "expected": "recoverPendingIndexes("
+        },
+        {
+          "kind": "retry behaviour",
+          "query": "Which method retries a failed extraction?",
+          "expected": "retryFailedExtraction("
+        },
+        {
+          "kind": "chunk boundary",
+          "query": "Where are chunk boundaries validated?",
+          "expected": "validateChunkBoundaries("
+        }
+      ]
+    },
+    "DocumentIndexerRealistic.zig": {
+      "queries": [
+        {
+          "kind": "recovery",
+          "query": "How does the indexer recover documents left in the indexing state after a restart?",
+          "expected": "pub fn recoverPendingIndexes"
+        },
+        {
+          "kind": "embedding batch",
+          "query": "What happens when the embedding service returns fewer vectors than the batch it was given?",
+          "expected": "error.IncompleteEmbeddingBatch"
+        },
+        {
+          "kind": "stale claim",
+          "query": "What does indexing do when the file changed after the document was claimed?",
+          "expected": "fn reconcileStaleClaim("
+        }
+      ],
+      "edit": {
+        "query": 0,
+        "insert_before": "pub fn recoverPendingIndexes",
+        "rename": [
+          "drainPendingIndexes",
+          "drainQueuedIndexes"
+        ]
+      }
+    }
+  }
+}

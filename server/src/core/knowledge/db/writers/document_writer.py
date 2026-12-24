@@ -26,8 +26,13 @@ class DocumentWriter:
         standard_pdf_fingerprint: str,
         ocr_pdf_fingerprint: str,
         notebook_fingerprint: str,
+        code_fingerprints: Optional[Dict[str, str]] = None,
     ) -> int:
-        """Queue old indexed snapshots while preserving them until replacement."""
+        """Queue old indexed snapshots while preserving them until replacement.
+
+        ``code_fingerprints`` maps a code extension to the parser identity of
+        its current chunking; an indexed file with another identity is queued.
+        """
         async with self._client.transaction() as cur:
             await cur.execute(
                 """
@@ -45,7 +50,9 @@ class DocumentWriter:
                             WHEN 'ocr' THEN %s
                             ELSE %s
                         END)
-                    OR (document.extension = '.ipynb' AND snapshot.parser_fingerprint <> %s))
+                    OR (document.extension = '.ipynb' AND snapshot.parser_fingerprint <> %s)
+                    OR snapshot.parser_fingerprint <> COALESCE(
+                        %s::jsonb ->> document.extension, snapshot.parser_fingerprint))
                 RETURNING document.document_id
                 """,
                 (
@@ -53,6 +60,7 @@ class DocumentWriter:
                     ocr_pdf_fingerprint,
                     standard_pdf_fingerprint,
                     notebook_fingerprint,
+                    json.dumps(code_fingerprints or {}),
                 ),
             )
             return len(await cur.fetchall())

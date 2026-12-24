@@ -357,6 +357,37 @@ def locator_repair_fingerprints() -> dict[str, str]:
         ),
     }
 
+
+# Bumped when code chunking changes, so files indexed before it are reindexed.
+# Revision 2 splits classes, impls and namespaces at their methods.
+_CODE_CHUNKING_REVISION = 2
+
+
+def _method_chunked_extensions() -> set[str]:
+    return {
+        extension
+        for extension, language in _CODE_LANGUAGES.items()
+        if language in _MEMBER_RULES and extension in _TREE_SITTER_LANGUAGES
+    }
+
+
+def code_chunking_fingerprints() -> dict[str, str]:
+    """Parser identities of code files whose chunks follow the current revision."""
+    return {
+        extension: _fingerprint(_exact_text_configuration(extension))
+        for extension in sorted(_method_chunked_extensions())
+    }
+
+
+def _exact_text_configuration(extension: str) -> Dict[str, Any]:
+    extension = extension.lower()
+    configuration: Dict[str, Any] = {"format": extension, "mode": "exact_text"}
+    if extension == ".ipynb":
+        configuration["knoggin_projection_revision"] = 2
+    elif extension in _method_chunked_extensions():
+        configuration["knoggin_chunking_revision"] = _CODE_CHUNKING_REVISION
+    return configuration
+
 def _dockerfile_language() -> Optional[Language]:
     """Load the Dockerfile grammar while isolating its legacy handle warning."""
     language_factory = getattr(tree_sitter_dockerfile, "language", None)
@@ -457,6 +488,49 @@ _TREE_SITTER_WRAPPER_TYPES = {
     "ambient_declaration",
     "decorated_definition",
     "export_statement",
+}
+# Class-like declarations whose methods get their own chunks, as Python's do:
+# a whole class cut every few thousand characters splits methods at random
+# lines and leaves them without names. Per language: the containers walked,
+# the members that become boundaries, the other declarations that become
+# boundaries when nested, and scopes (namespaces, modules) walked through.
+_MEMBER_RULES = {
+    "typescript": (
+        {"class_declaration", "abstract_class_declaration"},
+        {"method_definition"},
+        set(),
+        set(),
+    ),
+    "javascript": ({"class_declaration"}, {"method_definition"}, set(), set()),
+    "java": (
+        {"class_declaration", "enum_declaration", "record_declaration"},
+        {"method_declaration", "constructor_declaration"},
+        {"interface_declaration", "annotation_type_declaration"},
+        set(),
+    ),
+    "c_sharp": (
+        {"class_declaration", "struct_declaration", "record_declaration"},
+        {"method_declaration", "constructor_declaration"},
+        {"interface_declaration", "enum_declaration"},
+        {"namespace_declaration"},
+    ),
+    "cpp": (
+        {"class_specifier", "struct_specifier"},
+        {"function_definition"},
+        {"enum_specifier"},
+        {"namespace_definition"},
+    ),
+    "rust": ({"impl_item", "trait_item"}, {"function_item"}, set(), {"mod_item"}),
+}
+# Lines just above a member that belong to it: its doc comment, decorators
+# and attributes.
+_MAX_LEAD_COMMENT_LINES = 20
+_MEMBER_LEAD_TYPES = {
+    "attribute_item",
+    "block_comment",
+    "comment",
+    "decorator",
+    "line_comment",
 }
 
 
@@ -954,9 +1028,7 @@ def _extract_docling_snapshot(
 
 
 def _exact_text_snapshot(text: str, extension: str) -> DocumentParseSnapshot:
-    configuration = {"format": extension.lower(), "mode": "exact_text"}
-    if extension.lower() == ".ipynb":
-        configuration["knoggin_projection_revision"] = 2
+    configuration = _exact_text_configuration(extension)
     return DocumentParseSnapshot(
         text=text,
         structure=configuration,
@@ -1763,6 +1835,11 @@ def _split_code_with_tree_sitter(
         if language == "python":
             boundaries.extend(_python_method_boundaries(text))
             boundaries.sort(key=lambda boundary: boundary[0])
+        elif language in _MEMBER_RULES:
+            boundaries.extend(
+                _member_boundaries(tree.root_node, source, language, symbol_types)
+            )
+            boundaries.sort(key=lambda boundary: boundary[0])
     if not boundaries:
         return None
     return _split_code_sections(text, language, boundaries)
@@ -1793,6 +1870,135 @@ def _python_method_boundaries(
                 (start_line - 1, f"{declaration.name}.{member.name}")
             )
     return boundaries
+
+
+def _member_boundaries(
+    root_node, source: bytes, language: str, symbol_types
+) -> List[tuple[int, str]]:
+    """Methods of classes (and Rust impls) with qualified names, and the
+    declarations inside namespaces and modules."""
+    containers, members, nested, scopes = _MEMBER_RULES[language]
+    boundaries: List[tuple[int, str]] = []
+
+    def body(node):
+        found = node.child_by_field_name("body")
+        if found is not None:
+            return found
+        return next(
+            (
+                child for child in node.named_children
+                if child.type.endswith(("_body", "declaration_list"))
+            ),
+            None,
+        )
+
+    def visit_container(node, name: str) -> None:
+        block = body(node)
+        if block is None:
+            return
+        for child in block.named_children:
+            inner = _unwrap_member(child)
+            if inner.type in members:
+                member = _member_name(inner, source, language)
+                if member:
+                    boundaries.append((_lead_row(child), f"{name}.{member}"))
+            elif inner.type in containers or inner.type in nested:
+                child_name = _container_name(inner, source, language)
+                if not child_name:
+                    continue
+                qualified = f"{name}.{child_name}"
+                boundaries.append((_lead_row(child), qualified))
+                if inner.type in containers:
+                    visit_container(inner, qualified)
+
+    def visit_scope(nodes, top_level: bool) -> None:
+        for node in nodes:
+            inner = _unwrap_tree_sitter_node(
+                node, containers | nested | scopes | symbol_types
+            )
+            if inner is None:
+                continue
+            if inner.type in scopes:
+                block = body(inner)
+                if block is not None:
+                    visit_scope(block.named_children, top_level=False)
+                continue
+            if inner.type in containers:
+                name = _container_name(inner, source, language)
+            elif language == "cpp" and inner.type == "function_definition":
+                name = _member_name(inner, source, language)
+            else:
+                name = _tree_sitter_symbol_name(inner, source, language)
+            if not name:
+                continue
+            # Top-level declarations are boundaries already, except those the
+            # top-level pass cannot name (a Rust impl has no name field).
+            if not top_level or _tree_sitter_symbol_name(inner, source, language) is None:
+                boundaries.append((_lead_row(node), name))
+            if inner.type in containers:
+                visit_container(inner, name)
+
+    visit_scope(root_node.named_children, top_level=True)
+    return boundaries
+
+
+def _unwrap_member(node):
+    """A member inside a wrapper, such as a C++ template declaration."""
+    if node.type == "template_declaration":
+        return next(
+            (
+                child for child in node.named_children
+                if child.type not in {"template_parameter_list"}
+            ),
+            node,
+        )
+    return node
+
+
+def _lead_row(node) -> int:
+    """The first line of a member, with its doc comment, decorators and
+    attributes when they sit directly above it.
+
+    A comment block longer than a doc comment (over _MAX_LEAD_COMMENT_LINES)
+    is left where it is: it would bury the member under unrelated text.
+    """
+    start = node.start_point.row
+    without_comments = start
+    previous = node.prev_named_sibling
+    while previous is not None and previous.type in _MEMBER_LEAD_TYPES:
+        # A line comment can end at column 0 of the next line (its newline).
+        end = previous.end_point.row - (previous.end_point.column == 0)
+        if not start - 1 <= end < start:
+            break
+        start = previous.start_point.row
+        if "comment" not in previous.type and without_comments == end + 1:
+            without_comments = start
+        previous = previous.prev_named_sibling
+    if node.start_point.row - start > _MAX_LEAD_COMMENT_LINES:
+        return without_comments
+    return start
+
+
+def _container_name(node, source: bytes, language: str) -> Optional[str]:
+    if language == "rust" and node.type == "impl_item":
+        target = node.child_by_field_name("type")
+        if target is None:
+            return None
+        return _tree_sitter_node_text(target, source).split("<", 1)[0].strip()
+    return _tree_sitter_symbol_name(node, source, language)
+
+
+def _member_name(node, source: bytes, language: str) -> Optional[str]:
+    if language == "cpp":
+        declarator = node.child_by_field_name("declarator")
+        while declarator is not None and declarator.type != "function_declarator":
+            declarator = declarator.child_by_field_name("declarator")
+        if declarator is None:
+            return None
+        name = declarator.child_by_field_name("declarator")
+        return _tree_sitter_node_text(name, source) if name is not None else None
+    name = node.child_by_field_name("name")
+    return _tree_sitter_node_text(name, source) if name is not None else None
 
 
 def _zig_boundaries(root_node, source: bytes) -> List[tuple[int, str]]:

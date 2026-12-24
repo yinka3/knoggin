@@ -96,6 +96,9 @@ data/
 # Local Nia Brooks benchmark bundle (corpus, evaluation suite, and reports)
 /benchmark_nia_brooks/
 
+# Generated code-retrieval benchmark reports
+/doc_testing/reports/
+
 # Local engineering notes and generated document-parser evidence
 /CODE_REVIEW_GUIDE.md
 /KNOGGIN_*_PLAN.md

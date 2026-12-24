@@ -5,6 +5,7 @@ import os
 import numpy as np
 import pytest
 
+from common.model_cache import PINNED_REVISIONS
 from core.knowledge.embedding_service import EmbeddingService
 
 
@@ -31,7 +32,8 @@ async def load_local_embedding_service():
 
     def download_local(model_name: str, revision_env: str) -> str:
         kwargs = {"local_files_only": True}
-        revision = os.environ.get(revision_env)
+        # The pinned revision is what prefetch_models.py downloads.
+        revision = os.environ.get(revision_env) or PINNED_REVISIONS.get(model_name)
         if revision:
             kwargs["revision"] = revision
         return huggingface_hub.snapshot_download(model_name, **kwargs)

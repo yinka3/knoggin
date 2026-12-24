@@ -531,7 +531,9 @@ class MemoryCursor:
                 ocr_pdf_fingerprint,
                 standard_pdf_fingerprint,
                 notebook_fingerprint,
+                code_fingerprints,
             ) = params
+            code_fingerprints = json.loads(code_fingerprints)
             updated = []
             for row in self.postgres.rows:
                 snapshot = self.postgres.parse_snapshots.get(row.get("current_snapshot_id"))
@@ -548,6 +550,9 @@ class MemoryCursor:
                     and (
                         (row["extension"] == ".pdf" and snapshot["parser_fingerprint"] != pdf_fingerprint)
                         or (row["extension"] == ".ipynb" and snapshot["parser_fingerprint"] != notebook_fingerprint)
+                        or snapshot["parser_fingerprint"] != code_fingerprints.get(
+                            row["extension"], snapshot["parser_fingerprint"]
+                        )
                     )
                 ):
                     row.update(status="queued", index_attempt_count=0, next_index_retry_at=None, last_index_failure_kind=None, error_message=None)
@@ -4820,3 +4825,98 @@ async def test_indexer_drain_does_not_poll_while_a_task_runs(
     finally:
         indexer._document_tasks.clear()
         await indexer.shutdown()
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+@pytest.mark.parametrize(
+    ("extension", "source", "expected"),
+    [
+        (
+            ".ts",
+            "export class Indexer {\n  private stopping = false;\n\n"
+            "  // Requeue unfinished work.\n  async recover(): Promise<number> {\n"
+            "    return 1;\n  }\n\n  @traced\n  drain(): void {}\n}\n",
+            [("Indexer", 1, 3), ("Indexer.recover", 4, 8), ("Indexer.drain", 9, 11)],
+        ),
+        (
+            ".js",
+            "class Indexer {\n  recover() {\n    return 1;\n  }\n\n  drain() {}\n}\n",
+            [("Indexer", 1, 1), ("Indexer.recover", 2, 5), ("Indexer.drain", 6, 7)],
+        ),
+        (
+            ".java",
+            "public class Indexer {\n    private int total;\n\n"
+            "    interface Reader {}\n\n    /** Requeue unfinished work. */\n"
+            "    @Override\n    public int recover() {\n        return 1;\n    }\n}\n",
+            [("Indexer", 1, 3), ("Indexer.Reader", 4, 5), ("Indexer.recover", 6, 11)],
+        ),
+        (
+            ".cs",
+            "namespace Fixtures {\n    public class Indexer {\n"
+            "        public Indexer() {}\n\n        /// <summary>Requeue.</summary>\n"
+            "        public int Recover() { return 1; }\n    }\n}\n",
+            [
+                (None, 1, 1), ("Indexer", 2, 2), ("Indexer.Indexer", 3, 4),
+                ("Indexer.Recover", 5, 8),
+            ],
+        ),
+        (
+            ".cpp",
+            "namespace fixtures {\nclass Indexer {\n public:\n"
+            "  std::size_t recover() { return 1; }\n};\n\n"
+            "std::size_t helper() { return 2; }\n}\n",
+            [
+                ("fixtures", 1, 1), ("Indexer", 2, 3), ("Indexer.recover", 4, 6),
+                ("helper", 7, 8),
+            ],
+        ),
+        (
+            ".rs",
+            "pub struct Indexer;\n\nimpl<T> Indexer<T> {\n    /// Requeue.\n"
+            "    #[inline]\n    pub fn recover(&self) -> usize {\n        1\n    }\n}\n",
+            [("Indexer", 1, 2), ("Indexer", 3, 3), ("Indexer.recover", 4, 9)],
+        ),
+    ],
+)
+def test_class_methods_get_their_own_chunks_with_qualified_names(
+    extension, source, expected
+):
+    chunks = extraction_module.split_document(source, extension=extension)
+
+    assert [
+        (chunk.symbol_name, chunk.start_line, chunk.end_line) for chunk in chunks
+    ] == expected
+    # A method's chunk starts with its doc comment or decorator, if any.
+    method = next(chunk for chunk in chunks if chunk.symbol_name == expected[-1][0])
+    assert method.content.lstrip().startswith(
+        source.splitlines()[expected[-1][1] - 1].strip()
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_long_comment_block_stays_out_of_the_method_below_it():
+    notes = "".join(f"  // note {n}\n" for n in range(25))
+    source = (
+        "class Indexer {\n  stop() {}\n" + notes
+        + "  @traced\n  recover() {\n    return 1;\n  }\n}\n"
+    )
+
+    chunks = extraction_module.split_document(source, extension=".ts")
+
+    recover = next(chunk for chunk in chunks if chunk.symbol_name == "Indexer.recover")
+    # The decorator still leads the method; the 25 comment lines do not.
+    assert recover.content.lstrip().startswith("@traced")
+    assert recover.start_line == 28
+
+
+def test_code_snapshots_carry_the_chunking_revision_only_where_it_applies():
+    fingerprints = extraction_module.code_chunking_fingerprints()
+    assert {".ts", ".tsx", ".js", ".jsx", ".java", ".cs", ".cpp", ".hpp", ".rs"} <= set(fingerprints)
+    assert not {".py", ".go", ".c", ".h", ".zig", ".md"} & set(fingerprints)
+    ts = extraction_module._exact_text_snapshot("class A {}\n", ".ts")
+    assert ts.structure["knoggin_chunking_revision"] == 2
+    assert ts.parser_fingerprint == fingerprints[".ts"]
+    go = extraction_module._exact_text_snapshot("package a\n", ".go")
+    assert "knoggin_chunking_revision" not in go.structure
