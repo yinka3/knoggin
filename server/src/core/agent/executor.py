@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from loguru import logger
@@ -57,6 +57,7 @@ from core.agent.prompt_context import (
     format_conversation_history,
 )
 from core.agent.run import AgentRun
+from core.agent.run_capture import RunCapture
 from core.agent.sources.tool_results import capture_tool_source_candidates
 from core.agent.system_prompt import (
     get_agent_prompt_parts,
@@ -190,10 +191,18 @@ class AgentExecutor:
         on_successful_completion: Callable[[str], Awaitable[object]] | None = None,
         aac_budget: object | None = None,
         take_steer: Callable[[], Awaitable[dict | None]] | None = None,
+        capture: RunCapture | None = None,
     ):
         self.ctx = ctx
         self.llm = llm
         self.tools = tools
+        # Community discussion is not the user's own run to replay.
+        self._capture = None if ctx.is_community else capture
+        # What the current step's model call returned, and the steers applied
+        # before it, for the capture.
+        self._step_output: dict | None = None
+        self._capture_steers: list[str] = []
+        self._captured_calls: set[str] = set()
         self._on_successful_completion = on_successful_completion
         self._aac_budget = aac_budget
         self._take_steer = take_steer
@@ -227,6 +236,7 @@ class AgentExecutor:
             "agent_run_id": self.ctx.run_id,
         }
         run = self._execute_run(user_timezone=user_timezone)
+        terminal: dict | None = None
         try:
             while True:
                 # A stream can be closed by a different task after yielding.
@@ -236,11 +246,14 @@ class AgentExecutor:
                         event = await anext(run)
                     except StopAsyncIteration:
                         break
+                if event["event"] in ("response", "clarification", "error"):
+                    terminal = event
                 yield event
         finally:
             try:
                 with diagnostic_scope(**scope):
                     await run.aclose()
+                    await self._finish_capture(terminal)
             finally:
                 self.ctx.release()
 
@@ -264,6 +277,7 @@ class AgentExecutor:
         await self._load_open_loops()
         await self._load_project_focus()
         await self._load_working_memory()
+        await self._start_capture(current_time, user_timezone, document_focus_context)
 
         last_result = None
 
@@ -337,7 +351,15 @@ class AgentExecutor:
                     if steer is None:
                         break
                     self.ctx.user_query += "\n\n**User instruction during this run:** " + steer["instruction"]
+                    self._capture_steers.append(steer["instruction"])
                     yield {"event": "steer_applied", "data": {"steer_id": steer["steer_id"]}}
+
+            self._capture_step(
+                phase, current_model, current_reasoning,
+                gap_review=is_deep_research_gap_review,
+                synthesis=is_final_synthesis,
+                briefing=(project_brief, project_context, documents_context),
+            )
 
             # Call LLM for this step
             pending_tool_calls: List[_ToolCall] = []
@@ -358,6 +380,7 @@ class AgentExecutor:
             ):
                 event_type = event["event"]
                 data = event["data"]
+                self._capture_step_event(event_type, data)
 
                 if event_type in ("token", "thinking"):
                     yield event
@@ -798,6 +821,7 @@ class AgentExecutor:
             }
             return
         self.ctx.clear_last_error()
+        self._capture_prompt(system_prompt, user_message)
         saw_tool_calls = False
         self._plain_reply = False
 
@@ -1195,6 +1219,8 @@ class AgentExecutor:
         if self.ctx.call_count >= self.ctx.limits.max_calls:
             err_msg = f"Global call limit reached ({self.ctx.limits.max_calls})"
             results_out.append({"tool": "all", "error": err_msg})
+            for skipped in tool_calls:
+                self._capture_tool(skipped, skipped=err_msg)
             yield {
                 "event": "tool_error",
                 "data": {
@@ -1209,6 +1235,8 @@ class AgentExecutor:
             if self.ctx.call_count >= self.ctx.limits.max_calls:
                 err_msg = f"Global call limit reached ({self.ctx.limits.max_calls})"
                 results_out.append({"tool": "all", "error": err_msg})
+                for skipped in tool_calls[tool_calls.index(call):]:
+                    self._capture_tool(skipped, skipped=err_msg)
                 yield {
                     "event": "tool_error",
                     "data": {
@@ -1232,6 +1260,7 @@ class AgentExecutor:
             try:
                 if self.ctx.tool_limit_reached(call.name):
                     error_message = f"Tool '{call.name}' has reached its call limit"
+                    self._capture_tool(call, skipped=error_message)
                     self.ctx.note_nonfatal_error(error_message)
                     results_out.append({"tool": call.name, "error": error_message})
                     yield {
@@ -1250,6 +1279,7 @@ class AgentExecutor:
                         "result is already in this run. Use a different tool or "
                         "query, or answer with submit_answer."
                     )
+                    self._capture_tool(call, skipped=error_message)
                     self.ctx.note_nonfatal_error(error_message)
                     results_out.append({"tool": call.name, "error": error_message})
                     yield {
@@ -1286,6 +1316,7 @@ class AgentExecutor:
                 # Localization is a model-facing projection and must happen only
                 # after accumulation so compact handles cannot erase references.
                 admission = self.ctx.accumulate_tool_result(call.name, result)
+                self._capture_tool(call, result=result, admitted=admission.accepted)
                 if not admission.accepted:
                     feedback, model_result = _notebook_rejection_feedback(admission)
                     self.ctx.note_nonfatal_error(feedback)
@@ -1321,6 +1352,7 @@ class AgentExecutor:
 
             except Exception as exc:
                 failure = await self._normalize_tool_failure(call, exc)
+                self._capture_tool(call, error=exc)
                 results_out.append(
                     {
                         "tool": call.name,
@@ -1396,6 +1428,7 @@ class AgentExecutor:
 
         for call, outcome in zip(tool_calls, outcomes, strict=True):
             if isinstance(outcome, Exception):
+                self._capture_tool(call, error=outcome)
                 failure = await self._normalize_tool_failure(call, outcome)
                 results_out.append(
                     {
@@ -1410,6 +1443,7 @@ class AgentExecutor:
             # cannot be admitted must not abort the whole run.
             try:
                 admission = self.ctx.accumulate_tool_result(call.name, outcome)
+                self._capture_tool(call, result=outcome, admitted=admission.accepted)
                 if not admission.accepted:
                     feedback, model_result = _notebook_rejection_feedback(admission)
                     self.ctx.note_nonfatal_error(feedback)
@@ -1444,6 +1478,7 @@ class AgentExecutor:
                 }
             except Exception as exc:
                 failure = await self._normalize_tool_failure(call, exc)
+                self._capture_tool(call, error=exc)
                 results_out.append(
                     {
                         "tool": call.name,
@@ -1730,6 +1765,157 @@ class AgentExecutor:
                 f"- {handles[str(loop['loop_id'])]} ({kind}, {when}): {loop['statement']}"
             )
         return "\n".join(lines)
+
+    async def _start_capture(
+        self, current_time: str, user_timezone: Optional[str], document_focus_context: str,
+    ) -> None:
+        """Record what this run was given, for replay. Never fails the run."""
+
+        if self._capture is None:
+            return
+        ctx = self.ctx
+        await self._capture.start({
+            "question": ctx.user_query,
+            "history": ctx.history,
+            "history_summary": ctx.history_summary,
+            "current_time": current_time,
+            "timezone": user_timezone,
+            "agent": {
+                "id": getattr(ctx.agent.config, "id", None),
+                "name": ctx.agent.name,
+                "persona": ctx.agent.persona,
+            },
+            "model": ctx.model or self.llm.agent_model,
+            "temperature": ctx.temperature,
+            "brain": ctx.brain,
+            "working_memory": ctx.working_memory,
+            "brain_items_shown": ctx.brain_items_shown,
+            "brain_handles": ctx.brain_handles,
+            "question_type_guess": ctx.question_type_guess,
+            "project_focus": ctx.project_focus,
+            "open_loops": self._open_loops_text(),
+            "research_profile": ctx.research_profile,
+            "limits": ctx.limits,
+            "memory_budget": ctx.memory_budget,
+            "enabled_tools": ctx.enabled_tools,
+            "additional_tool_schemas": ctx.additional_tool_schemas,
+            "runtime_instructions": ctx.tool_runtime.runtime_instructions,
+            "document_focus_context": document_focus_context,
+            "selected_notebook": ctx.selected_notebook,
+            "participants": ctx.current_participants,
+            "user_message_id": ctx.user_message_id,
+            "notebook": ctx.notebook.as_dict() if ctx.has_any() else None,
+        })
+
+    def _capture_step(
+        self, phase: _AgentPhase, model: Optional[str], reasoning: str, *,
+        gap_review: bool, synthesis: bool, briefing: tuple[str, str, str],
+    ) -> None:
+        """Record how this step calls the model; the previous step's output first."""
+
+        self._flush_step_output()
+        if self._capture is None:
+            return
+        self._capture.briefing(*briefing)
+        self._capture.record("step", {
+            "attempt": self.ctx.attempt_count,
+            "phase": phase.value,
+            "model": model,
+            "reasoning": reasoning,
+            "gap_review": gap_review,
+            "synthesis": synthesis,
+            "steers": self._capture_steers,
+            "tools": [
+                (schema.get("function") or schema).get("name")
+                for schema in self._tool_schemas_for_phase(phase)
+            ],
+        })
+        self._capture_steers = []
+        self._step_output = {
+            "text": "", "content": "", "calls": [], "usage": None, "error": None,
+            "prompt_tokens": None,
+        }
+
+    def _capture_prompt(self, system_prompt: tuple[str, str], user_message: str) -> None:
+        if self._step_output is None:
+            return
+        counter = getattr(self.llm, "count_tokens", None)
+        if not callable(counter):
+            return
+        stable, project = system_prompt
+        self._step_output["prompt_tokens"] = {
+            "system_stable": counter(stable),
+            "system_project": counter(project),
+            "user": counter(user_message),
+        }
+
+    def _capture_step_event(self, event_type: str, data: dict) -> None:
+        output = self._step_output
+        if output is None:
+            return
+        if event_type == "token":
+            output["text"] += data.get("content") or ""
+        elif event_type == "tool_calls":
+            output["calls"].extend(data.get("calls") or [])
+            output["content"] += data.get("content") or ""
+        elif event_type in ("step_completed", "step_error"):
+            # The model call is over: record it before its tools run.
+            output["usage" if event_type == "step_completed" else "error"] = (
+                data.get("usage") if event_type == "step_completed" else data
+            )
+            self._flush_step_output()
+
+    def _flush_step_output(self) -> None:
+        if self._step_output is not None and self._capture is not None:
+            self._capture.record("step_output", self._step_output)
+        self._step_output = None
+
+    def _capture_tool(
+        self, call: _ToolCall, *, result: Any = None, admitted: bool | None = None,
+        error: BaseException | None = None, skipped: str | None = None,
+    ) -> None:
+        """Record one tool call with its exact result, as the notebook got it."""
+
+        if self._capture is None:
+            return
+        payload: dict[str, Any] = {
+            "call_id": call.call_id, "tool": call.name, "args": call.args,
+        }
+        if skipped is not None:
+            self._capture.record("tool_skipped", {**payload, "reason": skipped})
+            return
+        if error is not None:
+            payload["error"] = f"{type(error).__name__}: {error}"
+            # The result was recorded, then handling it failed.
+            payload["after_result"] = call.call_id in self._captured_calls
+        else:
+            payload["result"] = result
+            payload["admitted"] = admitted
+        self._captured_calls.add(call.call_id)
+        self._capture.record("tool_result", payload)
+
+    async def _finish_capture(self, terminal: dict | None) -> None:
+        if getattr(self, "_capture", None) is None:
+            return
+        self._flush_step_output()
+        ctx = self.ctx
+        status = {
+            "response": "answered", "clarification": "clarification", "error": "failed",
+        }.get(terminal["event"]) if terminal is not None else "stopped"
+        try:
+            await self._capture.finish(status or "failed", {
+                "terminal": terminal["data"] if terminal is not None else None,
+                "final_content": ctx.final_content,
+                "usage": ctx.usage,
+                "attempts": ctx.attempt_count,
+                "synthesis_attempts": ctx.synthesis_attempt_count,
+                "calls": ctx.call_count,
+                "cited_references": ctx.cited_references,
+                "question_type": ctx.question_type,
+                "brain_items_used": ctx.brain_items_used,
+            })
+        except Exception:
+            logger.exception("AgentExecutor: could not record the run capture")
 
     async def _record_brain_outcome(self) -> None:
         """Teach the agent's Brain from this answered run. Never fails the run."""

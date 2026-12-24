@@ -343,6 +343,17 @@ class RunEventSettings(ConfigModel):
     unwatched_run_grace_seconds: float = Field(120.0, ge=0, le=86_400, allow_inf_nan=False)
 
 
+class RunCaptureSettings(ConfigModel):
+    """Recording of agent runs for offline replay: each run's inputs and every
+    tool call with its exact result, kept in Postgres. A forget erases every
+    capture that could have read the forgotten messages."""
+
+    enabled: bool = True
+    max_runs_per_project: int = Field(200, ge=1, le=100_000)
+    # Past this, further tool results are recorded without their bodies.
+    max_bytes_per_run: int = Field(8 * 1024 * 1024, ge=64 * 1024, le=256 * 1024 * 1024)
+
+
 class ContainerRuntimeSettings(ConfigModel):
     socket: str = ""
     host_library_root: str = ""
@@ -379,6 +390,7 @@ class DeveloperSettings(ConfigModel):
     chat_compaction: ChatCompactionSettings = Field(default_factory=ChatCompactionSettings)
     ingestion_notices: IngestionNoticeSettings = Field(default_factory=IngestionNoticeSettings)
     run_events: RunEventSettings = Field(default_factory=RunEventSettings)
+    run_capture: RunCaptureSettings = Field(default_factory=RunCaptureSettings)
     entity_resolution: EntityResolutionSettings = Field(
         default_factory=EntityResolutionSettings
     )

@@ -178,5 +178,15 @@ class ForgetWriter:
                    )""",
                 (ERASED_CONTEXT, project_id, block_ids, record['message_ids'], record['values']),
             )
+            # A recorded run quotes what its tools returned: the forgotten
+            # messages, or Episodes and notes drawn from them before cleanup
+            # rewrote those. Any run that could read this project and started
+            # before cleanup finished goes.
+            await cur.execute(
+                """DELETE FROM agent_run_captures
+                   WHERE user_name = %s AND readable_project_ids @> ARRAY[%s]::text[]
+                     AND started_at <= %s""",
+                (user_name, project_id, record['cleanup_completed_at']),
+            )
             await cur.execute('DELETE FROM project_forget_records WHERE forget_id = %s', (forget_id,))
         return True

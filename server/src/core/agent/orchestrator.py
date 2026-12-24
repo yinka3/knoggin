@@ -25,6 +25,7 @@ from core.agent.agent_manager import AgentManager
 from core.agent.executor import AgentExecutor
 from core.agent.prompt_budget import fit_to_context
 from core.agent.run import AgentIdentity, AgentRun, AgentRunLimits
+from core.agent.run_capture import RunCapture
 from core.agent.sources.document_selection import build_document_selection_candidate
 from core.agent.sources.pasted_text import build_pasted_text_candidates
 from core.agent.tools.registry import Tools
@@ -81,6 +82,28 @@ class AgentOrchestrator:
         if llm is not None and hasattr(llm, "context_window"):
             budget = fit_to_context(budget, await llm.context_window(selected_model))
         return identity, selected_model, budget
+
+    @staticmethod
+    def _run_capture(config, context, tools, run, run_settings) -> RunCapture | None:
+        """A recorder for this run, for offline replay, when captures are on."""
+
+        settings = getattr(config.developer_settings, "run_capture", None)
+        postgres = getattr(tools, "postgres", None)
+        if settings is None or not settings.enabled or postgres is None:
+            return None
+        readable = getattr(run_settings, "readable_project_ids", None)
+        if readable is None:
+            readable = getattr(getattr(context, "project", None), "readable_project_ids", ())
+        return RunCapture(
+            postgres,
+            run_id=run.run_id,
+            user_name=run.user_name,
+            project_id=run.project_id,
+            session_id=run.session_id,
+            readable_project_ids=list(readable or ()),
+            max_bytes=settings.max_bytes_per_run,
+            max_runs_per_project=settings.max_runs_per_project,
+        )
 
     async def run_stream(
         self,
@@ -206,11 +229,13 @@ class AgentOrchestrator:
             )
 
             # Execution via AgentExecutor
+            capture = self._run_capture(config, context, tools, run, run_settings)
             executor = AgentExecutor(
                 run,
                 context.llm,
                 tools,
                 **({"take_steer": take_steer} if take_steer is not None else {}),
+                **({"capture": capture} if capture is not None else {}),
             )
 
             yield validate_agent_execution_event({

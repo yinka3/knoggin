@@ -497,3 +497,50 @@ async def test_an_episode_rewritten_before_the_list_keeps_what_its_time_covered(
     )
     assert metadata["generator_metadata"]["forgotten_rewritten_ids"] == [1, 3]
     assert await _forgotten_episodes(client) == []
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_erasure_removes_every_run_capture_that_could_have_read_the_messages(
+    real_postgres_client,
+):
+    client = real_postgres_client
+    await _seed(client)
+    await client.execute(
+        "INSERT INTO public.sessions (session_id, project_id, user_name) "
+        "VALUES ('chat-2', 'project-2', 'ada')"
+    )
+    for run_id, project_id, session_id, readable, started in (
+        ("before", "project-1", "chat-1", ["project-1"], "now() - interval '1 hour'"),
+        # Another project's run that could search this one.
+        ("reader", "project-2", "chat-2", ["project-1", "project-2"], "now() - interval '1 hour'"),
+        # Started after cleanup: its tools could no longer see the text.
+        ("after", "project-1", "chat-1", ["project-1"], "now() + interval '1 hour'"),
+        ("unrelated", "project-2", "chat-2", ["project-2"], "now() - interval '1 hour'"),
+    ):
+        await client.execute(
+            f"""INSERT INTO public.agent_run_captures
+                   (run_id, user_name, project_id, session_id, readable_project_ids,
+                    started_at, inputs)
+               VALUES (%s, 'ada', %s, %s, %s, {started}, %s::jsonb)""",
+            (run_id, project_id, session_id, readable, json.dumps({"question": SECRET})),
+        )
+    await _forget(client, 5)
+    record = await client.fetch_one(
+        "SELECT forget_id FROM public.project_forget_records WHERE project_id = 'project-1'"
+    )
+    await client.execute(
+        "UPDATE public.project_forget_records SET cleanup_completed_at = now() "
+        "WHERE forget_id = %s", (record["forget_id"],),
+    )
+
+    assert await ForgetWriter(client).erase_forget_record(
+        record["forget_id"], user_name="ada", project_id="project-1",
+        cutoff=datetime.now(timezone.utc) + timedelta(seconds=1),
+    )
+
+    rows = await client.fetch_all(
+        "SELECT run_id FROM public.agent_run_captures ORDER BY run_id"
+    )
+    assert [row["run_id"] for row in rows] == ["after", "unrelated"]

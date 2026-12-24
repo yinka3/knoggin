@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -2823,3 +2824,96 @@ async def test_an_unconfigured_model_ends_the_run_without_step_retries(raised):
         },
     }
     assert run.sealed is True
+
+
+class RecordingCapture:
+    """Stands in for RunCapture, keeping what the executor records."""
+
+    def __init__(self):
+        self.inputs = None
+        self.events = []
+        self.briefings = []
+        self.finished = None
+
+    async def start(self, inputs):
+        self.inputs = inputs
+
+    def briefing(self, *texts):
+        self.briefings.append(texts)
+
+    def record(self, kind, payload):
+        self.events.append((kind, deepcopy(payload)))
+
+    async def finish(self, status, outcome):
+        self.finished = (status, outcome)
+
+
+@pytest.mark.no_network
+async def test_a_captured_run_keeps_its_inputs_steps_and_exact_tool_results(monkeypatch):
+    llm = ScriptedLLM(
+        [
+            [
+                tool_call_event(
+                    "search_knowledge_messages", '{"query": "profile", "limit": 3}', "search-1",
+                ),
+                completed_event(),
+            ],
+            [
+                tool_call_event("submit_answer", '{"content": "Draft."}', "submit-1"),
+                completed_event(),
+            ],
+            [  # the synthesis step that polishes the submitted answer
+                tool_call_event("submit_answer", '{"content": "It changed."}', "submit-2"),
+                completed_event(),
+            ],
+        ]
+    )
+    run = make_run(limits=AgentRunLimits(max_attempts=3, max_calls=3))
+    capture = RecordingCapture()
+    executor = AgentExecutor(
+        run, llm, SimpleNamespace(document_service=None), capture=capture,
+    )
+    raw = {"data": [{"id": "message-1", "message": "Profile changed", "score": 0.9}]}
+
+    async def evidence_result(*_args):
+        return raw
+
+    monkeypatch.setattr("core.agent.executor.execute_tool", evidence_result)
+
+    events = [event async for event in executor.execute()]
+
+    assert events[-1]["event"] == "response"
+    assert capture.inputs["question"] == "What changed?"
+    assert capture.inputs["model"] == "architect"
+    kinds = [kind for kind, _ in capture.events]
+    assert kinds[:4] == ["step", "step_output", "tool_result", "step"]
+    step = capture.events[0][1]
+    assert step["phase"] == "PLAN" and step["reasoning"] == "high"
+    assert "search_knowledge_messages" in step["tools"]
+    output = capture.events[1][1]
+    assert output["calls"][0]["name"] == "search_knowledge_messages"
+    assert output["usage"]["prompt_tokens"] == 3
+    assert set(output["prompt_tokens"]) == {"system_stable", "system_project", "user"}
+    tool = capture.events[2][1]
+    assert tool == {
+        "call_id": "search-1", "tool": "search_knowledge_messages",
+        "args": {"query": "profile", "limit": 3}, "result": raw, "admitted": True,
+    }
+    synthesis = [payload for kind, payload in capture.events if kind == "step"][-1]
+    assert synthesis["phase"] == "SYNTHESIZE" and synthesis["synthesis"] is True
+    assert capture.events[-1][0] == "step_output"  # the last step's output is kept
+    status, outcome = capture.finished
+    assert status == "answered"
+    assert outcome["final_content"] == "It changed."
+
+
+@pytest.mark.no_network
+async def test_a_community_run_is_not_captured():
+    run = make_run()
+    run.is_community = True
+    capture = RecordingCapture()
+    executor = AgentExecutor(
+        run, ScriptedLLM([]), SimpleNamespace(document_service=None), capture=capture,
+    )
+
+    assert executor._capture is None
