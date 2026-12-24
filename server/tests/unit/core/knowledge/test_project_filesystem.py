@@ -411,9 +411,12 @@ def test_expected_hash_mutations_recheck_after_a_concurrent_write(
                 loser.result(timeout=0.2)
         finally:
             release_replace.set()
-        assert winner.result(timeout=10).content_hash == first.read_file("notes.md").content_hash
+        winning = winner.result(timeout=10)
+        # Wait for the loser before reading: on Windows its handle on the
+        # file (opened with delete access) refuses a concurrent open.
         with pytest.raises(ProjectFilesystemConflictError):
             loser.result(timeout=10)
+        assert winning.content_hash == first.read_file("notes.md").content_hash
 
     assert first.read_bytes("notes.md") == b"winner"
     assert not (first.root / "moved.md").exists()
