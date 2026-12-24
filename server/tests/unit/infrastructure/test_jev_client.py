@@ -38,7 +38,7 @@ def jev_api_key(monkeypatch):
     monkeypatch.setenv("JEV_API_KEY", "private-key")
 
 
-def setup_client(handler, **updates):
+def setup_client(handler, *, openrouter_balance=None, **updates):
     settings = JevSettings(classification_mode="observe", **updates)
     ledger = ExternalModelSpendingLedger(
         LLMSpendingBudgetSettings(
@@ -50,7 +50,8 @@ def setup_client(handler, **updates):
         )
     )
     client = JevClient(
-        settings, spending_ledger=ledger, transport=httpx.MockTransport(handler)
+        settings, spending_ledger=ledger, openrouter_balance=openrouter_balance,
+        transport=httpx.MockTransport(handler),
     )
     return client, settings.capture_policy(), ledger
 
@@ -658,4 +659,96 @@ async def test_key_rotation_keeps_inflight_credentials_and_next_call_uses_new_ke
     assert (await first).outcome == "available"
     assert (await evaluate(client, policy)).outcome == "available"
     assert keys == ["Bearer private-key", "Bearer new-key"]
+    await client.close()
+
+
+OPENROUTER_DECISIONS = "https://openrouter.ai/api/alpha/decisions"
+
+
+class _Limits:
+    """A stand-in for OpenRouter's /credits and /key, counting reads."""
+
+    def __init__(self, credits, usage):
+        self.answer = {"credits": {"total_credits": credits, "total_usage": usage}, "key": None}
+        self.calls = 0
+
+    async def __call__(self, base_url, api_key):
+        self.calls += 1
+        return self.answer
+
+
+def _shared_balance(limits, api_key="private-key"):
+    from infrastructure.openrouter_balance import OPENROUTER_API_BASE, OpenRouterBalance
+
+    balance = OpenRouterBalance(fetch=limits)
+    balance.configure(OPENROUTER_API_BASE, api_key)
+    return balance
+
+
+async def test_jev_on_openrouter_stops_before_a_call_the_balance_cannot_cover():
+    requests = []
+    limits = _Limits(credits=2.0, usage=2.0)
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=RESPONSE)
+
+    client, policy, ledger = setup_client(
+        handler, endpoint=OPENROUTER_DECISIONS, openrouter_balance=_shared_balance(limits),
+    )
+    result = await evaluate(client, policy)
+
+    assert result.outcome == "unavailable"
+    assert result.reason == "openrouter_credits_exhausted"
+    assert requests == []
+    assert limits.calls == 1
+    assert (await ledger.snapshot())["reserved_usd"] == 0
+    await client.close()
+
+
+async def test_jev_with_its_own_key_checks_that_key_s_balance(monkeypatch):
+    agent = _Limits(credits=10.0, usage=0.0)
+    own = _Limits(credits=1.0, usage=1.0)
+    monkeypatch.setattr("infrastructure.openrouter_balance.fetch_openrouter_limits", own)
+
+    client, policy, _ = setup_client(
+        lambda request: httpx.Response(200, json=RESPONSE),
+        endpoint=OPENROUTER_DECISIONS,
+        openrouter_balance=_shared_balance(agent, api_key="agent-key"),
+    )
+    result = await evaluate(client, policy)
+
+    assert result.reason == "openrouter_credits_exhausted"
+    assert (agent.calls, own.calls) == (0, 1)
+    await client.close()
+
+
+async def test_jev_refused_by_openrouter_for_credits_reads_the_balance_again():
+    limits = _Limits(credits=5.0, usage=0.0)
+    balance = _shared_balance(limits)
+    client, policy, ledger = setup_client(
+        lambda request: httpx.Response(402, json={"error": {"code": 402}}),
+        endpoint=OPENROUTER_DECISIONS, openrouter_balance=balance,
+    )
+
+    first = await evaluate(client, policy)
+    assert first.reason == "openrouter_credits_exhausted"
+    assert first.attempts == 1  # not retried
+    assert balance._in_flight == {}
+    await evaluate(client, policy)
+    assert limits.calls == 2
+    await client.close()
+
+
+async def test_jev_off_openrouter_never_reads_the_openrouter_balance():
+    limits = _Limits(credits=0.0, usage=0.0)
+    client, policy, _ = setup_client(
+        lambda request: httpx.Response(200, json=RESPONSE),
+        openrouter_balance=_shared_balance(limits),
+    )
+
+    result = await evaluate(client, policy)
+
+    assert result.outcome == "available"
+    assert limits.calls == 0
     await client.close()

@@ -242,7 +242,9 @@ class RuntimeResources:
         )
         # The lightweight owner makes no HTTP client/request at disabled startup.
         self.jev_client = JevClient(
-            config.jev, spending_ledger=self.llm_service.spending_ledger
+            config.jev,
+            spending_ledger=self.llm_service.spending_ledger,
+            openrouter_balance=self.llm_service.openrouter_balance,
         )
         self.config_unsubscribers.append(
             config_manager.subscribe(self.jev_client.update_settings, "jev")

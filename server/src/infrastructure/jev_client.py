@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import httpx
 from pydantic import ValidationError
 
-from common.api_keys import jev_api_key
+from common.api_keys import is_openrouter_url, jev_api_key
 from common.exceptions import ConfigurationError, LLMBudgetExceededError
 from common.schema.jev import (
     Capability,
@@ -28,6 +28,7 @@ from infrastructure.external_model_budget import (
     ExternalModelSpendingLedger,
     _BudgetReservation,
 )
+from infrastructure.openrouter_balance import OPENROUTER_API_BASE, OpenRouterBalance
 
 MAX_RESPONSE_BYTES = 128_000
 
@@ -90,10 +91,15 @@ class JevClient:
         settings: JevSettings,
         *,
         spending_ledger: ExternalModelSpendingLedger,
+        openrouter_balance: OpenRouterBalance | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         self._settings = settings.model_copy(deep=True)
         self._ledger = spending_ledger
+        # The agent's balance when JEV uses the same OpenRouter key, so calls
+        # running in both are held against one balance; else JEV's own.
+        self._shared_balance = openrouter_balance
+        self._own_balance = OpenRouterBalance()
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._tasks: set[asyncio.Task] = set()
@@ -101,6 +107,17 @@ class JevClient:
         self._pending_accounting: dict[object, _AccountingWork] = {}
         self._close_task: asyncio.Task | None = None
         self._closing = False
+
+    def _balance_for(self, endpoint: str, api_key: str) -> OpenRouterBalance | None:
+        """What OpenRouter has left for this key, when JEV calls OpenRouter.
+        Knoggin's cap stays the most JEV may spend; the balance only lowers it."""
+
+        if not is_openrouter_url(endpoint):
+            return None
+        if self._shared_balance is not None and self._shared_balance.uses_key(api_key):
+            return self._shared_balance
+        self._own_balance.configure(OPENROUTER_API_BASE, api_key)
+        return self._own_balance
 
     def update_settings(self, settings: JevSettings) -> None:
         # Requests capture a settings copy; changing credentials/endpoint does
@@ -258,6 +275,7 @@ class JevClient:
         reason = "provider_error"
         work = None
         totals = progress["totals"]
+        balance = self._balance_for(settings.endpoint, api_key)
         budget_limits_work = work_budget.remaining_seconds() <= max(
             0, policy.total_timeout_seconds - (time.monotonic() - started)
         )
@@ -288,6 +306,18 @@ class JevClient:
                         # admission is unavailable. Cancellation still propagates.
                         reason = "reservation_unavailable"
                         break
+                    if balance is not None:
+                        try:
+                            await balance.admit(
+                                reservation.token, reservation.reserved_cost_usd
+                            )
+                        except BaseException as exc:
+                            # Never sent: give the reservation back.
+                            await self._ledger.release(reservation)
+                            if isinstance(exc, LLMBudgetExceededError):
+                                reason = "openrouter_credits_exhausted"
+                                break
+                            raise
                     progress["reservation"] = reservation
                     usage = None
                     failed = True
@@ -341,6 +371,12 @@ class JevClient:
                                             retry_delay = max(retry_delay, value)
                                     except ValueError:
                                         pass
+                            elif response.status_code == 402 and balance is not None:
+                                # OpenRouter is out of credits or this key's
+                                # limit is used up; read the balance again.
+                                balance.refresh_soon()
+                                reason = "openrouter_credits_exhausted"
+                                break
                             elif not response.is_success:
                                 reason = f"http_{response.status_code}"
                                 break
@@ -406,6 +442,18 @@ class JevClient:
                             ),
                             policy.accounting_timeout_seconds,
                         )
+                        if balance is not None:
+                            balance.settle(
+                                reservation.token,
+                                self._ledger.cost_of(
+                                    reservation,
+                                    prompt_tokens=input_tokens,
+                                    completion_tokens=output_tokens,
+                                    reported_cost_usd=(
+                                        usage.cost if usage is not None else None
+                                    ),
+                                ),
+                            )
                         self._pending_accounting[reservation.token] = work
                         self._start_accounting(work)
                         accounting_ok = await asyncio.shield(work.task)

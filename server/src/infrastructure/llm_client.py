@@ -179,6 +179,11 @@ class LLMService:
         """The shared server-wide ledger, also used by optional JEV requests."""
         return self._spending_ledger
 
+    @property
+    def openrouter_balance(self) -> OpenRouterBalance:
+        """OpenRouter's remaining balance, shared with JEV on the same key."""
+        return self._openrouter_balance
+
     def __init__(
         self,
         api_key: str = None,

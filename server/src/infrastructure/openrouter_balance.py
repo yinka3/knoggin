@@ -18,6 +18,8 @@ from common.exceptions import LLMBudgetExceededError
 
 # How long a fetched balance is trusted; spending in between is subtracted.
 REFRESH_SECONDS = 60.0
+# Where /credits and /key live, whichever OpenRouter API a caller uses.
+OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 _TIMEOUT_SECONDS = 5.0
 
 Fetch = Callable[[str, str], Awaitable[dict[str, Any]]]
@@ -92,6 +94,11 @@ class OpenRouterBalance:
         if (base_url, api_key) != (self._base_url, self._api_key):
             self._base_url, self._api_key = base_url, api_key
             self.refresh_soon()
+
+    def uses_key(self, api_key: str) -> bool:
+        """Whether this tracks the account behind `api_key`."""
+
+        return bool(self._api_key) and self._api_key == api_key
 
     def refresh_soon(self) -> None:
         """Forget the fetched balance, as after OpenRouter refused a call."""
