@@ -119,3 +119,55 @@ async def test_a_capture_that_cannot_be_started_records_nothing(real_postgres_cl
 
     assert capture.started is False
     assert await client.fetch_one("SELECT 1 FROM public.agent_run_captures") is None
+
+
+async def test_a_captured_run_read_back_from_postgres_replays_to_the_same_prompts(
+    real_postgres_client, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from core.agent.executor import AgentExecutor
+    from core.agent.replay import load_recorded_run, replay
+    from core.agent.run import AgentRunLimits
+    from tests.unit.core.agent.test_executor_loop_contract import (
+        ScriptedLLM,
+        completed_event,
+        make_run,
+        tool_call_event,
+    )
+
+    client = real_postgres_client
+    await client.execute(
+        "INSERT INTO public.sessions (session_id, project_id, user_name) "
+        "VALUES ('session-1', 'project-1', 'ada')"
+    )
+    run = make_run(limits=AgentRunLimits(max_attempts=3, max_calls=3))
+    llm = ScriptedLLM([
+        [tool_call_event("search_knowledge_messages", '{"query": "profile", "limit": 3}',
+                         "search-1"), completed_event()],
+        [tool_call_event("submit_answer", '{"content": "Draft."}', "submit-1"),
+         completed_event()],
+        [tool_call_event("submit_answer", '{"content": "It changed."}', "submit-2"),
+         completed_event()],
+    ])
+    capture = RunCapture(
+        client, run_id=run.run_id, user_name="ada", project_id="project-1",
+        session_id="session-1", readable_project_ids=[], max_bytes=1_000_000,
+        max_runs_per_project=10,
+    )
+
+    async def evidence_result(*_args):
+        return {"data": [{"id": "message-1", "message": "Profile changed", "score": 0.9}]}
+
+    monkeypatch.setattr("core.agent.executor.execute_tool", evidence_result)
+    executor = AgentExecutor(run, llm, SimpleNamespace(document_service=None), capture=capture)
+    [event async for event in executor.execute()]
+    monkeypatch.undo()
+
+    recorded = await load_recorded_run(client, run.run_id)
+    report = await replay(recorded, count_tokens=llm.count_tokens)
+
+    assert recorded.status == "answered"
+    assert report["replay"]["status"] == "answered"
+    assert [step["delta"] for step in report["steps"]] == [0, 0, 0]
+    assert report["replay"]["final_content"] == "It changed."
