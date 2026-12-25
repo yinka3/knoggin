@@ -9,6 +9,7 @@ from common.schema.agent.tool_contracts import (
     TOOL_SCHEMAS,
     get_schema_capability,
 )
+from common.schema.agent.tool_names import ALWAYS_SHOWN_TOOL_NAMES
 from core.agent.tools.brain_vocabulary import BrainVocabularyTools
 from core.agent.tools.commands import WorkspaceCommandTools
 from core.agent.tools.findings import ResearchFindingTools
@@ -282,6 +283,7 @@ TOOL_DEFINITIONS = {
         default_limit=6,
         runtime_instruction=_NOTEBOOK_RECORDS_RUNTIME_INSTRUCTION,
     ),
+    "load_tools": _definition("load_tools", default_limit=4),
     "search_episodes": _definition(
         "search_episodes",
         default_limit=6,
@@ -528,6 +530,52 @@ def get_runtime_instructions(schemas: Iterable[dict]) -> str:
         if instruction and instruction not in instructions:
             instructions.append(instruction)
     return "\n\n".join(instructions)
+
+
+_CATALOGUE_HEADING = (
+    "More tools. Call load_tools with the names you need; each one's full "
+    "parameters show from the next step:"
+)
+_CATALOGUE_LINE_LIMIT = 110
+
+
+def _catalogue_line(schema: dict) -> str:
+    """A tool's name and the first sentence of what it does."""
+
+    function = schema.get("function", {})
+    description = " ".join(str(function.get("description") or "").split())
+    first = description.split(". ", 1)[0].rstrip(".")
+    if len(first) > _CATALOGUE_LINE_LIMIT:
+        first = first[: _CATALOGUE_LINE_LIMIT - 1].rstrip() + "…"
+    return f"- {function.get('name')}: {first}"
+
+
+def is_always_shown(name: str) -> bool:
+    """A tool a tiered step shows in full whether or not it was loaded."""
+
+    definition = get_tool_definition(name)
+    return name in ALWAYS_SHOWN_TOOL_NAMES or bool(definition and definition.executor_protocol)
+
+
+def tiered_runtime_instructions(callable_schemas: Iterable[dict], shown_schemas: Iterable[dict]) -> str:
+    """Instructions for a tiered step: the shown tools' own instructions, the
+    notices about tools the run lacks, and one line for each other tool.
+
+    The list keeps every listed tool, loaded or not, so it only changes when
+    the run's tools do and the provider can keep caching the prompt start.
+    """
+
+    callable_schemas = tuple(callable_schemas)
+    listed = [
+        _catalogue_line(schema) for schema in callable_schemas
+        if not is_always_shown(schema["function"]["name"])
+    ]
+    names = {schema["function"]["name"] for schema in callable_schemas}
+    return "\n\n".join(part for part in (
+        get_runtime_instructions(shown_schemas),
+        _missing_tools_notice(names),
+        "\n".join([_CATALOGUE_HEADING, *listed]) if listed else "",
+    ) if part)
 
 
 _WEB_OFF_NOTICE = (
@@ -922,6 +970,24 @@ class Tools(
                 run.reopened_references.add(reference)
                 shown.append(handle)
         return {"shown": shown, "unknown": unknown}
+
+    async def load_tools(self, names: list[str]) -> dict:
+        """Show listed tools' full schemas from the next step on."""
+
+        run = getattr(self, "agent_run", None)
+        if run is None:
+            raise ToolExecutionError("load_tools", "Tools load only inside a run.")
+        enabled = set(getattr(self, "active_tool_schemas", None) or {})
+        loaded, unavailable = [], []
+        for name in names:
+            name = str(name).strip()
+            if name in enabled and name != "load_tools":
+                if not is_always_shown(name):
+                    run.loaded_tools.add(name)
+                loaded.append(name)
+            else:
+                unavailable.append(name)
+        return {"loaded": loaded, "unavailable": unavailable}
 
     async def get_document_manifest(self):
         """Get indexed documents for prompt context."""

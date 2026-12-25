@@ -270,8 +270,11 @@ def _dataclass_from(cls: type, values: dict[str, Any]) -> Any:
     return cls(**kept)
 
 
-def build_run(recorded: RecordedRun) -> AgentRun:
-    """The run as it started, from its recorded inputs."""
+def build_run(recorded: RecordedRun, *, tiered_tools: bool | None = None) -> AgentRun:
+    """The run as it started, from its recorded inputs.
+
+    ``tiered_tools`` replaces how the run disclosed its tools, to compare.
+    """
 
     inputs = recorded.inputs
     agent = inputs.get("agent") or {}
@@ -316,6 +319,9 @@ def build_run(recorded: RecordedRun) -> AgentRun:
         current_participants=inputs.get("participants") or [],
         user_message_id=inputs.get("user_message_id"),
         notebook_visibility=bool(inputs.get("notebook_visibility")),
+        tiered_tools=(
+            bool(inputs.get("tiered_tools")) if tiered_tools is None else tiered_tools
+        ),
     )
     run.working_memory = inputs.get("working_memory") or ""
     run.brain_items_shown = list(inputs.get("brain_items_shown") or [])
@@ -342,10 +348,12 @@ async def replay(
     count_tokens: Callable[[str], int],
     live_llm: Any = None,
     agent_model: str | None = None,
+    tiered_tools: bool | None = None,
 ) -> dict[str, Any]:
     """Run the captured run again with the current code and compare.
 
-    ``agent_model`` replaces the model the run used, to compare models.
+    ``agent_model`` replaces the model the run used, to compare models, and
+    ``tiered_tools`` how its steps disclosed their tools.
     """
 
     from core.agent.executor import AgentExecutor
@@ -355,7 +363,7 @@ async def replay(
     inputs = recorded.inputs
     llm = ReplayLLM(recorded, mode=model, count_tokens=count_tokens, live=live_llm)
     served = _RecordedTools(recorded, tools)
-    run = build_run(recorded)
+    run = build_run(recorded, tiered_tools=tiered_tools)
     if agent_model:
         run.model = agent_model
     executor = AgentExecutor(
@@ -437,10 +445,14 @@ def _report(recorded, steps, llm, served, run, terminal, divergence, *, model, t
     for index in range(max(len(original_steps), len(replay_steps))):
         before = original_steps[index] if index < len(original_steps) else None
         after = replay_steps[index] if index < len(replay_steps) else None
-        before_tokens = (
-            sum((before.get("prompt_tokens") or {}).values()) if before else None
+        before_parts = (before or {}).get("prompt_tokens") or {}
+        before_tokens = sum(before_parts.values()) if before else None
+        # Runs captured before tool schemas were counted compare without them.
+        after_tokens = (
+            after["system"] + after["user"]
+            + (after["tool_schemas"] if "tool_schemas" in before_parts else 0)
+            if after else None
         )
-        after_tokens = after["system"] + after["user"] if after else None
         comparison.append({
             "step": index + 1,
             # The replay's own phase is not observable from the model calls;
@@ -469,6 +481,7 @@ def _report(recorded, steps, llm, served, run, terminal, divergence, *, model, t
         "run_id": recorded.run_id,
         "model_mode": model,
         "tool_mode": tools,
+        "tiered_tools": run.tiered_tools,
         "question": recorded.inputs.get("question"),
         "capture_truncated": recorded.truncated,
         "original": {

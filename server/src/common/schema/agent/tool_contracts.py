@@ -385,6 +385,32 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "load_tools",
+            "description": (
+                "Load tools from the More tools list so you can call them. "
+                "Their full parameters show from the next step for the rest "
+                "of the run. Load only the tools this question needs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 10,
+                        "description": "Tool names exactly as the More tools list shows them.",
+                    }
+                },
+                "required": ["names"],
+                "additionalProperties": False,
+            },
+            "tags": ["core"],
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "request_clarification",
             "description": (
                 "Use this tool ONLY when the user's request is completely ambiguous and you cannot resolve it yourself. "

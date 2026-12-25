@@ -31,6 +31,8 @@ def make_run(
     user_query="What changed?",
     document_selection_context=None,
     notebook_visibility=False,
+    tiered_tools=False,
+    enabled_tools=None,
 ):
     return AgentRun.open(
         user_name="ada",
@@ -58,6 +60,8 @@ def make_run(
         initial_source_candidates=initial_source_candidates,
         document_selection_context=document_selection_context,
         notebook_visibility=notebook_visibility,
+        tiered_tools=tiered_tools,
+        enabled_tools=enabled_tools,
     )
 
 
@@ -2895,7 +2899,9 @@ async def test_a_captured_run_keeps_its_inputs_steps_and_exact_tool_results(monk
     output = capture.events[1][1]
     assert output["calls"][0]["name"] == "search_knowledge_messages"
     assert output["usage"]["prompt_tokens"] == 3
-    assert set(output["prompt_tokens"]) == {"system_stable", "system_project", "user"}
+    assert set(output["prompt_tokens"]) == {
+        "system_stable", "system_project", "user", "tool_schemas",
+    }
     tool = capture.events[2][1]
     assert tool == {
         "call_id": "search-1", "tool": "search_knowledge_messages",

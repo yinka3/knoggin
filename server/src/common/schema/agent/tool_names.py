@@ -35,6 +35,25 @@ MAINTENANCE_TOOL_NAMES = frozenset({
 })
 
 
+# Tiered disclosure (developer_settings.tools.disclosure): the tools a working
+# step always sees in full. Every other enabled tool is listed one line each,
+# and load_tools shows its schema for the rest of the run.
+LOAD_TOOLS_TOOL_NAME = "load_tools"
+ALWAYS_SHOWN_TOOL_NAMES = frozenset({
+    # Ending a run, asking the user, and planning research.
+    "submit_answer", "request_clarification", "set_research_plan",
+    # Reading memory and documents: most steps are these.
+    "search_knowledge_messages", "search_project_documents", "read_project_document",
+    "search_episodes", "read_episode_messages", "read_recent_episodes",
+    "search_knowledge_entities", "load_project_topic_context",
+    # The run notebook.
+    "show_notebook_records", "show_previous_notebook_page",
+    # Web and research, when the run has them at all.
+    "search_web", "search_news", "read_web_page", "record_finding",
+    LOAD_TOOLS_TOOL_NAME,
+})
+
+
 def tool_groups() -> dict[str, frozenset[str]]:
     """Named tool sets that agents, chats and runs may enable by name. Core is
     everything that is neither web access nor memory maintenance."""

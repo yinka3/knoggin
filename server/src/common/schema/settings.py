@@ -331,6 +331,10 @@ class ToolSettings(ConfigModel):
     default_groups: List[Literal["core", "web", "maintenance"]] = Field(
         default_factory=lambda: ["core"], min_length=1
     )
+    # How working steps see their tools. "full" sends every enabled tool's
+    # schema each step. "tiered" sends the core tools in full and lists the
+    # rest one line each; the agent loads one with load_tools when it needs it.
+    disclosure: Literal["full", "tiered"] = "full"
 
 
 class RunEventSettings(ConfigModel):

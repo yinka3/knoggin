@@ -92,7 +92,9 @@ This README covers the rules the route list cannot show.
   match the stored answer exactly.
 - **Tools:** `enabled_tools` takes tool names or the groups `core`, `web`, and
   `maintenance`. A run's choice wins over the session's, then the agent's, then
-  `tools.default_groups`.
+  `tools.default_groups`. With `tools.disclosure: tiered`, working steps send
+  the core reading tools in full and list the rest one line each; the agent
+  calls `load_tools` to use a listed one. Off (`full`) by default.
 - **Prompt cache:** editing project context, the project brief, or other text
   sent early in a model prompt can reduce provider cache reuse on later calls.
   Those calls may take longer or cost more until the new prefix is cached.

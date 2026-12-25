@@ -15,7 +15,10 @@ configured agent model at each step, for planning and tool-choice changes; it
 spends against the spending cap like any run. --tools strict (default) stops
 at the first tool call the original run did not make; lenient tells the agent
 there is no recorded result and goes on. --grade asks the merge model to score
-both answers on a fixed rubric (spends too).
+both answers on a fixed rubric (spends too). --tool-disclosure full or
+tiered replays the run with its tools shown that way instead of as recorded;
+with --model recorded it measures the prompt saving, with --model live also
+whether the agent still finds the tools it needs.
 
 Nothing is written to the database.
 """
@@ -142,6 +145,10 @@ async def _main(args: argparse.Namespace) -> int:
             count_tokens=service.count_tokens,
             live_llm=service if args.model == "live" else None,
             agent_model=args.agent_model,
+            tiered_tools=(
+                None if args.tool_disclosure == "recorded"
+                else args.tool_disclosure == "tiered"
+            ),
         )
         if args.grade:
             report["grade"] = await _grade(service, recorded, report)
@@ -165,6 +172,8 @@ def main() -> int:
     parser.add_argument("--model", choices=("recorded", "live"), default="recorded")
     parser.add_argument("--tools", choices=("strict", "lenient"), default="strict")
     parser.add_argument("--agent-model", help="replay with this model instead of the run's")
+    parser.add_argument("--tool-disclosure", choices=("recorded", "full", "tiered"),
+                        default="recorded", help="how working steps show their tools")
     parser.add_argument("--grade", action="store_true",
                         help="score both answers with the merge model")
     parser.add_argument("--out", type=Path, help="also write the report here")

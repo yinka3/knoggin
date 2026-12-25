@@ -113,6 +113,13 @@ class AgentOrchestrator:
             )
             return None
 
+    @staticmethod
+    def _tiered_tools(config) -> bool:
+        """Whether working steps list most tools one line each."""
+
+        tools = getattr(getattr(config, "developer_settings", None), "tools", None)
+        return getattr(tools, "disclosure", "full") == "tiered"
+
     def _notebook_visibility(self, config, llm) -> NotebookVisibility | None:
         """Per-question notebook levels for this run, when JEV visibility is on."""
 
@@ -288,6 +295,7 @@ class AgentOrchestrator:
                 ),
                 **({"notebook_visibility": True} if visibility is not None else {}),
                 **({"quick_answer": True} if quick else {}),
+                **({"tiered_tools": True} if self._tiered_tools(config) else {}),
             )
             if settings_choice is not None:
                 run.settings_choice = settings_choice.record

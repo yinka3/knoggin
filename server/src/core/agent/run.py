@@ -530,6 +530,11 @@ class AgentRun:
     quick_answer: bool = False
     # How JEV chose this run's depth from the user's words, for the capture.
     settings_choice: Optional[Dict[str, Any]] = None
+    # Tiered tool disclosure (developer_settings.tools.disclosure): working
+    # steps show the always-shown tools and those loaded so far in full, and
+    # list the rest one line each.
+    tiered_tools: bool = False
+    loaded_tools: Set[str] = field(default_factory=set)
     fresh_references: Set[str] = field(default_factory=set)
     reopened_references: Set[str] = field(default_factory=set)
     usage: StreamUsage = field(default_factory=_empty_usage)
@@ -569,6 +574,7 @@ class AgentRun:
         user_message_id: Optional[int] = None,
         notebook_visibility: bool = False,
         quick_answer: bool = False,
+        tiered_tools: bool = False,
     ) -> "AgentRun":
         """Open an agent run with a fixed scope and policy snapshot."""
 
@@ -619,6 +625,12 @@ class AgentRun:
                 *(() if "show_notebook_records" in effective_enabled_tools
                   else ("show_notebook_records",)),
             )
+        if not tiered_tools:
+            # Every tool is shown in full, so there is nothing to load.
+            blocked = blocked | {"load_tools"}
+        elif effective_enabled_tools is not None and "load_tools" not in effective_enabled_tools:
+            # Listed tools must stay reachable, whatever tools were chosen.
+            effective_enabled_tools = (*effective_enabled_tools, "load_tools")
         if blocked:
             effective_enabled_tools = tuple(
                 name for name in (
@@ -675,6 +687,7 @@ class AgentRun:
             user_message_id=user_message_id,
             notebook_visibility=notebook_visibility,
             quick_answer=quick_answer,
+            tiered_tools=tiered_tools,
         )
 
     @classmethod

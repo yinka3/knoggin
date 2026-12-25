@@ -73,6 +73,8 @@ from core.agent.tools.registry import (
     get_runtime_instructions,
     get_tool_definition,
     install_tool_runtime,
+    is_always_shown,
+    tiered_runtime_instructions,
 )
 from core.agent.working_memory import select_working_memory
 from core.knowledge.context.render import render_context_model_input
@@ -452,6 +454,7 @@ class AgentExecutor:
                         self._record_step_error(batch_error, "formatting")
                         step_failed = True
                         break
+                    self._load_called_tools(pending_tool_calls, phase)
 
                     submit = next(
                         (
@@ -767,7 +770,34 @@ class AgentExecutor:
         )
 
     def _tool_schemas_for_phase(self, phase: _AgentPhase) -> list[dict]:
-        """Return the model-visible tools allowed for one executor phase."""
+        """Return the model-visible tools for one executor phase.
+
+        A tiered run shows only its always-shown and loaded tools in full;
+        the others it may call are listed in the runtime instructions.
+        """
+
+        callable_schemas = self._callable_tool_schemas(phase)
+        if not self._tiered(phase):
+            return callable_schemas
+        return [
+            schema for schema in callable_schemas
+            if is_always_shown(name := schema["function"]["name"])
+            or name in self.ctx.loaded_tools
+        ]
+
+    def _tiered(self, phase: _AgentPhase) -> bool:
+        return bool(getattr(self.ctx, "tiered_tools", False)) and phase is not _AgentPhase.SYNTHESIZE
+
+    def _load_called_tools(self, tool_calls: List[_ToolCall], phase: _AgentPhase) -> None:
+        """A listed tool the agent called without loading it stays shown."""
+
+        if self._tiered(phase):
+            self.ctx.loaded_tools.update(
+                call.name for call in tool_calls if not is_always_shown(call.name)
+            )
+
+    def _callable_tool_schemas(self, phase: _AgentPhase) -> list[dict]:
+        """Return the tools a step of this phase may call."""
 
         if phase is not _AgentPhase.SYNTHESIZE:
             if (
@@ -803,7 +833,7 @@ class AgentExecutor:
         """Reject provider calls outside this phase before any dispatch state changes."""
 
         allowed_names = {
-            schema["function"]["name"] for schema in self._tool_schemas_for_phase(phase)
+            schema["function"]["name"] for schema in self._callable_tool_schemas(phase)
         }
         call_ids = [call.call_id for call in tool_calls]
         if len(call_ids) != len(set(call_ids)):
@@ -841,6 +871,8 @@ class AgentExecutor:
         runtime_instructions = (
             get_runtime_instructions(tool_schemas)
             if phase is _AgentPhase.SYNTHESIZE
+            else tiered_runtime_instructions(self._callable_tool_schemas(phase), tool_schemas)
+            if self._tiered(phase)
             else self.ctx.tool_runtime.runtime_instructions
         )
         try:
@@ -864,7 +896,7 @@ class AgentExecutor:
             }
             return
         self.ctx.clear_last_error()
-        self._capture_prompt(system_prompt, user_message)
+        self._capture_prompt(system_prompt, user_message, tool_schemas)
         saw_tool_calls = False
         self._plain_reply = False
 
@@ -1854,6 +1886,7 @@ class AgentExecutor:
             "notebook_visibility": ctx.notebook_visibility,
             "quick_answer": ctx.quick_answer,
             "settings_choice": ctx.settings_choice,
+            "tiered_tools": ctx.tiered_tools,
             "notebook": ctx.notebook.as_dict() if ctx.has_any() else None,
         })
 
@@ -1915,7 +1948,9 @@ class AgentExecutor:
             "prompt_tokens": None,
         }
 
-    def _capture_prompt(self, system_prompt: tuple[str, str], user_message: str) -> None:
+    def _capture_prompt(
+        self, system_prompt: tuple[str, str], user_message: str, tool_schemas=(),
+    ) -> None:
         if self._step_output is None:
             return
         counter = getattr(self.llm, "count_tokens", None)
@@ -1926,6 +1961,10 @@ class AgentExecutor:
             "system_stable": counter(stable),
             "system_project": counter(project),
             "user": counter(user_message),
+            # Formatted as replay counts them, so the two compare.
+            "tool_schemas": counter(json.dumps(
+                list(tool_schemas), sort_keys=True, default=str, separators=(",", ":"),
+            )),
         }
 
     def _capture_step_event(self, event_type: str, data: dict) -> None:
