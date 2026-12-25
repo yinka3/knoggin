@@ -38,6 +38,12 @@ _EVIDENCE_SECTIONS = (
 # one search cannot crowd everything else out of the notebook.
 _MAX_GREP_MATCHES_ADMITTED = 20
 _ALL_SECTIONS = _KNOWLEDGE_SECTIONS + _EVIDENCE_SECTIONS
+# What was said or written, as opposed to Knoggin's own summaries of it
+# (Episodes, entities, relationships) and search snippets.
+_PRIMARY_SECTIONS = frozenset(
+    {"messages", "documents", "observation_supports", "web_reads",
+     "file_passages", "command_outputs"}
+)
 _GROUNDED_KNOWLEDGE_SECTIONS = ("relationships", "episodes", "paths")
 _ACTION_TOOLS = frozenset(
     {
@@ -1140,6 +1146,13 @@ class RunNotebook:
         if prefix in _ALL_SECTIONS or prefix == "action":
             return prefix
         return None
+
+    @classmethod
+    def is_primary_reference(cls, reference: str) -> bool:
+        """Whether a reference is a primary source: a message, document
+        passage, page read, file passage or command output."""
+
+        return cls._ref_section(reference) in _PRIMARY_SECTIONS
 
     def _known_reference(self, reference: str) -> bool:
         section = self._ref_section(reference)

@@ -495,6 +495,8 @@ class AgentRun:
     # Working-memory labels (BR1) to item IDs, and the items the answer cited.
     brain_handles: Dict[str, str] = field(default_factory=dict)
     brain_items_used: Tuple[str, ...] = ()
+    # Labels of the domain lessons shown (they ask for a primary source).
+    brain_lesson_handles: List[str] = field(default_factory=list)
     # The question embedded once at the start, the configuration that made the
     # vector, and the question type guessed from similar past questions.
     question_embedding: Optional[List[float]] = None

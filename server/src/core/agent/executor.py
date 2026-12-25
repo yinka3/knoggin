@@ -44,7 +44,7 @@ from core.agent.formatters import (
     format_document_focus_context,
     format_documents_context,
 )
-from core.agent.notebook import NotebookApplyResult
+from core.agent.notebook import NotebookApplyResult, RunNotebook
 from core.agent.notebook_visibility import describe_calls
 from core.agent.prompt_budget import (
     PromptBudgetExceeded,
@@ -693,6 +693,7 @@ class AgentExecutor:
     ) -> InternalAgentStreamEvent:
         if self._answer_was_plain:
             await self._recover_citations(content)
+        self._log_lesson_check()
         artifact = self._complete_artifact(content, artifact)
         response = self._wrap_final_response(
             content=content,
@@ -704,6 +705,36 @@ class AgentExecutor:
         await self._record_brain_outcome()
         await self._record_salience()
         return response
+
+    def _log_lesson_check(self) -> None:
+        """Log whether an answer shown a domain lesson cited a primary source.
+
+        Only a measurement: a domain lesson says a kind of claim was wrong
+        before, and the fix is to read what was said, not Knoggin's summary
+        of it. The tally per model shows whether code should require it.
+        """
+
+        lessons = list(getattr(self.ctx, "brain_lesson_handles", None) or [])
+        if not lessons:
+            return
+        primary = sum(
+            1 for reference in self.ctx.cited_references
+            if RunNotebook.is_primary_reference(reference)
+        )
+        followed = {
+            handle for handle, item_id in self.ctx.brain_handles.items()
+            if item_id in set(self.ctx.brain_items_used)
+        }
+        logger.info(
+            "Brain lesson check: model={} lessons={} cited_lessons={} "
+            "primary_sources={} met={} plain={}",
+            self.ctx.model or self.llm.agent_model,
+            ",".join(lessons),
+            ",".join(handle for handle in lessons if handle in followed) or "none",
+            primary,
+            "yes" if primary else "no",
+            "yes" if self._answer_was_plain else "no",
+        )
 
     async def _recover_citations(self, content: str) -> None:
         """Name what a plain-text answer relied on; its text stays as streamed.
@@ -1738,6 +1769,7 @@ class AgentExecutor:
         self.ctx.working_memory = memory.text()
         self.ctx.brain_items_shown = memory.shown_item_ids
         self.ctx.brain_handles = memory.handles
+        self.ctx.brain_lesson_handles = memory.lesson_handles
 
     async def _guess_question_type(self, store: BrainStore) -> None:
         """Embed the question once and guess its type from similar past ones.

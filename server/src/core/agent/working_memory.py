@@ -43,6 +43,8 @@ class WorkingMemory:
     # Items shown; the answer names the ones it followed by label (BR1).
     shown_item_ids: List[str] = field(default_factory=list)
     handles: Dict[str, str] = field(default_factory=dict)
+    # The domain lessons among them, by label.
+    lesson_handles: List[str] = field(default_factory=list)
 
     def text(self) -> str:
         return "\n".join(self.lines)
@@ -132,6 +134,7 @@ def select_working_memory(
     )[:_MAX_DOMAINS]
     for item in domains:
         add(item, f"{item['payload']['topic']}: {item['payload']['lesson']}")
+        memory.lesson_handles.append(f"BR{len(memory.lines)}")
 
     best_tools: Dict[str, Dict[str, Any]] = {}
     for item in track:
