@@ -74,16 +74,24 @@ def scripted_run():
     ]
 
 
-async def capture_a_run(monkeypatch):
-    run = make_run(limits=AgentRunLimits(max_attempts=3, max_calls=3))
+async def capture_a_run(monkeypatch, *, visibility=None, script=None, results=None):
+    run = make_run(
+        # One more step and call when a script adds a step.
+        limits=AgentRunLimits(
+            max_attempts=3 if script is None else 4, max_calls=3 if script is None else 4,
+        ),
+        notebook_visibility=visibility is not None,
+    )
+    results = iter(results) if results is not None else None
     capture = MemoryCapture(run)
     executor = AgentExecutor(
-        run, ScriptedLLM(scripted_run()), SimpleNamespace(document_service=None),
+        run, ScriptedLLM(script or scripted_run()), SimpleNamespace(document_service=None),
         capture=capture,
+        **({"visibility": visibility} if visibility is not None else {}),
     )
 
     async def evidence_result(*_args):
-        return RAW
+        return next(results) if results is not None else RAW
 
     monkeypatch.setattr("core.agent.executor.execute_tool", evidence_result)
     [event async for event in executor.execute()]
@@ -120,7 +128,7 @@ async def test_a_prompt_change_shows_as_a_per_step_token_delta(monkeypatch):
     original = prompt_context.build_evidence_context
     monkeypatch.setattr(
         "core.agent.executor.build_evidence_context",
-        lambda ctx: original(ctx) + " EXTRA" * 50,
+        lambda ctx, *args: original(ctx, *args) + " EXTRA" * 50,
     )
 
     report = await replay(recorded, count_tokens=words)
@@ -196,3 +204,31 @@ async def test_recorded_replay_stops_when_it_needs_a_step_the_run_never_took(mon
     assert report["replay"]["divergence"]["reason"] == (
         "the replay took a step the original run did not"
     )
+
+
+async def test_a_run_captured_with_notebook_levels_replays_with_the_same_levels(monkeypatch):
+    from common.schema.jev import JevPolicy
+    from core.agent.notebook_visibility import NotebookVisibility
+    from tests.unit.core.agent.test_notebook_visibility import FakeJev
+
+    visibility = NotebookVisibility(
+        FakeJev({"M1": "hide"}), JevPolicy(visibility_mode="active"),
+    )
+    search_again = [
+        tool_call_event("search_knowledge_messages", '{"query": "other"}', "search-2"),
+        completed_event(),
+    ]
+    script = scripted_run()
+    script.insert(1, search_again)
+    other = {"data": [{"id": "message-2", "message": "Unrelated", "score": 0.5}]}
+    recorded = await capture_a_run(
+        monkeypatch, visibility=visibility, script=script, results=[RAW, other],
+    )
+    # The step after the record stopped being fresh hid it.
+    levels = [step.step["visibility"].get("levels") for step in recorded.steps()]
+    assert list(levels[2].values()) == ["hide"]
+
+    report = await replay(recorded, model="recorded", tools="lenient", count_tokens=words)
+
+    assert report["replay"]["status"] == "answered"
+    assert [step["delta"] for step in report["steps"]] == [0, 0, 0, 0]

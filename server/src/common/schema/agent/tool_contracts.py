@@ -358,6 +358,33 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "show_notebook_records",
+            "description": (
+                "Show notebook records in full again. The notebook may hide or "
+                "shorten records this question seems not to need; it lists them "
+                "by handle at its top. Call this with those handles when you "
+                "need one; it shows from the next step for the rest of the run."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "handles": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "Record handles as the notebook shows them, such as M2 or D4.",
+                    }
+                },
+                "required": ["handles"],
+                "additionalProperties": False,
+            },
+            "tags": ["core"],
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "request_clarification",
             "description": (
                 "Use this tool ONLY when the user's request is completely ambiguous and you cannot resolve it yourself. "

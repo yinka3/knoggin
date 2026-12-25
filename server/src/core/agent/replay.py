@@ -315,6 +315,7 @@ def build_run(recorded: RecordedRun) -> AgentRun:
         ),
         current_participants=inputs.get("participants") or [],
         user_message_id=inputs.get("user_message_id"),
+        notebook_visibility=bool(inputs.get("notebook_visibility")),
     )
     run.working_memory = inputs.get("working_memory") or ""
     run.brain_items_shown = list(inputs.get("brain_items_shown") or [])
@@ -348,6 +349,7 @@ async def replay(
     """
 
     from core.agent.executor import AgentExecutor
+    from core.agent.notebook_visibility import RecordedVisibility
 
     steps = recorded.steps()
     inputs = recorded.inputs
@@ -359,6 +361,8 @@ async def replay(
     executor = AgentExecutor(
         run, llm, SimpleNamespace(document_service=None, postgres=None),
         take_steer=None,
+        # The notebook levels each step of the original run rendered with.
+        visibility=RecordedVisibility([step.step.get("visibility") for step in steps]),
     )
     briefings = [step.briefing or {} for step in steps] or [{}]
     steers = [list(step.step.get("steers") or []) for step in steps]

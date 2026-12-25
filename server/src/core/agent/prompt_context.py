@@ -355,10 +355,16 @@ def _bounded_result_text(data) -> str:
     )
 
 
-def build_evidence_context(evidence: AgentRun) -> str:
-    """Render the same bounded notebook projection used in model prompts."""
+def build_evidence_context(
+    evidence: AgentRun, visibility: dict[str, str] | None = None,
+) -> str:
+    """Render the same bounded notebook projection used in model prompts.
+
+    ``visibility`` holds this step's level per record, when it has one.
+    """
 
     return render_notebook(
         evidence.notebook,
         local_uuid_references=evidence.short_uuid_references,
+        visibility=visibility,
     )

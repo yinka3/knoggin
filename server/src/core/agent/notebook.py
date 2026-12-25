@@ -236,6 +236,16 @@ class RunNotebook:
             raise ValueError(f"unknown notebook section: {section}")
         return tuple(deepcopy(self._section_values(section)))
 
+    def section_records(self, section: str) -> tuple[tuple[str, dict[str, Any]], ...]:
+        """Detached (reference, record) pairs of one section, in notebook order."""
+
+        if section not in _ALL_SECTIONS:
+            raise ValueError(f"unknown notebook section: {section}")
+        return tuple(
+            (reference, deepcopy(self._records[section][reference]))
+            for reference in self._orders[section]
+        )
+
     @property
     def entity_pages(self) -> dict[str, dict[str, Any]]:
         return deepcopy(self._entity_pages)

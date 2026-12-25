@@ -30,6 +30,7 @@ def make_run(
     initial_source_candidates=None,
     user_query="What changed?",
     document_selection_context=None,
+    notebook_visibility=False,
 ):
     return AgentRun.open(
         user_name="ada",
@@ -56,6 +57,7 @@ def make_run(
         research_profile=research_profile,
         initial_source_candidates=initial_source_candidates,
         document_selection_context=document_selection_context,
+        notebook_visibility=notebook_visibility,
     )
 
 

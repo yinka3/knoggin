@@ -507,6 +507,12 @@ class AgentRun:
     brain_vocabulary: Optional[Tuple[Dict[str, Any], ...]] = None
     pending_vocabulary: List[Tuple[str, str, str]] = field(default_factory=list)
     vocabulary_applied: List[Tuple[str, str]] = field(default_factory=list)
+    # Per-question notebook visibility (core.agent.notebook_visibility): on
+    # for this run, the records tool results added since the last step, and
+    # the records the agent asked to see again with show_notebook_records.
+    notebook_visibility: bool = False
+    fresh_references: Set[str] = field(default_factory=set)
+    reopened_references: Set[str] = field(default_factory=set)
     usage: StreamUsage = field(default_factory=_empty_usage)
     final_content: Optional[str] = None
     sealed: bool = False
@@ -542,6 +548,7 @@ class AgentRun:
         last_turn_at: Optional[datetime] = None,
         initial_source_candidates: Optional[List[SourceReferenceCandidate]] = None,
         user_message_id: Optional[int] = None,
+        notebook_visibility: bool = False,
     ) -> "AgentRun":
         """Open an agent run with a fixed scope and policy snapshot."""
 
@@ -582,6 +589,16 @@ class AgentRun:
         blocked = (
             research_run_blocked_tool_names() if research else RESEARCH_ONLY_TOOL_NAMES
         )
+        if not notebook_visibility:
+            # Nothing is hidden or shortened, so there is nothing to reopen.
+            blocked = blocked | {"show_notebook_records"}
+        elif effective_enabled_tools is not None:
+            # A hidden record must stay reachable, whatever tools were chosen.
+            effective_enabled_tools = (
+                *effective_enabled_tools,
+                *(() if "show_notebook_records" in effective_enabled_tools
+                  else ("show_notebook_records",)),
+            )
         if blocked:
             effective_enabled_tools = tuple(
                 name for name in (
@@ -636,6 +653,7 @@ class AgentRun:
             last_turn_at=effective_last_turn_at,
             initial_source_candidates=effective_initial_source_candidates,
             user_message_id=user_message_id,
+            notebook_visibility=notebook_visibility,
         )
 
     @classmethod
@@ -1123,7 +1141,14 @@ class AgentRun:
         self._require_active()
         apply_result = self.notebook.apply(tool_name, result)
         self.new_evidence_gathered = self.new_evidence_gathered or apply_result.changed
+        self.fresh_references.update(apply_result.references)
         return apply_result
+
+    def take_fresh_references(self) -> Set[str]:
+        """The records tool results added or returned again since last asked."""
+
+        fresh, self.fresh_references = self.fresh_references, set()
+        return fresh
 
     def note_episode_results(self, tool_name: str, result: Dict) -> int | None:
         """Count Episodes this search returned that the run had not seen yet."""

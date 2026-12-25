@@ -13,7 +13,12 @@ from pydantic import (
     model_validator,
 )
 
-Capability = Literal["identity", "classification", "board", "relationship_support"]
+Capability = Literal[
+    "identity", "classification", "board", "relationship_support", "visibility"
+]
+CAPABILITIES = frozenset(
+    ("identity", "classification", "board", "relationship_support", "visibility")
+)
 Mode = Literal["disabled", "observe", "active"]
 Probability = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
 
@@ -35,6 +40,16 @@ class JevPolicy(JevModel):
     relationship_support_mode: Literal["disabled", "active"] = "disabled"
     relationship_support_min_choice_confidence: Probability = 0.85
     relationship_support_min_choice_probability: Probability = 0.8
+    # Notebook visibility: before an agent step, how much of each notebook
+    # record the model sees for this question. Only the rendering changes and
+    # a wrong level lasts one step (the agent can reopen a record), so there
+    # is no observe stage. Off until replayed runs show it helps.
+    visibility_mode: Literal["disabled", "active"] = "disabled"
+    visibility_min_choice_confidence: Probability = 0.7
+    # Its own budget per agent run, apart from ingestion's per-window one.
+    visibility_max_calls_per_run: int = Field(12, ge=1, le=100)
+    # The most one step waits for its levels; unanswered records show as usual.
+    visibility_step_seconds: float = Field(3, gt=0, le=30, allow_inf_nan=False)
     model: str = Field(
         "jev-1.13.0",
         pattern=r"^(?:jev-\d+\.\d+\.\d+|typesafe/jev-\d+\.\d+)$",
@@ -76,7 +91,7 @@ class JevPolicy(JevModel):
         return self
 
     def mode_for(self, capability: Capability) -> Mode:
-        if capability not in {"identity", "classification", "board", "relationship_support"}:
+        if capability not in CAPABILITIES:
             raise ValueError("Unknown JEV capability")
         return getattr(self, f"{capability}_mode")
 
@@ -154,13 +169,21 @@ class NoulAnswer(JevModel):
 Answer = Annotated[ChoiceAnswer | NoulAnswer, Field(discriminator="type")]
 
 
-class JevUsage(JevModel):
+class JevProviderModel(BaseModel):
+    """What the provider returns. Fields it adds later (OpenRouter's usage now
+    carries is_byok and cost_details) are ignored rather than failing every
+    call; the answers themselves are still checked strictly."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+
+class JevUsage(JevProviderModel):
     input_tokens: int = Field(ge=0, strict=True)
     output_tokens: int = Field(ge=0, strict=True)
     cost: float | None = Field(None, ge=0, allow_inf_nan=False)
 
 
-class JevResponse(JevModel):
+class JevResponse(JevProviderModel):
     model: str = Field(min_length=1)
     answers: dict[str, Answer]
     usage: JevUsage

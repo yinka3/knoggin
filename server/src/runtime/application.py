@@ -199,6 +199,7 @@ class ApplicationRuntime:
                 entity_maintenance_service=projects.entity_maintenance_service,
                 project_maintenance_service=projects.maintenance_service,
                 sandbox=sandbox,
+                jev_client=getattr(resources, "jev_client", None),
             )
             sessions = SessionManager(
                 resources=resources,

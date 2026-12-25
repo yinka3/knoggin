@@ -45,6 +45,7 @@ from core.agent.formatters import (
     format_documents_context,
 )
 from core.agent.notebook import NotebookApplyResult
+from core.agent.notebook_visibility import describe_calls
 from core.agent.prompt_budget import (
     PromptBudgetExceeded,
     allocate_memory,
@@ -192,6 +193,7 @@ class AgentExecutor:
         aac_budget: object | None = None,
         take_steer: Callable[[], Awaitable[dict | None]] | None = None,
         capture: RunCapture | None = None,
+        visibility: Any | None = None,
     ):
         self.ctx = ctx
         self.llm = llm
@@ -203,6 +205,13 @@ class AgentExecutor:
         self._step_output: dict | None = None
         self._capture_steers: list[str] = []
         self._captured_calls: set[str] = set()
+        # Per-question notebook visibility (NotebookVisibility), when the run
+        # has it: this step's level per record, and the agent's last calls.
+        self._visibility = (
+            visibility if visibility is not None and ctx.notebook_visibility else None
+        )
+        self._visibility_levels: dict[str, str] | None = None
+        self._visibility_intent = ""
         self._on_successful_completion = on_successful_completion
         self._aac_budget = aac_budget
         self._take_steer = take_steer
@@ -354,11 +363,13 @@ class AgentExecutor:
                     self._capture_steers.append(steer["instruction"])
                     yield {"event": "steer_applied", "data": {"steer_id": steer["steer_id"]}}
 
+            visibility_report = await self._score_visibility(phase)
             self._capture_step(
                 phase, current_model, current_reasoning,
                 gap_review=is_deep_research_gap_review,
                 synthesis=is_final_synthesis,
                 briefing=(project_brief, project_context, documents_context),
+                visibility=visibility_report,
             )
 
             # Call LLM for this step
@@ -584,6 +595,7 @@ class AgentExecutor:
                             "fast-path tool transition."
                         )
 
+                    self._visibility_intent = describe_calls(pending_tool_calls)
                     async for tool_event in self._execute_tools(
                         pending_tool_calls,
                         current_results,
@@ -941,7 +953,10 @@ class AgentExecutor:
         counter = counter if callable(counter) else None
         parts = {
             "project_context": project_context,
-            "run_notebook": (build_evidence_context(self.ctx) if self.ctx.has_any() else ""),
+            "run_notebook": (
+                build_evidence_context(self.ctx, getattr(self, "_visibility_levels", None))
+                if self.ctx.has_any() else ""
+            ),
             "selected_notebook": (
                 self.ctx.selected_notebook["context"] if self.ctx.selected_notebook else ""
             ),
@@ -1804,12 +1819,33 @@ class AgentExecutor:
             "selected_notebook": ctx.selected_notebook,
             "participants": ctx.current_participants,
             "user_message_id": ctx.user_message_id,
+            "notebook_visibility": ctx.notebook_visibility,
             "notebook": ctx.notebook.as_dict() if ctx.has_any() else None,
         })
+
+    async def _score_visibility(self, phase: _AgentPhase) -> dict | None:
+        """This step's notebook levels; on any failure every record shows as usual."""
+
+        self._visibility_levels = None
+        if self._visibility is None:
+            return None
+        try:
+            step = await self._visibility.levels_for_step(
+                self.ctx, phase=phase.value, intent=self._visibility_intent,
+            )
+        except Exception:
+            logger.warning(
+                "AgentExecutor: notebook visibility failed; showing records as usual.",
+                exc_info=True,
+            )
+            return None
+        self._visibility_levels = step.levels or None
+        return step.report
 
     def _capture_step(
         self, phase: _AgentPhase, model: Optional[str], reasoning: str, *,
         gap_review: bool, synthesis: bool, briefing: tuple[str, str, str],
+        visibility: dict | None = None,
     ) -> None:
         """Record how this step calls the model; the previous step's output first."""
 
@@ -1825,6 +1861,7 @@ class AgentExecutor:
             "gap_review": gap_review,
             "synthesis": synthesis,
             "steers": self._capture_steers,
+            "visibility": visibility,
             "tools": [
                 (schema.get("function") or schema).get("name")
                 for schema in self._tool_schemas_for_phase(phase)
@@ -1913,6 +1950,10 @@ class AgentExecutor:
                 "cited_references": ctx.cited_references,
                 "question_type": ctx.question_type,
                 "brain_items_used": ctx.brain_items_used,
+                "visibility": (
+                    self._visibility.summary(ctx)
+                    if getattr(self, "_visibility", None) is not None else None
+                ),
             })
         except Exception:
             logger.exception("AgentExecutor: could not record the run capture")

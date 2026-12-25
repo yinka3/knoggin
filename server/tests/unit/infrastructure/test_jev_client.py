@@ -300,7 +300,16 @@ async def test_openrouter_decisions_response_and_dated_model_are_supported():
             "provider": "TypeSafe",
         }
     )
-    response["usage"]["cost"] = 0.0000042
+    # As OpenRouter sends it (December 2026): usage carries fields JEV does not.
+    response["usage"].update({
+        "cost": 0.0000042,
+        "is_byok": False,
+        "cost_details": {
+            "upstream_inference_cost": 0.0000042,
+            "upstream_inference_prompt_cost": 0.0000042,
+            "upstream_inference_completions_cost": 0,
+        },
+    })
 
     def handler(request):
         requests.append(request)

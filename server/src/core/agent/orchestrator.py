@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, AsyncGenerator, Dict, List, Optional
 
 from loguru import logger
 
+from common.api_keys import jev_api_key
 from common.exceptions import LLMBudgetExceededError, WorkspaceConflictError
 from common.schema.agent.research import ResearchMode, resolve_research_profile
 from common.schema.agent.settings import PromptMemoryBudget
@@ -23,6 +24,7 @@ from common.schema.document import (
 from common.schema.source.references import SourceReferenceCandidate
 from core.agent.agent_manager import AgentManager
 from core.agent.executor import AgentExecutor
+from core.agent.notebook_visibility import NotebookVisibility
 from core.agent.prompt_budget import fit_to_context
 from core.agent.run import AgentIdentity, AgentRun, AgentRunLimits
 from core.agent.run_capture import RunCapture
@@ -57,8 +59,10 @@ class AgentOrchestrator:
         entity_maintenance_service: EntityMaintenanceService | None = None,
         project_maintenance_service=None,
         sandbox=None,
+        jev_client=None,
     ):
         self._agent_manager = agent_manager
+        self._jev_client = jev_client
         self._config_manager = config_manager
         self._entity_maintenance_service = entity_maintenance_service
         self._project_maintenance_service = project_maintenance_service
@@ -82,6 +86,23 @@ class AgentOrchestrator:
         if llm is not None and hasattr(llm, "context_window"):
             budget = fit_to_context(budget, await llm.context_window(selected_model))
         return identity, selected_model, budget
+
+    def _notebook_visibility(self, config, llm) -> NotebookVisibility | None:
+        """Per-question notebook levels for this run, when JEV visibility is on."""
+
+        jev = getattr(config, "jev", None)
+        if (
+            self._jev_client is None
+            or jev is None
+            or getattr(jev, "visibility_mode", "disabled") != "active"
+            or not jev_api_key(jev.endpoint)
+        ):
+            return None
+        counter = getattr(llm, "count_tokens", None)
+        return NotebookVisibility(
+            self._jev_client, jev.capture_policy(),
+            token_counter=counter if callable(counter) else None,
+        )
 
     @staticmethod
     def _run_capture(config, context, tools, run, run_settings) -> RunCapture | None:
@@ -198,6 +219,7 @@ class AgentOrchestrator:
             )
             if effective_enabled_tools is None:
                 effective_enabled_tools = list(config.developer_settings.tools.default_groups)
+            visibility = self._notebook_visibility(config, context.llm)
             run = AgentRun.open(
                 user_name=context.user_name,
                 project_id=context.project_id or "",
@@ -226,6 +248,7 @@ class AgentOrchestrator:
                     pasted_text_spans=pasted_text_spans,
                     selection_context=document_selection_context,
                 ),
+                **({"notebook_visibility": True} if visibility is not None else {}),
             )
 
             # Execution via AgentExecutor
@@ -236,6 +259,7 @@ class AgentOrchestrator:
                 tools,
                 **({"take_steer": take_steer} if take_steer is not None else {}),
                 **({"capture": capture} if capture is not None else {}),
+                **({"visibility": visibility} if visibility is not None else {}),
             )
 
             yield validate_agent_execution_event({

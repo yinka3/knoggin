@@ -60,6 +60,13 @@ _PREVIOUS_NOTEBOOK_PAGE_RUNTIME_INSTRUCTION = (
     "detail, and hide it again when that older context is no longer useful.]"
 )
 
+_NOTEBOOK_RECORDS_RUNTIME_INSTRUCTION = (
+    "[SYSTEM NOTICE: The notebook may hide or shorten records this question "
+    "seems not to need, and lists their handles at its top. Call "
+    "show_notebook_records with a handle when you need that record's text; do "
+    "not answer from a shortened record's preview alone.]"
+)
+
 _EPISODE_CHECK_RUNTIME_INSTRUCTION = (
     "[SYSTEM NOTICE: Use search_episodes for remembered history, decisions, or "
     "developments. It returns compact, evidence-backed summaries a page at a time, "
@@ -269,6 +276,11 @@ TOOL_DEFINITIONS = {
         "show_previous_notebook_page",
         default_limit=4,
         runtime_instruction=_PREVIOUS_NOTEBOOK_PAGE_RUNTIME_INSTRUCTION,
+    ),
+    "show_notebook_records": _definition(
+        "show_notebook_records",
+        default_limit=6,
+        runtime_instruction=_NOTEBOOK_RECORDS_RUNTIME_INSTRUCTION,
     ),
     "search_episodes": _definition(
         "search_episodes",
@@ -892,6 +904,24 @@ class Tools(
             "available": self.run_notebook.previous_page is not None,
             "show_previous": visible,
         }
+
+    async def show_notebook_records(self, handles: list[str]) -> dict:
+        """Show hidden or shortened notebook records in full from the next step."""
+
+        run = getattr(self, "agent_run", None)
+        if self.run_notebook is None or run is None:
+            raise ToolExecutionError(
+                "show_notebook_records", "The run notebook is unavailable.",
+            )
+        shown, unknown = [], []
+        for handle in handles:
+            reference = self.run_notebook.resolve_reference(handle)
+            if reference is None:
+                unknown.append(handle)
+            else:
+                run.reopened_references.add(reference)
+                shown.append(handle)
+        return {"shown": shown, "unknown": unknown}
 
     async def get_document_manifest(self):
         """Get indexed documents for prompt context."""

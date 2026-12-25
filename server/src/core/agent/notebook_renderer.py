@@ -64,9 +64,23 @@ _EPISODE_TEXT_LIMIT = 4_000
 # Items per Episode list (developments, updates, unresolved): high enough
 # that a recalled Episode is still shown whole.
 _EPISODE_LIST_ITEMS = 100
+# Per-question visibility (core.agent.notebook_visibility): how much of a
+# record a step shows. "long" is the usual rendering.
+VISIBILITY_LEVELS = ("hide", "short", "long", "full")
+# The sections a level applies to: the ones whose records carry passages.
+# Graph records, events and actions are one line each and always shown.
+VISIBILITY_SECTIONS = (
+    "messages", "documents", "episodes", "web_reads", "file_passages", "command_outputs",
+)
+_SHORT_PREVIEW_CHARS = 160
+# "full" lifts the display clip, but not without bound: the prompt budget
+# trims the notebook from its end, so one huge record could push out others.
+_FULL_PASSAGE_FACTOR = 2
+_SHORTENED_MARK = " …[shortened]"
 
 NOTEBOOK_TEMPLATE = """RUN NOTEBOOK
 {% if summary.text %}Summary: {{ summary.text }}{% if summary.references %} ({{ summary.references|join(', ') }}){% endif %}
+{% endif %}{% if hidden or shortened %}Shown briefly for this question:{% if hidden %} hidden {{ hidden|join(', ') }}{% endif %}{% if hidden and shortened %};{% endif %}{% if shortened %} shortened {{ shortened|join(', ') }}{% endif %}. Call show_notebook_records with their handles to see them in full.
 {% endif %}{% if entity_pages %}
 Entity pages:
 {% for page in entity_pages %}- {{ page.reference }}{% if page.name %} {{ page.name }}{% endif %}
@@ -615,9 +629,21 @@ def _record_list(
     *,
     section: str,
     passage_limit: int = _PASSAGE_TEXT_LIMIT,
+    levels: Mapping[str, str] | None = None,
+    brief: dict[str, list[str]] | None = None,
 ) -> list[dict[str, Any]]:
     values = []
     for reference, record in records.items():
+        level = (
+            (levels or {}).get(reference, "long")
+            if section in VISIBILITY_SECTIONS else "long"
+        )
+        if level == "hide":
+            # Listed by handle on the notebook's first lines instead.
+            if brief is not None:
+                brief["hidden"].append(localizer.reference(reference))
+            continue
+        limit = passage_limit * _FULL_PASSAGE_FACTOR if level == "full" else passage_limit
         item = deepcopy(record)
         item["reference"] = localizer.reference(reference)
         item["details"] = _public_details(item, localizer)
@@ -699,7 +725,7 @@ def _record_list(
                     for context in item["context"]
                     if isinstance(context, dict) and context.get("content")
                 )
-            item["content"], display_clipped = _passage_text(content, passage_limit)
+            item["content"], display_clipped = _passage_text(content, limit)
             item["name"] = _safe_text(
                 item.get("document_name") or item.get("original_name") or ""
             )
@@ -717,7 +743,7 @@ def _record_list(
             item["snippet"] = _safe_text(item.get("snippet") or "")
             if section == "web_reads":
                 item["content"], display_clipped = _passage_text(
-                    item.get("content") or "", passage_limit
+                    item.get("content") or "", limit
                 )
                 item["locator"] = _result_locator(item)
                 item["continuation"] = _source_continuation(
@@ -730,13 +756,32 @@ def _record_list(
         elif section == "file_passages":
             item["path"] = _safe_text(item.get("relative_path") or "")
             item["locator"] = _result_locator(item)
-            item["content"], _ = _passage_text(item.get("content") or "", passage_limit)
+            item["content"], _ = _passage_text(item.get("content") or "", limit)
         elif section == "command_outputs":
             item["command"] = _safe_text(item.get("command") or "")
             item["workspace"] = _safe_text(item.get("workspace") or "")
-            item["content"], _ = _passage_text(item.get("content") or "", passage_limit)
+            item["content"], _ = _passage_text(item.get("content") or "", limit)
+        if level == "short":
+            _shorten(item, section)
+            if brief is not None:
+                brief["shortened"].append(item["reference"])
         values.append(item)
     return values
+
+
+def _shorten(item: dict[str, Any], section: str) -> None:
+    """Keep a record's header and the start of its text."""
+
+    field = "summary" if section == "episodes" else "content"
+    text = str(item.get(field) or "")
+    item[field] = _safe_text(text, limit=_SHORT_PREVIEW_CHARS) + _SHORTENED_MARK
+    item["continuation"] = ""
+    if section == "episodes":
+        for key in (
+            "developments", "updates", "unresolved", "relationship_lines",
+            "event_lines", "support",
+        ):
+            item[key] = []
 
 
 def _render_context(
@@ -744,6 +789,7 @@ def _render_context(
     *,
     local_uuid_references: Mapping[str, str] | None = None,
     handle_prefix: str = "",
+    visibility: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     snapshot = notebook.as_dict()
     localizer = _ReferenceLocalizer(
@@ -755,6 +801,8 @@ def _render_context(
     evidence = snapshot["evidence"]
     web = evidence["web"]
     passage_limit = notebook.capacity.max_passage_chars
+    brief: dict[str, list[str]] = {"hidden": [], "shortened": []}
+    leveled = {"levels": visibility, "brief": brief}
     observation_supports = [
         item
         for item in _record_list(
@@ -801,7 +849,35 @@ def _render_context(
         item.setdefault("when", "")
         possible_next_steps.append(item)
 
+    sections = {
+        "episodes": _record_list(
+            knowledge["episodes"], localizer, section="episodes", **leveled
+        ),
+        "messages": _record_list(
+            evidence["messages"], localizer, section="messages",
+            passage_limit=passage_limit, **leveled,
+        ),
+        "documents": _record_list(
+            evidence["documents"], localizer, section="documents",
+            passage_limit=passage_limit, **leveled,
+        ),
+        "web_reads": _record_list(
+            web["reads"], localizer, section="web_reads", passage_limit=passage_limit,
+            **leveled,
+        ),
+        "file_passages": _record_list(
+            evidence["files"], localizer, section="file_passages",
+            passage_limit=passage_limit, **leveled,
+        ),
+        "command_outputs": _record_list(
+            evidence["commands"], localizer, section="command_outputs",
+            passage_limit=passage_limit, **leveled,
+        ),
+    }
     return {
+        **sections,
+        "hidden": brief["hidden"],
+        "shortened": brief["shortened"],
         "summary": {
             "text": _safe_text(snapshot["summary"].get("text") or ""),
             "references": [
@@ -817,31 +893,11 @@ def _render_context(
         "activities": _record_list(
             knowledge["activities"], localizer, section="activities"
         ),
-        "episodes": _record_list(knowledge["episodes"], localizer, section="episodes"),
         "events": _record_list(knowledge["events"], localizer, section="events"),
         "paths": _record_list(knowledge["paths"], localizer, section="paths"),
-        "messages": _record_list(
-            evidence["messages"], localizer, section="messages",
-            passage_limit=passage_limit,
-        ),
-        "documents": _record_list(
-            evidence["documents"], localizer, section="documents",
-            passage_limit=passage_limit,
-        ),
         "observation_supports": observation_supports,
         "web_discoveries": _record_list(
             web["discoveries"], localizer, section="web_discoveries"
-        ),
-        "web_reads": _record_list(
-            web["reads"], localizer, section="web_reads", passage_limit=passage_limit,
-        ),
-        "file_passages": _record_list(
-            evidence["files"], localizer, section="file_passages",
-            passage_limit=passage_limit,
-        ),
-        "command_outputs": _record_list(
-            evidence["commands"], localizer, section="command_outputs",
-            passage_limit=passage_limit,
         ),
         "actions": actions,
         "possible_next_steps": possible_next_steps,
@@ -855,6 +911,17 @@ def rendered_handles(notebook: RunNotebook) -> dict[str, str]:
     return {handle: reference for reference, handle in localizer._handles.items()}
 
 
+def record_handles(
+    notebook: RunNotebook, *, local_uuid_references: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """The handle the prompt shows for each record, by record reference."""
+
+    localizer = _ReferenceLocalizer(
+        notebook.as_dict(), local_uuid_references=local_uuid_references,
+    )
+    return dict(localizer._handles)
+
+
 def render_notebook(
     notebook: RunNotebook,
     *,
@@ -863,8 +930,13 @@ def render_notebook(
     template: str = NOTEBOOK_TEMPLATE,
     environment_factory: Callable[[], Environment] = notebook_environment,
     handle_prefix: str = "",
+    visibility: Mapping[str, str] | None = None,
 ) -> str:
-    """Render a bounded model-facing notebook view without changing state."""
+    """Render a bounded model-facing notebook view without changing state.
+
+    ``visibility`` maps record references to a level (VISIBILITY_LEVELS) for
+    this step; records without one, and the previous page, show as usual.
+    """
 
     if not isinstance(notebook, RunNotebook):
         raise TypeError("render_notebook expects a RunNotebook")
@@ -876,6 +948,7 @@ def render_notebook(
                 notebook,
                 local_uuid_references=local_uuid_references,
                 handle_prefix=handle_prefix,
+                visibility=visibility,
             )
         )
         .strip()
@@ -901,6 +974,9 @@ def render_notebook(
 
 __all__ = [
     "NOTEBOOK_TEMPLATE",
+    "VISIBILITY_LEVELS",
+    "VISIBILITY_SECTIONS",
+    "record_handles",
     "notebook_environment",
     "render_notebook",
 ]
