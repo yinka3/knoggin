@@ -131,6 +131,28 @@ async def test_a_listed_tool_called_without_loading_runs_and_stays_shown():
     assert "list_project_files" in names(llm.calls[1])
 
 
+async def test_a_listed_tool_the_notebook_suggests_next_is_shown():
+    # A live tiered run found two people, was told to call
+    # get_entity_relationships, could not, and gave up.
+    class EntityTools(StepTools):
+        async def search_knowledge_entities(self, **_kwargs):
+            return [{"id": 101, "canonical_name": "Ada", "type": "person", "aliases": []}]
+
+    run = make_run(tiered_tools=True)
+    llm = ScriptedLLM([
+        [tool_call_event("search_knowledge_entities", '{"query": "Ada"}', "entities-1"),
+         completed_event()],
+        # Spare answers: the run may want another step before it accepts one.
+        answer("submit-1"), answer("submit-2"), answer("submit-3"),
+    ])
+
+    [event async for event in AgentExecutor(run, llm, EntityTools(document_service=None)).execute()]
+
+    assert "get_entity_relationships" not in names(llm.calls[0])
+    assert "get_entity_relationships" in names(llm.calls[1])
+    assert "get_entity_relationships" in run.loaded_tools
+
+
 async def test_a_tool_the_run_does_not_have_cannot_be_loaded():
     run = make_run(tiered_tools=True, enabled_tools=["search_knowledge_messages"])
 

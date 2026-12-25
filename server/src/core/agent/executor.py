@@ -366,6 +366,7 @@ class AgentExecutor:
                     yield {"event": "steer_applied", "data": {"steer_id": steer["steer_id"]}}
 
             visibility_report = await self._score_visibility(phase)
+            self._load_hinted_tools(phase)
             self._capture_step(
                 phase, current_model, current_reasoning,
                 gap_review=is_deep_research_gap_review,
@@ -795,6 +796,21 @@ class AgentExecutor:
             self.ctx.loaded_tools.update(
                 call.name for call in tool_calls if not is_always_shown(call.name)
             )
+
+    def _load_hinted_tools(self, phase: _AgentPhase) -> None:
+        """A listed tool the notebook suggests as a next step stays shown: a
+        step told to call get_entity_relationships must be able to."""
+
+        if not self._tiered(phase):
+            return
+        hints = getattr(getattr(self.ctx, "notebook", None), "possible_next_steps", None) or []
+        callable_names = {
+            schema["function"]["name"] for schema in self._callable_tool_schemas(phase)
+        }
+        for hint in hints:
+            name = hint.get("tool") if isinstance(hint, dict) else None
+            if name in callable_names and not is_always_shown(name):
+                self.ctx.loaded_tools.add(name)
 
     def _callable_tool_schemas(self, phase: _AgentPhase) -> list[dict]:
         """Return the tools a step of this phase may call."""
