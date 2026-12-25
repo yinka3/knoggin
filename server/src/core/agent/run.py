@@ -369,6 +369,18 @@ class AgentRunLimits:
             ),
         )
 
+    def for_quick_answer(self) -> "AgentRunLimits":
+        """Half the steps and calls, for a user who asked for a quick answer."""
+
+        return replace(
+            self,
+            max_calls=max(2, self.max_calls // 2),
+            max_attempts=max(2, self.max_attempts // 2),
+            tool_limits=tuple(
+                (name, max(1, limit // 2)) for name, limit in self.tool_limits
+            ),
+        )
+
     def for_research_profile(self, profile: ResearchProfile) -> "AgentRunLimits":
         """Scale the existing executor budget for a selected research mode."""
 
@@ -513,6 +525,11 @@ class AgentRun:
     # for this run, the records tool results added since the last step, and
     # the records the agent asked to see again with show_notebook_records.
     notebook_visibility: bool = False
+    # The user asked for a quick answer (core.agent.run_settings_choice):
+    # each step reasons one level less.
+    quick_answer: bool = False
+    # How JEV chose this run's depth from the user's words, for the capture.
+    settings_choice: Optional[Dict[str, Any]] = None
     fresh_references: Set[str] = field(default_factory=set)
     reopened_references: Set[str] = field(default_factory=set)
     usage: StreamUsage = field(default_factory=_empty_usage)
@@ -551,6 +568,7 @@ class AgentRun:
         initial_source_candidates: Optional[List[SourceReferenceCandidate]] = None,
         user_message_id: Optional[int] = None,
         notebook_visibility: bool = False,
+        quick_answer: bool = False,
     ) -> "AgentRun":
         """Open an agent run with a fixed scope and policy snapshot."""
 
@@ -656,6 +674,7 @@ class AgentRun:
             initial_source_candidates=effective_initial_source_candidates,
             user_message_id=user_message_id,
             notebook_visibility=notebook_visibility,
+            quick_answer=quick_answer,
         )
 
     @classmethod

@@ -71,6 +71,13 @@ This README covers the rules the route list cannot show.
   `message_delta`, `tool`, `source_added`, `usage_updated`, `steer_applied`,
   then one of `run_completed`, `clarification_required`, `run_cancelled`, or
   `run_failed`. Every event carries `run_id` and a `sequence`.
+- A run sent without `research_mode` may have its depth chosen from the
+  user's words ("quick answer", "go deeper") when `jev.settings_mode` is
+  `active`. It then starts with `run_settings_chosen`: `depth` (`quick`,
+  `research` or `deep_research`), the `research_mode` it runs in, JEV's
+  `confidence`, and, when the user seemed to ask for it from now on, a
+  `proposed_default` that is never saved by itself. To undo it, send the run
+  again with `research_mode` set.
 - **Reconnecting:** a run keeps going for `run_events.unwatched_run_grace_seconds`
   (default 120) after its last viewer disconnects. Resume with
   `GET .../runs/{run_id}/events?after={last_sequence}`. If nobody reconnects in

@@ -220,6 +220,22 @@ class PromptBudgetSelectedEvent(_StrictStreamDict):
     data: PromptBudgetSelectedData
 
 
+class RunSettingsChosenData(_StrictStreamDict):
+    """JEV chose this run's depth from the user's words; the client can
+    offer to undo it by sending the run again with a research mode."""
+
+    depth: Literal["quick", "research", "deep_research"]
+    research_mode: ResearchMode
+    confidence: float
+    # A lasting change the user seemed to ask for; never saved by itself.
+    proposed_default: NotRequired[str]
+
+
+class RunSettingsChosenEvent(_StrictStreamDict):
+    event: Literal["run_settings_chosen"]
+    data: RunSettingsChosenData
+
+
 # These events are engine-internal. API routes translate them into public
 # HTTP/SSE events rather than serializing this union directly.
 AgentExecutionEvent = Union[
@@ -235,6 +251,7 @@ AgentExecutionEvent = Union[
     ErrorEvent,
     SteerAppliedEvent,
     PromptBudgetSelectedEvent,
+    RunSettingsChosenEvent,
 ]
 
 AgentStreamEvent = Union[InternalAgentStreamEvent, AgentExecutionEvent]

@@ -66,6 +66,12 @@ async def _events(raw: AsyncIterator, run_id: str, *, runtime=None, session=None
                 }
             elif name == "steer_applied":
                 event, public = "steer_applied", {"steer_id": data["steer_id"]}
+            elif name == "run_settings_chosen":
+                event, public = "run_settings_chosen", {
+                    key: data[key]
+                    for key in ("depth", "research_mode", "confidence", "proposed_default")
+                    if key in data
+                }
             elif name == "decision_required":
                 event, public = "decision_required", {
                     key: data.get(key) for key in (

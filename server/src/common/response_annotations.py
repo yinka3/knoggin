@@ -10,6 +10,9 @@ from collections.abc import Collection
 FORGOTTEN_EXCERPT = "[Forgotten at the user’s request.]"
 
 
+ANNOTATIONS_HEADING = "\n\n**Response excerpts I am referring to:**\n"
+
+
 def with_annotations(
     text: str,
     annotations: list[dict] | None,
@@ -24,7 +27,13 @@ def with_annotations(
         f"{FORGOTTEN_EXCERPT if item['message_id'] in forgotten else item['quote']}"
         for item in annotations
     )
-    return f"{text}\n\n**Response excerpts I am referring to:**\n{quoted}"
+    return f"{text}{ANNOTATIONS_HEADING}{quoted}"
+
+
+def without_annotations(text: str) -> str:
+    """The user's text alone, without the response excerpts added to it."""
+
+    return text.split(ANNOTATIONS_HEADING, 1)[0]
 
 
 def redact_forgotten(annotations: object, forgotten: Collection[int]) -> object:

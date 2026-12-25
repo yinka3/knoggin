@@ -14,11 +14,13 @@ from pydantic import (
 )
 
 Capability = Literal[
-    "identity", "classification", "board", "relationship_support", "visibility"
+    "identity", "classification", "board", "relationship_support", "visibility",
+    "settings",
 ]
-CAPABILITIES = frozenset(
-    ("identity", "classification", "board", "relationship_support", "visibility")
-)
+CAPABILITIES = frozenset((
+    "identity", "classification", "board", "relationship_support", "visibility",
+    "settings",
+))
 Mode = Literal["disabled", "observe", "active"]
 Probability = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
 
@@ -50,6 +52,20 @@ class JevPolicy(JevModel):
     visibility_max_calls_per_run: int = Field(12, ge=1, le=100)
     # The most one step waits for its levels; unanswered records show as usual.
     visibility_step_seconds: float = Field(3, gt=0, le=30, allow_inf_nan=False)
+    # Run settings from what the user says ("quick answer", "go deeper"), for
+    # a run whose research mode the user did not choose. Observe logs the
+    # choice without using it. Only the user's own words are asked about.
+    settings_mode: Mode = "disabled"
+    # "Is this message asking to change how the agent works?" must be this
+    # likely before the depth is asked at all.
+    settings_min_check_noul: Probability = 0.8
+    # A lighter run applies on less confidence than a heavier one.
+    settings_min_decrease_confidence: Probability = 0.7
+    settings_min_increase_confidence: Probability = 0.85
+    # The deepest mode JEV may pick on its own; a deeper ask stops here.
+    settings_max_auto_mode: Literal["normal", "research", "deep_research"] = "research"
+    # The most a run's start waits for the choice.
+    settings_seconds: float = Field(2, gt=0, le=30, allow_inf_nan=False)
     model: str = Field(
         "jev-1.13.0",
         pattern=r"^(?:jev-\d+\.\d+\.\d+|typesafe/jev-\d+\.\d+)$",

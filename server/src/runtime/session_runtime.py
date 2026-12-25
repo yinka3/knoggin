@@ -530,7 +530,8 @@ class SessionRuntime:
         document_focus: Optional[DocumentFocus] = None,
         pasted_text_spans: Optional[List[Dict]] = None,
         idempotency_key: Optional[str] = None,
-        research_mode: ResearchMode = "normal",
+        # None: not chosen; the user's words may choose it (run_settings_choice).
+        research_mode: ResearchMode | None = None,
         selected_notebook: dict | None = None,
         run_id: str | None = None,
         extra_web_reads: int = 0,
@@ -737,7 +738,7 @@ class SessionRuntime:
         enabled_tools: Optional[List[str]],
         document_focus: Optional[DocumentFocus],
         pasted_text_spans: Optional[List[Dict]],
-        research_mode: ResearchMode,
+        research_mode: ResearchMode | None,
         selected_notebook: dict | None,
         run_settings: SessionRunSettings,
         run_id: str,
@@ -1130,7 +1131,7 @@ class SessionRuntime:
         enabled_tools: list[str] | None,
         document_focus: DocumentFocus | None,
         pasted_text_spans: list[dict] | None,
-        research_mode: ResearchMode,
+        research_mode: ResearchMode | None,
         selected_notebook: dict | None = None,
     ) -> str:
         """Hash the caller-controlled inputs for one logical submission."""

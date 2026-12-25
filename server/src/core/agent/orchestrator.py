@@ -28,6 +28,7 @@ from core.agent.notebook_visibility import NotebookVisibility
 from core.agent.prompt_budget import fit_to_context
 from core.agent.run import AgentIdentity, AgentRun, AgentRunLimits
 from core.agent.run_capture import RunCapture
+from core.agent.run_settings_choice import SettingsChoice, choose_run_settings
 from core.agent.sources.document_selection import build_document_selection_candidate
 from core.agent.sources.pasted_text import build_pasted_text_candidates
 from core.agent.tools.registry import Tools
@@ -87,6 +88,31 @@ class AgentOrchestrator:
             budget = fit_to_context(budget, await llm.context_window(selected_model))
         return identity, selected_model, budget
 
+    async def _choose_run_settings(
+        self, config, message: str, pasted_text_spans,
+    ) -> SettingsChoice | None:
+        """JEV's depth for a run the user set no mode for, when that is on.
+        Never fails a run: without JEV the run is the usual one."""
+
+        jev = getattr(config, "jev", None)
+        if (
+            self._jev_client is None
+            or jev is None
+            or getattr(jev, "settings_mode", "disabled") == "disabled"
+            or not jev_api_key(jev.endpoint)
+        ):
+            return None
+        try:
+            return await choose_run_settings(
+                self._jev_client, jev.capture_policy(), message,
+                pasted_text_spans=pasted_text_spans,
+            )
+        except Exception:
+            logger.opt(exception=True).warning(
+                "Run settings: JEV choice failed; using the usual run."
+            )
+            return None
+
     def _notebook_visibility(self, config, llm) -> NotebookVisibility | None:
         """Per-question notebook levels for this run, when JEV visibility is on."""
 
@@ -139,7 +165,8 @@ class AgentOrchestrator:
         user_message_id: Optional[int] = None,
         pasted_text_spans: Optional[List[Dict]] = None,
         request_document_focus: Optional[DocumentFocus] = None,
-        research_mode: ResearchMode = "normal",
+        # None: the user chose no mode, and their words may (Proposal C).
+        research_mode: ResearchMode | None = None,
         selected_notebook: dict | None = None,
         run_settings=None,
         run_id: str | None = None,
@@ -163,7 +190,16 @@ class AgentOrchestrator:
             )
             defaults = run_settings if run_settings is not None else context
             limits = config.developer_settings.limits
-            research_profile = resolve_research_profile(research_mode)
+            settings_choice = (
+                await self._choose_run_settings(config, incoming_user_query, pasted_text_spans)
+                if research_mode is None else None
+            )
+            research_profile = resolve_research_profile(
+                research_mode if research_mode is not None
+                else settings_choice.research_mode if settings_choice is not None
+                else "normal"
+            )
+            quick = settings_choice is not None and settings_choice.quick
 
             # Identity & Persona
             if run_settings is not None and getattr(run_settings, "resolved_identity", None) is not None:
@@ -186,6 +222,8 @@ class AgentOrchestrator:
             ).for_research_profile(research_profile).with_extra_web_reads(
                 getattr(run_settings, "extra_web_reads", 0)
             )
+            if quick:
+                run_limits = run_limits.for_quick_answer()
             effective_temperature = (
                 agent_cfg.temperature
                 if agent_cfg and agent_cfg.temperature is not None
@@ -249,7 +287,10 @@ class AgentOrchestrator:
                     selection_context=document_selection_context,
                 ),
                 **({"notebook_visibility": True} if visibility is not None else {}),
+                **({"quick_answer": True} if quick else {}),
             )
+            if settings_choice is not None:
+                run.settings_choice = settings_choice.record
 
             # Execution via AgentExecutor
             capture = self._run_capture(config, context, tools, run, run_settings)
@@ -261,6 +302,18 @@ class AgentOrchestrator:
                 **({"capture": capture} if capture is not None else {}),
                 **({"visibility": visibility} if visibility is not None else {}),
             )
+
+            if settings_choice is not None and settings_choice.applied:
+                chosen = {
+                    "depth": settings_choice.depth,
+                    "research_mode": settings_choice.research_mode,
+                    "confidence": float(settings_choice.record.get("confidence") or 0),
+                }
+                if settings_choice.record.get("proposed_default"):
+                    chosen["proposed_default"] = settings_choice.record["proposed_default"]
+                yield validate_agent_execution_event(
+                    {"event": "run_settings_chosen", "data": chosen}
+                )
 
             yield validate_agent_execution_event({
                 "event": "prompt_budget_selected",

@@ -314,14 +314,14 @@ class AgentExecutor:
                     break
                 phase = _AgentPhase.SYNTHESIZE
                 current_model = self.ctx.model or self.llm.agent_model
-                current_reasoning = "high"
+                current_reasoning = self._reasoning("high")
                 logger.info("AgentExecutor: synthesizing the final response.")
             elif needs_deep_research_gap_review:
                 if not self.ctx.begin_deep_research_gap_review():
                     break
                 phase = _AgentPhase.PLAN
                 current_model = self.ctx.model or self.llm.agent_model
-                current_reasoning = "high"
+                current_reasoning = self._reasoning("high")
                 is_deep_research_gap_review = True
                 logger.info("AgentExecutor: reviewing deep-research evidence gaps.")
             elif not self.ctx.begin_attempt():
@@ -329,7 +329,7 @@ class AgentExecutor:
             elif self.ctx.attempt_count == 1 or needs_replan:
                 phase = _AgentPhase.PLAN
                 current_model = self.ctx.model or self.llm.agent_model
-                current_reasoning = "high"
+                current_reasoning = self._reasoning("high")
                 if needs_replan:
                     logger.info("AgentExecutor: replanning after an insufficient step.")
             else:
@@ -337,7 +337,7 @@ class AgentExecutor:
                 # One model per run: provider caches are per model, so
                 # switching models between steps restarts the prompt cache.
                 current_model = self.ctx.model or self.llm.agent_model
-                current_reasoning = "medium"
+                current_reasoning = self._reasoning("medium")
 
             # Reset flags so a successful retrieval defaults back to execution.
             needs_replan = False
@@ -1852,8 +1852,18 @@ class AgentExecutor:
             "participants": ctx.current_participants,
             "user_message_id": ctx.user_message_id,
             "notebook_visibility": ctx.notebook_visibility,
+            "quick_answer": ctx.quick_answer,
+            "settings_choice": ctx.settings_choice,
             "notebook": ctx.notebook.as_dict() if ctx.has_any() else None,
         })
+
+    def _reasoning(self, level: str) -> str:
+        """A step's reasoning effort; one level less when the user asked for
+        a quick answer."""
+
+        if getattr(self.ctx, "quick_answer", False):
+            return {"high": "medium", "medium": "low"}.get(level, level)
+        return level
 
     async def _score_visibility(self, phase: _AgentPhase) -> dict | None:
         """This step's notebook levels; on any failure every record shows as usual."""

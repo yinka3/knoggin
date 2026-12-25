@@ -45,7 +45,8 @@ class ResponseAnnotation(BaseModel):
 class StartRun(SessionPreferences):
     query: str = Field(min_length=1, max_length=100_000)
     annotations: list["ResponseAnnotation"] = Field(default_factory=list, max_length=5)
-    research_mode: Literal["normal", "research", "deep_research"] = "normal"
+    # Left out, the user's words may choose it ("go deeper"), when that is on.
+    research_mode: Literal["normal", "research", "deep_research"] | None = None
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
     notebook_id: UUID | None = None
     document_focus: Annotated[

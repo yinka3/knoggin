@@ -59,6 +59,31 @@ def build_pasted_text_candidates(
     ]
 
 
+def without_pasted_text(
+    message_content: str,
+    spans: Sequence[PastedTextLocator | Mapping[str, int]] | None = None,
+) -> str:
+    """The message with pasted blocks taken out: what the user wrote."""
+
+    resolved: list[PastedTextLocator] = []
+    if spans is not None:
+        try:
+            resolved = _validate_structured_spans(message_content, spans)
+        except ValueError:
+            spans = None
+    if spans is None:
+        # Fenced and tagged blocks go with their delimiters.
+        text = _PASTED_TEXT_TAG_RE.sub(" ", _FENCED_BLOCK_RE.sub(" ", message_content))
+        return " ".join(text.split())
+    kept, cursor = [], 0
+    for span in sorted(resolved, key=lambda item: item.start_char):
+        if span.start_char > cursor:
+            kept.append(message_content[cursor:span.start_char])
+        cursor = max(cursor, span.end_char)
+    kept.append(message_content[cursor:])
+    return " ".join(" ".join(kept).split())
+
+
 def _validate_structured_spans(
     message_content: str,
     spans: Sequence[PastedTextLocator | Mapping[str, int]],
