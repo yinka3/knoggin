@@ -15,6 +15,7 @@ tiered (developer_settings.tools.disclosure), or both, to compare.
     python scripts/run_tool_scenarios.py --model anthropic/claude-haiku-5.5
     python scripts/run_tool_scenarios.py --model a --model b --runs 3 --out runs.jsonl
     python scripts/run_tool_scenarios.py --only stop_preview --disclosure tiered
+    python scripts/run_tool_scenarios.py --test-models   # the TEST_MODELS set
 
 It spends real money on the agent model (about $0.002 a run on a small one)
 and stops once --spend-stop is reached. Nothing is written anywhere but --out.
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import sys
@@ -419,6 +421,21 @@ class NoDatabase:
     async def fetch_one(self, *_args, **_kwargs):
         return None
 
+    @contextlib.asynccontextmanager
+    async def transaction(self):
+        # The Brain store records a run's tool uses after the answer, in a transaction.
+        yield self
+
+
+# Models measured to choose tools well, full and tiered: a small hosted model,
+# and open models a user could run themselves.
+TEST_MODELS = (
+    "anthropic/claude-haiku-5.5",
+    "qwen/qwen3.8-27b",
+    "qwen/qwen4-35b-a3b",
+    "google/gemma-4-26b-a4b-it",
+)
+
 
 # --- running and scoring -----------------------------------------------------
 
@@ -577,7 +594,9 @@ async def _main(args) -> int:
         step_thinking_tokens=llm.step_thinking_tokens,
     )
     await service.load_tokenizer()
-    models = args.model or [llm.agent_model]
+    models = list(dict.fromkeys(
+        (args.model or []) + (list(TEST_MODELS) if args.test_models else [])
+    )) or [llm.agent_model]
     modes = {"full": [False], "tiered": [True], "both": [False, True]}[args.disclosure]
     scenarios = [s for s in SCENARIOS if not args.only or s["id"] in args.only]
     jobs = [(m, s, t, r) for m in models for s in scenarios for t in modes for r in range(args.runs)]
@@ -621,6 +640,7 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--model", action="append", help="agent model; repeat to compare (default: config)")
+    parser.add_argument("--test-models", action="store_true", help="add every model in TEST_MODELS")
     parser.add_argument("--runs", type=int, default=2, help="runs per scenario, model and mode")
     parser.add_argument("--disclosure", choices=("full", "tiered", "both"), default="both")
     parser.add_argument("--only", action="append", help="run only this scenario id; repeatable")
