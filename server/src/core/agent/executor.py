@@ -53,6 +53,7 @@ from core.agent.prompt_budget import (
     trim_to_tokens,
 )
 from core.agent.prompt_context import (
+    _enabled_tools,
     build_evidence_context,
     build_user_message,
     format_conversation_history,
@@ -221,6 +222,8 @@ class AgentExecutor:
         # and whether the answer last submitted came that way.
         self._plain_reply = False
         self._answer_was_plain = False
+        # Whether an answer was turned back for ignoring a domain lesson.
+        self._lesson_turned_back = False
         token_counter = getattr(llm, "count_tokens", None)
         if callable(token_counter):
             ctx.notebook.set_token_counter(token_counter)
@@ -551,6 +554,16 @@ class AgentExecutor:
                             submit.args.get("question_type"),
                         )
                         self._answer_was_plain = self._plain_reply
+                        turn_back = self._lesson_turn_back(phase)
+                        if turn_back is not None:
+                            logger.info(
+                                "AgentExecutor: answer cited no primary source "
+                                "for a shown lesson; turning it back."
+                            )
+                            last_result = [{"tool": "submit_answer", "error": turn_back}]
+                            # Still the answer if the run ends before another.
+                            synthesis_draft = (content, artifact)
+                            break
                         if phase is not _AgentPhase.SYNTHESIZE and (
                             self.ctx.new_evidence_gathered
                             or self.ctx.has_completed_deep_research_gap_review()
@@ -731,13 +744,61 @@ class AgentExecutor:
         }
         logger.info(
             "Brain lesson check: model={} lessons={} cited_lessons={} "
-            "primary_sources={} met={} plain={}",
+            "primary_sources={} met={} plain={} turned_back={}",
             self.ctx.model or self.llm.agent_model,
             ",".join(lessons),
             ",".join(handle for handle in lessons if handle in followed) or "none",
             primary,
             "yes" if primary else "no",
             "yes" if self._answer_was_plain else "no",
+            "yes" if self._lesson_turned_back else "no",
+        )
+
+    def _lesson_turn_back(self, phase: _AgentPhase) -> str | None:
+        """Why the submitted answer must read its source first, or None.
+
+        A domain lesson in working memory says a kind of claim was wrong
+        before and asks for the primary source. For the models configured to
+        enforce it, an answer that cites none is turned back once, while the
+        run can still read one: never a plain reply, whose text has already
+        streamed, nor during synthesis, nor on the last step.
+        """
+
+        lessons = list(self.ctx.brain_lesson_handles or [])
+        model = self.ctx.model or self.llm.agent_model
+        if (
+            not lessons
+            or self._lesson_turned_back
+            or self._plain_reply
+            or phase is _AgentPhase.SYNTHESIZE
+            or not self.ctx.limits.enforces_lessons(model)
+            or self.ctx.attempt_count >= self.ctx.limits.max_attempts
+            or self.ctx.call_count >= self.ctx.limits.max_calls
+            or any(
+                RunNotebook.is_primary_reference(reference)
+                for reference in self.ctx.cited_references
+            )
+        ):
+            return None
+        self._lesson_turned_back = True
+        named = "; ".join(
+            f"[{handle}] {self.ctx.brain_lessons.get(handle, '')}".rstrip()
+            for handle in lessons
+        )
+        enabled = _enabled_tools(self.ctx)
+        tools = [
+            name for name in (
+                "search_knowledge_messages",
+                "read_episode_messages",
+                "search_project_documents",
+            )
+            if enabled is None or name in enabled
+        ]
+        how = f" ({', '.join(tools)})" if tools else ""
+        return (
+            f"Answer not accepted yet. Working memory {named} applies, and the "
+            "answer cites no message, document or page. Read the source"
+            f"{how}, then submit again, citing what you read."
         )
 
     async def _recover_citations(self, content: str) -> None:
@@ -1818,6 +1879,7 @@ class AgentExecutor:
         self.ctx.brain_items_shown = memory.shown_item_ids
         self.ctx.brain_handles = memory.handles
         self.ctx.brain_lesson_handles = memory.lesson_handles
+        self.ctx.brain_lessons = memory.lessons
 
     async def _guess_question_type(self, store: BrainStore) -> None:
         """Embed the question once and guess its type from similar past ones.

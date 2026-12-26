@@ -75,6 +75,9 @@ def test_only_items_bearing_on_the_question_are_shown_with_their_record():
     }
     # The domain lesson is marked, so its answer can be checked for a source.
     assert memory.lesson_handles == ["BR3"]
+    assert memory.lessons == {
+        "BR3": "Dates: wrong before; read the source message before stating one."
+    }
 
 
 @pytest.mark.unit

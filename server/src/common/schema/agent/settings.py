@@ -1,13 +1,14 @@
 """Validated limits owned by the agent runtime."""
 
 from collections.abc import Mapping
-from typing import Dict, Literal
+from typing import Dict, List, Literal
 
 from pydantic import (
     Field,
     FiniteFloat,
     StrictBool,
     StrictInt,
+    StrictStr,
     field_validator,
     model_validator,
 )
@@ -117,6 +118,22 @@ class AgentLimitSettings(ConfigModel):
     project_briefing_mode: ProjectBriefingMode = Field("adaptive")
     # The registry owns defaults. Configuration may only alter selected values.
     tool_limit_overrides: Dict[str, StrictInt] = Field(default_factory=dict)
+    # Turn an answer back once when the agent was shown a domain lesson and
+    # cited no message, document or page: "off", "all", or the agent models
+    # to apply it to. In measured runs Haiku, Sonnet and Qwen4 35B-A3B
+    # followed shown lessons on their own; Qwen3.8 27B and Gemma 4 31B often
+    # answered from a summary instead.
+    lesson_enforcement: Literal["off", "all"] | List[StrictStr] = Field("off")
+
+    @field_validator("lesson_enforcement")
+    @classmethod
+    def normalize_lesson_enforcement(cls, value):
+        if isinstance(value, str):
+            return value
+        models = [model.strip() for model in value]
+        if not all(models):
+            raise ValueError("lesson_enforcement model names must not be blank")
+        return list(dict.fromkeys(models))
 
     @field_validator("tool_limit_overrides", mode="before")
     @classmethod

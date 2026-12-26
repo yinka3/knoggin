@@ -3,7 +3,9 @@ from types import SimpleNamespace
 import pytest
 from loguru import logger
 
+from common.schema.agent.settings import AgentLimitSettings
 from core.agent.executor import AgentExecutor
+from core.agent.run import AgentRunLimits
 from tests.unit.core.agent.test_executor_loop_contract import (
     ScriptedLLM,
     completed_event,
@@ -28,8 +30,8 @@ EPISODE = {
 MESSAGE = {"data": [{"id": "message-1", "message": "The launch is on 12 March."}]}
 
 
-def run_with(lesson=True):
-    run = make_run(user_query="When is the launch date?")
+def run_with(lesson=True, limits=None):
+    run = make_run(user_query="When is the launch date?", limits=limits)
     for tool, result in (("search_episodes", EPISODE), ("search_knowledge_messages", MESSAGE)):
         admission = run.accumulate_tool_result(tool, result)
         run.note_admitted_call(tool, f"call-{tool}", {}, admission)
@@ -93,3 +95,135 @@ async def test_an_answer_citing_the_message_meets_the_lesson():
 @pytest.mark.no_network
 async def test_no_lesson_shown_means_no_check():
     assert await answer(run_with(lesson=False), ["ep_a3f91c"]) == []
+
+
+ENFORCED = ("architect",)
+
+
+def submit(cited, content="The launch is on 12 March.", call_id="submit-1"):
+    return [
+        tool_call_event(
+            "submit_answer",
+            '{"content": "' + content + '", "cited_references": '
+            + str(cited).replace("'", '"') + "}",
+            call_id,
+        ),
+        completed_event(),
+    ]
+
+
+def enforced_run(enforce=ENFORCED, max_attempts=3, lesson=True):
+    run = run_with(lesson=lesson, limits=AgentRunLimits(
+        max_attempts=max_attempts, max_calls=4, lesson_enforcement=enforce
+    ))
+    if lesson:
+        run.brain_lessons = {"BR1": "Dates: wrong before; read the source message."}
+    return run
+
+
+async def execute(run, steps):
+    llm = ScriptedLLM(steps)
+    logged = []
+    sink = logger.add(lambda message: logged.append(str(message)), level="INFO")
+    try:
+        events = [
+            event async for event in
+            AgentExecutor(run, llm, SimpleNamespace(document_service=None))._execute_run()
+        ]
+    finally:
+        logger.remove(sink)
+    return events, llm, [line for line in logged if "Brain lesson check" in line]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_an_answer_ignoring_the_lesson_is_turned_back_once():
+    run = enforced_run()
+    events, llm, lines = await execute(run, [
+        submit(["ep_a3f91c"], "The launch is on 14 March."),
+        submit(["M1", "BR1"], "The launch is on 12 March.", "submit-2"),
+    ])
+
+    assert len(llm.calls) == 2
+    retry_prompt = llm.calls[1]["user"]
+    assert "Answer not accepted yet" in retry_prompt
+    assert "[BR1] Dates: wrong before; read the source message." in retry_prompt
+    assert "search_knowledge_messages" in retry_prompt
+    assert events[-1]["event"] == "response"
+    assert "12 March" in events[-1]["data"]["content"]
+    assert len(lines) == 1
+    assert "met=yes plain=no turned_back=yes" in lines[0]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_a_second_answer_without_a_source_goes_through():
+    run = enforced_run()
+    events, llm, lines = await execute(run, [
+        submit(["ep_a3f91c"], "The launch is on 14 March."),
+        submit(["ep_a3f91c"], "Still 14 March.", "submit-2"),
+    ])
+
+    assert len(llm.calls) == 2
+    assert events[-1]["event"] == "response"
+    assert "Still 14 March" in events[-1]["data"]["content"]
+    assert "met=no plain=no turned_back=yes" in lines[0]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+@pytest.mark.parametrize(
+    ("enforce", "cited", "lesson", "max_attempts"),
+    [
+        (("another-model",), ["ep_a3f91c"], True, 3),  # model not on the list
+        (ENFORCED, ["M1"], True, 3),  # the answer cites the message
+        (ENFORCED, ["ep_a3f91c"], False, 3),  # no lesson shown
+        (ENFORCED, ["ep_a3f91c"], True, 1),  # no step left to read with
+    ],
+)
+async def test_an_answer_is_accepted_when_the_check_does_not_apply(
+    enforce, cited, lesson, max_attempts
+):
+    run = enforced_run(enforce, max_attempts=max_attempts, lesson=lesson)
+    events, llm, lines = await execute(run, [submit(cited)])
+
+    assert len(llm.calls) == 1
+    assert events[-1]["event"] == "response"
+    assert all("turned_back=no" in line for line in lines)
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_the_turned_back_answer_stands_if_the_run_ends_before_another():
+    run = enforced_run(max_attempts=2)
+    events, llm, _ = await execute(run, [
+        submit(["ep_a3f91c"], "The launch is on 14 March."),
+        [{"event": "step_error", "data": {"kind": "provider", "message": "retry"}}],
+    ])
+
+    assert len(llm.calls) == 2
+    assert events[-1]["event"] == "response"
+    assert "14 March" in events[-1]["data"]["content"]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+@pytest.mark.parametrize(
+    ("setting", "model", "enforced"),
+    [
+        ("off", "qwen/qwen3.8-27b", False),
+        ("all", "anthropic/claude-haiku-5.5", True),
+        ([" qwen/qwen3.8-27b "], "qwen/qwen3.8-27b", True),
+        (["qwen/qwen3.8-27b"], "qwen/qwen4-35b-a3b", False),
+    ],
+)
+def test_lesson_enforcement_setting(setting, model, enforced):
+    settings = AgentLimitSettings(lesson_enforcement=setting)
+    assert AgentRunLimits.from_settings(settings).enforces_lessons(model) is enforced
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_lesson_enforcement_rejects_blank_model_names():
+    with pytest.raises(ValueError):
+        AgentLimitSettings(lesson_enforcement=["  "])

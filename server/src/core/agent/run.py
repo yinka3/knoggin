@@ -276,6 +276,16 @@ class AgentIdentity:
     persona: str
 
 
+def _lesson_enforcement(value: object) -> Tuple[str, ...]:
+    """The configured lesson enforcement as model names; "*" is every model."""
+
+    if value == "all":
+        return ("*",)
+    if isinstance(value, (list, tuple)):
+        return tuple(str(model) for model in value)
+    return ()
+
+
 @dataclass(frozen=True, slots=True)
 class AgentRunLimits:
     """Immutable policy snapshot used by exactly one agent run."""
@@ -306,6 +316,9 @@ class AgentRunLimits:
     tool_limits: Tuple[Tuple[str, int], ...] = field(
         default_factory=lambda: tuple(get_default_tool_limits().items())
     )
+    # Agent models whose answers are turned back once when they ignore a shown
+    # domain lesson; "*" means every model.
+    lesson_enforcement: Tuple[str, ...] = ()
 
     @classmethod
     def from_settings(
@@ -351,6 +364,16 @@ class AgentRunLimits:
             empty_replans_before_answer=settings.empty_replans_before_answer,
             project_briefing_mode=briefing_mode,
             tool_limits=tuple((defaults | overrides).items()),
+            lesson_enforcement=_lesson_enforcement(
+                getattr(settings, "lesson_enforcement", "off")
+            ),
+        )
+
+    def enforces_lessons(self, model: str | None) -> bool:
+        """Whether an answer by this model must follow a shown domain lesson."""
+
+        return "*" in self.lesson_enforcement or (
+            bool(model) and model in self.lesson_enforcement
         )
 
     def with_extra_web_reads(self, count: int) -> "AgentRunLimits":
@@ -507,8 +530,10 @@ class AgentRun:
     # Working-memory labels (BR1) to item IDs, and the items the answer cited.
     brain_handles: Dict[str, str] = field(default_factory=dict)
     brain_items_used: Tuple[str, ...] = ()
-    # Labels of the domain lessons shown (they ask for a primary source).
+    # Labels of the domain lessons shown (they ask for a primary source), and
+    # each one's text.
     brain_lesson_handles: List[str] = field(default_factory=list)
+    brain_lessons: Dict[str, str] = field(default_factory=dict)
     # The question embedded once at the start, the configuration that made the
     # vector, and the question type guessed from similar past questions.
     question_embedding: Optional[List[float]] = None
