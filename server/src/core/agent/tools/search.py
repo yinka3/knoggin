@@ -28,6 +28,7 @@ from common.api_keys import brave_api_key, tavily_api_key
 from common.conf.manager import ConfigManager
 from common.exceptions import ToolExecutionError
 from common.web_url import normalize_public_web_url as _normalize_web_url
+from core.agent.tools.web_access import AccessWall, detect_access_wall, page_markup
 from core.knowledge.web_page_cache import WebPageCache
 
 try:
@@ -252,6 +253,8 @@ class _WebPageSnapshot:
     html_canonical_url: str | None = None
     # When the copy came from the project's web cache: when it was fetched.
     cached_at: datetime | None = None
+    # A sign-in, paywall or consent page shown instead of the content.
+    access_wall: AccessWall | None = None
 
 
 @dataclass(frozen=True)
@@ -1241,6 +1244,11 @@ class WebTools:
             query=query,
             page_number=page_number,
         )
+        wall = getattr(snapshot, "access_wall", None)
+        if wall is not None:
+            for result in results:
+                result["access"] = wall.kind
+                result["note"] = wall.note()
         if snapshot.cached_at is not None:
             fetched_at = snapshot.cached_at.isoformat(timespec="minutes")
             for result in results:
@@ -1498,6 +1506,9 @@ class WebTools:
         ttl_days = self._web_cache_ttl_days()
         if cache is None or ttl_days <= 0:
             return
+        if getattr(snapshot, "access_wall", None) is not None:
+            # A wall is not the page: a later run should try the page again.
+            return
         is_pdf = isinstance(snapshot, _WebPdfSnapshot)
         try:
             await cache.put(
@@ -1629,11 +1640,17 @@ class WebTools:
                     final_url=current_url,
                 )
 
-            title, canonical_text, html_canonical_url = self._extract_web_page(
+            title, canonical_text, html_canonical_url, wall = self._extract_web_page(
                 body,
                 media_type=media_type,
                 final_url=current_url,
+                requested_url=requested_url,
             )
+            if wall is not None:
+                logger.info(
+                    "Web page read looks like a {} ({}): {}",
+                    wall.kind, wall.reason, urlsplit(current_url).hostname,
+                )
             content_hash = hashlib.sha256(canonical_text.encode("utf-8")).hexdigest()
             return _WebPageSnapshot(
                 requested_url=requested_url,
@@ -1642,6 +1659,7 @@ class WebTools:
                 text=canonical_text,
                 content_hash=content_hash,
                 html_canonical_url=html_canonical_url,
+                access_wall=wall,
             )
 
         raise _web_page_error("webpage redirect limit exceeded")
@@ -1715,7 +1733,9 @@ class WebTools:
         *,
         media_type: str,
         final_url: str,
-    ) -> tuple[str | None, str, str | None]:
+        requested_url: str | None = None,
+    ) -> tuple[str | None, str, str | None, AccessWall | None]:
+        markup = None
         if media_type == "text/plain":
             extracted = body.decode("utf-8", errors="replace")
             title = None
@@ -1723,6 +1743,8 @@ class WebTools:
         else:
             html = body.decode("utf-8", errors="replace")
             soup = BeautifulSoup(html, "html.parser")
+            # The wall check needs the scripts and forms stripped below.
+            markup = page_markup(soup)
             title_tag = soup.find("title")
             title = (
                 title_tag.get_text(" ", strip=True)
@@ -1742,7 +1764,11 @@ class WebTools:
         canonical_text = WebTools._normalize_web_text(extracted)
         if not canonical_text:
             raise _web_page_error("webpage did not contain readable text")
-        return title, canonical_text, html_canonical_url
+        wall = detect_access_wall(
+            markup, text=canonical_text,
+            requested_url=requested_url or final_url, final_url=final_url,
+        )
+        return title, canonical_text, html_canonical_url, wall
 
     @staticmethod
     def _html_canonical_url(soup: BeautifulSoup, final_url: str) -> str | None:
