@@ -19,11 +19,22 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
 from common.utils.prompt_loader import load_named_prompt
-from core.agent.brain_store import BrainStore, normalize_text
+from core.agent.brain_store import BrainStore, normalize_text, similarity_text
 from core.project.open_loops import OpenLoopStore
 
 _MESSAGE_CHARS = 2_000
 _MAX_MESSAGES = 80
+# A new proposal this close to an item the model was not shown rewords it,
+# so it confirms that item. Measured on hand-written pairs with
+# bge-base-en-v1.5: duplicate lessons scored 0.84-0.86 and different ones at
+# most 0.72; duplicate statements 0.73-0.84 against at most 0.76. Procedures
+# are left out: their "when" is too generic (different ones scored up to
+# 0.83), so they rely on the nearest items being listed for the model.
+_DUPLICATE_SIMILARITY = {"user_model": 0.80, "track_record": 0.80}
+# Closer than this but not merged: logged, to tune the thresholds from.
+_NEAR_SIMILARITY = 0.72
+# Of the window, this much text says what it is about.
+_WINDOW_TEXT_CHARS = 1_500
 
 
 class _Draft(BaseModel):
@@ -185,10 +196,14 @@ def build_prompt_input(
 class BrainConsolidator:
     """Runs the brain stage for one window."""
 
-    def __init__(self, llm, *, postgres, model: Optional[str] = None) -> None:
+    def __init__(
+        self, llm, *, postgres, model: Optional[str] = None, embedder: Any = None
+    ) -> None:
         self._llm = llm
         self._postgres = postgres
         self._model = model
+        # Optional: without it items are listed by strength and not compared.
+        self._embedder = embedder
 
     async def consolidate_window(
         self, *, window_id: str, user_name: str, project_id: str
@@ -251,8 +266,10 @@ class BrainConsolidator:
     ) -> int:
         store = BrainStore(self._postgres, user_name=user_name, agent_id=window.agent_id)
         loops = OpenLoopStore(self._postgres, user_name=user_name, project_id=project_id)
+        fingerprint, window_vector = await self._prepare_similarity(store, window)
         view = await store.consolidation_view(
-            project_id=project_id, user_message_ids=window.user_message_ids
+            project_id=project_id, user_message_ids=window.user_message_ids,
+            window_vector=window_vector, fingerprint=fingerprint,
         )
         open_rows = await self._postgres.fetch_all(
             "SELECT statement FROM public.project_open_loops "
@@ -274,7 +291,102 @@ class BrainConsolidator:
             output, window=window, items=items, store=store, loops=loops,
             project_id=project_id,
             existing_loops={row["statement"].casefold() for row in open_rows},
+            fingerprint=fingerprint,
         )
+
+    async def _prepare_similarity(
+        self, store: BrainStore, window: AgentWindow
+    ) -> tuple[Optional[str], Optional[List[float]]]:
+        """Give items missing a vector one, and embed what the window is about.
+
+        Best effort: on any failure the pass lists items by strength alone.
+        """
+
+        if self._embedder is None:
+            return None, None
+        try:
+            fingerprint = self._embedder.configuration_fingerprint
+            missing = [
+                (str(row["item_id"]), similarity_text(row["layer"], row["payload"]))
+                for row in await store.items_to_embed(fingerprint)
+            ]
+            missing = [(item_id, text) for item_id, text in missing if text]
+            if missing:
+                vectors = await self._embedder.encode([text for _, text in missing])
+                await store.store_embeddings(
+                    {item_id: vector for (item_id, _), vector in zip(missing, vectors)},
+                    fingerprint,
+                )
+            text = " ".join(
+                str(message["content"]) for message in window.handles.values()
+                if message["role"] == "user"
+            )[:_WINDOW_TEXT_CHARS]
+            vector = await self._embedder.encode_query(text) if text.strip() else None
+            return fingerprint, vector
+        except Exception:
+            logger.warning("Brain pass: item similarity unavailable", exc_info=True)
+            return None, None
+
+    async def _proposal_vectors(
+        self, learned: Sequence[tuple], fingerprint: Optional[str]
+    ) -> Dict[int, List[float]]:
+        """Each proposal's vector by its position, or none at all on failure."""
+
+        if self._embedder is None or not fingerprint:
+            return {}
+        texts = {
+            index: text for index, (layer, _key, payload, _draft) in enumerate(learned)
+            if (text := similarity_text(layer, payload))
+        }
+        if not texts:
+            return {}
+        try:
+            vectors = await self._embedder.encode(list(texts.values()))
+        except Exception:
+            logger.warning("Brain pass: could not embed proposals", exc_info=True)
+            return {}
+        return dict(zip(texts, vectors))
+
+    @staticmethod
+    async def _unlisted_duplicate(
+        cursor,
+        store: BrainStore,
+        *,
+        layer: str,
+        key: str,
+        payload: Dict[str, Any],
+        vector: Sequence[float],
+        fingerprint: str,
+        exclude: set[str],
+    ) -> Optional[str]:
+        """An item the model was not shown that this proposal rewords, if any.
+
+        A proposal under an existing key is that item already. Items the
+        model was shown are left to its judgment (it could have named them).
+        """
+
+        if await store.has_key(cursor, layer=layer, key=key):
+            return None
+        near = await store.nearest_item(
+            cursor, layer=layer, vector=vector, fingerprint=fingerprint,
+            exclude_item_ids=exclude,
+        )
+        if near is None or near["similarity"] < _NEAR_SIMILARITY:
+            return None
+        proposed = similarity_text(layer, payload)
+        existing = similarity_text(layer, near["payload"])
+        threshold = _DUPLICATE_SIMILARITY.get(layer)
+        if threshold is not None and near["similarity"] >= threshold:
+            logger.info(
+                "Brain pass: {} {!r} rewords unlisted item {!r} ({:.2f}); confirming it",
+                layer, proposed, existing, near["similarity"],
+            )
+            return near["item_id"]
+        logger.info(
+            "Brain pass: {} {!r} is close to item {!r} ({:.2f}) but kept apart",
+            layer, proposed, existing, near["similarity"],
+        )
+        return None
 
     async def apply(
         self,
@@ -286,8 +398,14 @@ class BrainConsolidator:
         loops: OpenLoopStore,
         project_id: str,
         existing_loops: set[str],
+        fingerprint: Optional[str] = None,
     ) -> int:
-        """Write what the model returned; anything without window evidence is dropped."""
+        """Write what the model returned; anything without window evidence is dropped.
+
+        With a ``fingerprint`` (and the embedder that made it), a new
+        statement or lesson that rewords an item the model was not shown
+        confirms that item instead of starting a second one.
+        """
 
         applied = 0
 
@@ -301,6 +419,21 @@ class BrainConsolidator:
         confirmed: set[str] = set()
         # What happened, for one log line per agent and window.
         tally: Dict[str, int] = {}
+        learned = (
+            [("procedure", f"procedure:{_normalize(d.when)}", {
+                "when": d.when, "steps": d.steps, "pitfall": d.pitfall,
+                "keywords": d.keywords,
+            }, d) for d in output.procedures]
+            + [("user_model", f"user:{_normalize(d.statement)}", {
+                "statement": d.statement,
+            }, d) for d in output.user_model]
+            + [("track_record", f"domain:{_normalize(d.topic)}", {
+                "kind": "domain", "topic": d.topic, "lesson": d.lesson,
+                "keywords": d.keywords,
+            }, d) for d in output.domain_lessons]
+        )
+        vectors = await self._proposal_vectors(learned, fingerprint)
+        listed = {str(item["item_id"]) for item in items.values() if item.get("item_id")}
         async with self._postgres.transaction() as cursor:
             # Judgments first, so a proposal meets the state the model meant:
             # a lesson it retired here can be proposed again as a new version.
@@ -345,25 +478,21 @@ class BrainConsolidator:
                 applied += 1
             await store.rescore(cursor, list(dict.fromkeys(touched)), retire=retire)
 
-            learned = (
-                [("procedure", f"procedure:{_normalize(d.when)}", {
-                    "when": d.when, "steps": d.steps, "pitfall": d.pitfall,
-                    "keywords": d.keywords,
-                }, d) for d in output.procedures]
-                + [("user_model", f"user:{_normalize(d.statement)}", {
-                    "statement": d.statement,
-                }, d) for d in output.user_model]
-                + [("track_record", f"domain:{_normalize(d.topic)}", {
-                    "kind": "domain", "topic": d.topic, "lesson": d.lesson,
-                    "keywords": d.keywords,
-                }, d) for d in output.domain_lessons]
-            )
             learned_ids: List[str] = []
-            for layer, key, payload, draft in learned:
+            for index, (layer, key, payload, draft) in enumerate(learned):
                 ids = evidence_ids(draft.evidence)
                 if not ids or not key.split(":", 1)[1]:
                     continue
                 target = _same_as_target(items.get(draft.same_as or ""), layer)
+                matched = "same_as"
+                vector = vectors.get(index)
+                if target is None and vector is not None and fingerprint:
+                    target = await self._unlisted_duplicate(
+                        cursor, store, layer=layer, key=key, payload=payload,
+                        vector=vector, fingerprint=fingerprint,
+                        exclude=listed | confirmed,
+                    )
+                    matched = "duplicate"
                 if target is not None and target in confirmed:
                     continue
                 outcome = None
@@ -380,10 +509,12 @@ class BrainConsolidator:
                         skip_item_ids=confirmed,
                     )
                 else:
-                    outcome = "same_as"
+                    outcome = matched
                 tally[f"{layer}:{outcome}"] = tally.get(f"{layer}:{outcome}", 0) + 1
                 if item_id is None or outcome in {"conflict", "skipped"}:
                     continue
+                if vector is not None and fingerprint and outcome in {"created", "restarted"}:
+                    await store.store_embeddings({item_id: vector}, fingerprint, cursor=cursor)
                 confirmed.add(item_id)
                 learned_ids.append(item_id)
                 applied += 1

@@ -67,6 +67,30 @@ _RESCORE_BY_ID = _RESCORE.replace(
 )
 # The layers the brain stage writes and judges, and what it may re-check.
 CONSOLIDATED_LAYERS = ("procedure", "user_model", "track_record")
+# Items the brain stage lists for a window: the nearest to its messages
+# first, then the strongest, up to the total.
+_NEAREST_LISTED = 15
+_LISTED = 30
+# Vectors are 768-wide (migration 0030); another size is not stored.
+EMBEDDING_DIMENSIONS = 768
+
+
+def similarity_text(layer: str, payload: Dict[str, Any]) -> str | None:
+    """What an item says, for comparing it with others; None if not compared."""
+
+    if layer == "procedure":
+        return str(payload.get("when") or "").strip() or None
+    if layer == "user_model":
+        return str(payload.get("statement") or "").strip() or None
+    if layer == "track_record" and payload.get("kind") == "domain":
+        topic = str(payload.get("topic") or "").strip()
+        lesson = str(payload.get("lesson") or "").strip()
+        return f"{topic}: {lesson}" if topic and lesson else None
+    return None
+
+
+def _vector(values: Sequence[float]) -> str:
+    return "[" + ",".join(repr(float(value)) for value in values) + "]"
 
 
 def normalize_text(text: object) -> str:
@@ -490,8 +514,98 @@ class BrainStore:
             ),
         )
 
+    async def items_to_embed(self, fingerprint: str, *, limit: int = 200) -> List[Dict[str, Any]]:
+        """Compared items with no vector under this configuration."""
+
+        rows = await self.client.fetch_all(
+            """
+            SELECT item_id, layer, payload FROM public.brain_items
+            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+              AND status <> 'retired'
+              AND (layer IN ('procedure', 'user_model')
+                   OR (layer = 'track_record' AND payload->>'kind' = 'domain'))
+              AND embedding_fingerprint IS DISTINCT FROM %(fingerprint)s
+            ORDER BY updated_at DESC
+            LIMIT %(limit)s
+            """,
+            self._params(fingerprint=fingerprint, limit=limit),
+        )
+        return [{**dict(row), "payload": _payload(row["payload"])} for row in rows]
+
+    async def store_embeddings(
+        self, vectors: Dict[str, Sequence[float]], fingerprint: str, *, cursor=None
+    ) -> None:
+        """Keep each item's vector, made under ``fingerprint``."""
+
+        for item_id, vector in vectors.items():
+            if len(vector) != EMBEDDING_DIMENSIONS:
+                continue
+            sql = (
+                "UPDATE public.brain_items SET embedding = %(embedding)s::vector, "
+                "embedding_fingerprint = %(fingerprint)s "
+                "WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s "
+                "AND item_id = %(item_id)s"
+            )
+            params = self._params(
+                item_id=item_id, embedding=_vector(vector), fingerprint=fingerprint
+            )
+            if cursor is None:
+                await self.client.execute(sql, params)
+            else:
+                await cursor.execute(sql, params)
+
+    async def nearest_item(
+        self,
+        cursor,
+        *,
+        layer: str,
+        vector: Sequence[float],
+        fingerprint: str,
+        exclude_item_ids: Collection[str] = (),
+    ) -> Dict[str, Any] | None:
+        """The closest item of the same kind that is not retired, with its similarity."""
+
+        if len(vector) != EMBEDDING_DIMENSIONS:
+            return None
+        await cursor.execute(
+            """
+            SELECT item_id, payload, status,
+                   1 - (embedding <=> %(embedding)s::vector) AS similarity
+            FROM public.brain_items
+            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
+              AND layer = %(layer)s AND status <> 'retired'
+              AND (%(layer)s <> 'track_record' OR payload->>'kind' = 'domain')
+              AND embedding_fingerprint = %(fingerprint)s
+              AND NOT (item_id = ANY(%(exclude)s::uuid[]))
+            ORDER BY embedding <=> %(embedding)s::vector
+            LIMIT 1
+            """,
+            self._params(
+                layer=layer, embedding=_vector(vector), fingerprint=fingerprint,
+                exclude=list(exclude_item_ids),
+            ),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "item_id": str(row["item_id"]),
+                "payload": _payload(row["payload"]), "similarity": float(row["similarity"])}
+
+    async def has_key(self, cursor, *, layer: str, key: str) -> bool:
+        await cursor.execute(
+            "SELECT 1 FROM public.brain_items WHERE user_name = %(user_name)s "
+            "AND agent_id = %(agent_id)s AND layer = %(layer)s AND item_key = %(key)s",
+            self._params(layer=layer, key=key),
+        )
+        return await cursor.fetchone() is not None
+
     async def consolidation_view(
-        self, *, project_id: str, user_message_ids: Sequence[int]
+        self,
+        *,
+        project_id: str,
+        user_message_ids: Sequence[int],
+        window_vector: Sequence[float] | None = None,
+        fingerprint: str | None = None,
     ) -> Dict[str, List[Dict[str, Any]]]:
         """What the brain stage reads for one agent and one window.
 
@@ -499,7 +613,10 @@ class BrainStore:
           judged (shown but unused items are not judged);
         - suspended: items whose evidence in this project changed, with their
           remaining supporting messages as they now read (ID, role, text);
-        - current: the strongest active and candidate items it may retire.
+        - current: active and candidate items it may confirm or retire. With
+          a ``window_vector``, the items nearest the window's messages come
+          first, so a reworded proposal can name its item; then the
+          strongest, up to 30 in all.
         """
         params = self._params(
             project_id=project_id, message_ids=list(user_message_ids),
@@ -543,20 +660,39 @@ class BrainStore:
             """,
             params,
         )
-        current = await self.client.fetch_all(
-            """
+        listable = """
             SELECT item_id, layer, payload, status FROM public.brain_items
             WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
               AND status IN ('active', 'candidate')
               AND layer = ANY(%(layers)s)
               AND item_key NOT LIKE 'tools:%%'
               AND NOT (item_id = ANY(%(listed)s::uuid[]))
+        """
+        # Items already listed as shown are judged there, not again here.
+        listed = [str(row["item_id"]) for row in shown]
+        nearest: List[Any] = []
+        if (
+            window_vector is not None and fingerprint
+            and len(window_vector) == EMBEDDING_DIMENSIONS
+        ):
+            nearest = await self.client.fetch_all(
+                listable + """
+                  AND embedding_fingerprint = %(fingerprint)s
+                ORDER BY embedding <=> %(embedding)s::vector
+                LIMIT %(limit)s
+                """,
+                {**params, "listed": listed, "fingerprint": fingerprint,
+                 "embedding": _vector(window_vector), "limit": _NEAREST_LISTED},
+            )
+        strongest = await self.client.fetch_all(
+            listable + """
             ORDER BY strength DESC, updated_at DESC
-            LIMIT 30
+            LIMIT %(limit)s
             """,
-            # Items already listed as shown are judged there, not again here.
-            {**params, "listed": [str(row["item_id"]) for row in shown]},
+            {**params, "listed": listed + [str(row["item_id"]) for row in nearest],
+             "limit": _LISTED - len(nearest)},
         )
+        current = list(nearest) + list(strongest)
 
         def rows(found) -> List[Dict[str, Any]]:
             items = []

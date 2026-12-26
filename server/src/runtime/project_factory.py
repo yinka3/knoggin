@@ -335,6 +335,7 @@ class ProjectRuntimeFactory:
                     resources.llm_service,
                     postgres=resources.postgres,
                     model=developer_settings.brain.model,
+                    embedder=resources.embedding,
                 )
                 if developer_settings.brain.consolidation_enabled
                 else None
