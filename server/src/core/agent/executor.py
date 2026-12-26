@@ -1430,8 +1430,9 @@ class AgentExecutor:
 
                 if self.ctx.is_duplicate(call.name, call.args):
                     error_message = (
-                        f"Duplicate call to '{call.name}' with same arguments; its "
-                        "result is already in this run. Use a different tool or "
+                        f"Duplicate call to '{call.name}' with same arguments: it "
+                        "already ran in this run, and its result is in the notebook "
+                        "or it found nothing. Use a different tool or "
                         "query, or answer with submit_answer."
                     )
                     self._capture_tool(call, skipped=error_message)

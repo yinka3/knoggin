@@ -533,9 +533,26 @@ def get_runtime_instructions(schemas: Iterable[dict]) -> str:
 
 
 _CATALOGUE_HEADING = (
-    "More tools. Call load_tools with the names you need; each one's full "
+    "More tools. Call load_tools once with every one you expect to need, such "
+    "as a list tool and the tool that acts on what it lists; their full "
     "parameters show from the next step:"
 )
+# Lines that say better than a tool's first sentence when to reach for it.
+# Measured: on "is the research I started finished?" agents searched memory
+# instead of checking background tasks.
+_CATALOGUE_LINES = {
+    "list_background_tasks": (
+        "Check tasks running in the background, such as research the user "
+        "started earlier: whether each is running, done or cancelled"
+    ),
+    "get_entity_recent_activity": (
+        "What a person or other entity has been doing lately; takes the id "
+        "search_knowledge_entities returns"
+    ),
+    "list_agent_brain_snapshots": (
+        "List saved earlier versions of your Brain, to see or undo a change to it"
+    ),
+}
 _CATALOGUE_LINE_LIMIT = 110
 
 
@@ -543,6 +560,8 @@ def _catalogue_line(schema: dict) -> str:
     """A tool's name and the first sentence of what it does."""
 
     function = schema.get("function", {})
+    if function.get("name") in _CATALOGUE_LINES:
+        return f"- {function['name']}: {_CATALOGUE_LINES[function['name']]}"
     description = " ".join(str(function.get("description") or "").split())
     first = description.split(". ", 1)[0].rstrip(".")
     if len(first) > _CATALOGUE_LINE_LIMIT:

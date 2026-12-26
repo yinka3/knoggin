@@ -467,3 +467,43 @@ def test_previous_page_handles_cannot_collide_with_current_page_handles():
     assert "old_M1" in previous
     assert "old_M1" not in current
     assert "M1" in current
+
+
+def test_a_result_no_section_takes_stays_in_the_notebook_as_an_action():
+    # A live run listed services, loaded another tool, and a step later could
+    # no longer see the list; the duplicate guard then turned the list away.
+    notebook = RunNotebook()
+    jobs = {"jobs": [
+        {"job_id": "job-8", "state": "running", "question": "Compare Lisbon neighbourhoods"},
+        {"job_id": "job-5", "state": "completed", "question": "Collect moving quotes"},
+    ]}
+
+    applied = notebook.apply("list_background_tasks", {"data": jobs})
+
+    assert applied.references
+    rendered = render_notebook(notebook)
+    assert "list_background_tasks" in rendered
+    assert "job-8" in rendered and "Collect moving quotes" in rendered
+
+
+def test_an_empty_result_or_a_notebook_control_is_not_kept():
+    notebook = RunNotebook()
+
+    notebook.apply("search_episodes", {"data": {"results": [], "resolution": None}})
+    notebook.apply("load_tools", {"data": {"loaded": ["list_services"], "unavailable": []}})
+    notebook.apply("show_notebook_records", {"data": {"shown": ["M1"], "unknown": []}})
+
+    assert notebook.actions == []
+
+
+def test_a_long_action_result_shows_more_than_a_short_line():
+    notebook = RunNotebook()
+    services = {"services": [
+        {"name": f"service-{index}", "state": "running", "port": 8000 + index}
+        for index in range(12)
+    ]}
+
+    notebook.apply("list_services", {"data": services})
+
+    rendered = render_notebook(notebook)
+    assert "service-9" in rendered

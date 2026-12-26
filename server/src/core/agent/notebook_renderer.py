@@ -59,6 +59,8 @@ _REFERENCE_PREFIXES = {
 
 _SHORT_TEXT_LIMIT = 320
 _PASSAGE_TEXT_LIMIT = 12_000
+# An action's result, such as a task or service list, as one line.
+_ACTION_RESULT_LIMIT = 1_200
 # The cap on a stored Episode's narrative, so a recalled Episode is shown whole.
 _EPISODE_TEXT_LIMIT = 4_000
 # Items per Episode list (developments, updates, unresolved): high enough
@@ -836,7 +838,9 @@ def _render_context(
             {
                 "reference": localizer.reference(reference),
                 "tool": _safe_text(action.get("tool")),
-                "result": _safe_text(json.dumps(action.get("result"), default=str)),
+                "result": _safe_text(
+                    json.dumps(action.get("result"), default=str), limit=_ACTION_RESULT_LIMIT,
+                ),
             }
         )
 

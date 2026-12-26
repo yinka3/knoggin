@@ -120,7 +120,8 @@ async def test_a_listed_tool_called_without_loading_runs_and_stays_shown():
 
     llm, events = await run_steps(run, [
         [tool_call_event("list_project_files", "{}", "files-1"), completed_event()],
-        answer(),
+        # Spare answers: the run may want another step before it accepts one.
+        answer("submit-1"), answer("submit-2"), answer("submit-3"),
     ])
 
     assert not any(

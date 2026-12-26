@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from common.schema.agent.tool_names import get_configurable_tool_names
+
 _KNOWLEDGE_SECTIONS = (
     "entities",
     "relationships",
@@ -45,6 +47,19 @@ _PRIMARY_SECTIONS = frozenset(
      "file_passages", "command_outputs"}
 )
 _GROUNDED_KNOWLEDGE_SECTIONS = ("relationships", "episodes", "paths")
+# Tools that only change what the notebook or the run shows; their results
+# are not records.
+_NOTEBOOK_CONTROL_TOOLS = frozenset(
+    {"show_previous_notebook_page", "show_notebook_records", "load_tools"}
+)
+def _has_content(data: Any) -> bool:
+    """Whether a result holds anything: an empty search is not a record."""
+
+    if isinstance(data, dict):
+        return any(value not in (None, "", [], {}) for value in data.values())
+    return data not in (None, "", [], {})
+
+
 _ACTION_TOOLS = frozenset(
     {
         "edit_agent_brain",
@@ -1029,6 +1044,16 @@ class RunNotebook:
             isinstance(data, dict)
             and any(key in data for key in ("success", "status", "action"))
         ):
+            references.append(self._record_action(tool_name, data))
+        elif (
+            tool_name in get_configurable_tool_names()
+            and tool_name not in _NOTEBOOK_CONTROL_TOOLS
+            and _has_content(data)
+        ):
+            # A tool no section handles (a task or service list, a Brain
+            # read) is kept as an action. Otherwise the agent sees its result
+            # for one step only, and the duplicate guard then turns the same
+            # call away as already in the run.
             references.append(self._record_action(tool_name, data))
 
         self._last_applied_references = tuple(dict.fromkeys(references))
