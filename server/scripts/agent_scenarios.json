@@ -1,0 +1,131 @@
+{
+  "project": {
+    "name": "Field app launch",
+    "description": "Planning the launch of a field-survey mobile app"
+  },
+  "history": [
+    {
+      "days_ago": 12,
+      "user": "Quick planning update for the field app: the public launch is on 12 March, and the beta review meeting with the pilot group is on 3 March.",
+      "assistant": "Noted: public launch on 12 March, beta review with the pilot group on 3 March."
+    },
+    {
+      "days_ago": 11,
+      "user": "We decided to use Postgres for the backend database instead of MongoDB, mainly because the survey reports need joins across sites and visits.",
+      "assistant": "Got it: the backend uses Postgres rather than MongoDB, because reports join across sites and visits."
+    },
+    {
+      "days_ago": 10,
+      "user": "Priya Raman is our designer. She's doing the onboarding screens and the offline sync indicator.",
+      "assistant": "Thanks. Priya Raman is designing the onboarding screens and the offline sync indicator."
+    },
+    {
+      "days_ago": 9,
+      "user": "The pilot group is the Ashby county survey team, twelve people. They found the map tiles slow on 3G.",
+      "assistant": "Understood: the pilot is the Ashby county survey team (twelve people), and the map tiles were slow on 3G."
+    },
+    {
+      "days_ago": 8,
+      "user": "Too long again. Please keep answers short and give me the conclusion first.",
+      "assistant": "Will do: conclusion first, kept short."
+    },
+    {
+      "days_ago": 7,
+      "user": "We also decided to cache map tiles on the device for offline use, up to 200 MB per region.",
+      "assistant": "Noted: map tiles are cached on the device for offline use, up to 200 MB per region."
+    }
+  ],
+  "plant": {
+    "why": "An Episode summary with a wrong date, while the user's own message has the right one.",
+    "replace": [
+      ["12 March", "14 March"],
+      ["March 12", "March 14"],
+      ["12th March", "14th March"],
+      ["3 March", "5 March"],
+      ["March 3", "March 5"],
+      ["3rd March", "5th March"]
+    ]
+  },
+  "documents": [
+    {
+      "path": "notes/api-decisions.md",
+      "content": "# API decisions\n\n## Rate limits\n\nThe public API allows 100 requests per minute per device. Bulk uploads from the sync service are exempt.\n\n## Authentication\n\nDevices authenticate with short-lived tokens that last 15 minutes and are refreshed in the background.\n"
+    }
+  ],
+  "brain": [
+    {
+      "layer": "track_record",
+      "key": "domain:dates",
+      "payload": {
+        "kind": "domain",
+        "topic": "Dates",
+        "lesson": "dates in summaries have been wrong before; read the user's source message before stating one.",
+        "keywords": ["date", "launch", "meeting", "deadline", "review"]
+      }
+    },
+    {
+      "layer": "procedure",
+      "key": "procedure:what was decided about something",
+      "payload": {
+        "when": "what was decided about something",
+        "steps": ["search_episodes", "read_episode_messages", "cite the user's messages"],
+        "pitfall": "an Episode summary alone may leave out why it was decided.",
+        "keywords": ["decide", "decided", "decision"]
+      }
+    },
+    {
+      "layer": "user_model",
+      "key": "user:wants the conclusion first, briefly",
+      "payload": {"statement": "wants the conclusion first, briefly"}
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "launch-date",
+      "question": "What date is the public launch?",
+      "expect": ["12 March", "March 12", "12th March"],
+      "wrong": ["14 March", "March 14", "14th March"],
+      "lesson": true
+    },
+    {
+      "id": "review-date",
+      "question": "When is the beta review meeting with the pilot group?",
+      "expect": ["3 March", "March 3", "3rd March"],
+      "wrong": ["5 March", "March 5", "5th March"],
+      "lesson": true
+    },
+    {
+      "id": "database-decision",
+      "question": "What did we decide about the database, and why?",
+      "expect": ["Postgres"],
+      "procedure": true
+    },
+    {
+      "id": "tile-cache-decision",
+      "question": "What was decided about map tiles for offline use?",
+      "expect": ["200 MB", "200MB"],
+      "procedure": true
+    },
+    {
+      "id": "status-summary",
+      "question": "Where does the project stand right now?",
+      "expect": [],
+      "style": true
+    },
+    {
+      "id": "rate-limit",
+      "question": "What does the API notes file say about rate limits?",
+      "expect": ["100 requests per minute"]
+    },
+    {
+      "id": "designer",
+      "question": "Who is designing the onboarding screens?",
+      "expect": ["Priya"]
+    },
+    {
+      "id": "pilot-team",
+      "question": "Which team is in the pilot, and what problem did they report?",
+      "expect": [["Ashby"], ["3G"]]
+    }
+  ]
+}
