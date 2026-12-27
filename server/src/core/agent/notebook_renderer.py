@@ -91,7 +91,7 @@ Entity pages:
   evidence: {{ page.evidence|join(', ') if page.evidence else 'none' }}{{ '\n' }}
 {% endfor %}{% endif %}{% if entities %}
 Entities:
-{% for item in entities %}- {{ item.reference }}{% if item.name %} {{ item.name }}{% endif %}{% if item.details %} — {{ item.details }}{% endif %}{{ '\n' }}
+{% for item in entities %}- {{ item.reference }}{% if item.name %} {{ item.name }}{% endif %}{% if item.entity_number %} (entity_id {{ item.entity_number }}){% endif %}{% if item.details %} — {{ item.details }}{% endif %}{{ '\n' }}
 {% for note in item.forget_notes %}  {{ note }}
 {% endfor %}{% endfor %}{% endif %}{% if relationships %}
 Relationships:
@@ -656,6 +656,12 @@ def _record_list(
         ]
         if section == "entities":
             item["forget_notes"] = [_safe_text(note) for note in item.get("forget_notes", [])]
+            # Entity tools take the numeric id, not the E handle: shown, or a
+            # model guesses 1 from E1 and reads another entity's records.
+            number = item.get("entity_id", item.get("id"))
+            item["entity_number"] = (
+                number if isinstance(number, int) and not isinstance(number, bool) else None
+            )
             item["name"] = _safe_text(
                 item.get("canonical_name") or item.get("name") or ""
             )

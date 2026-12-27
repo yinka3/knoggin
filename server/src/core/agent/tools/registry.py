@@ -541,10 +541,6 @@ _CATALOGUE_HEADING = (
 # Measured: on "is the research I started finished?" agents searched memory
 # instead of checking background tasks.
 _CATALOGUE_LINES = {
-    "list_background_tasks": (
-        "Check tasks running in the background, such as research the user "
-        "started earlier: whether each is running, done or cancelled"
-    ),
     "get_entity_recent_activity": (
         "What a person or other entity has been doing lately; takes the id "
         "search_knowledge_entities returns"

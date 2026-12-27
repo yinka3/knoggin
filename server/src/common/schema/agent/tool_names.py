@@ -48,6 +48,9 @@ ALWAYS_SHOWN_TOOL_NAMES = frozenset({
     "search_knowledge_entities", "load_project_topic_context",
     # The run notebook.
     "show_notebook_records", "show_previous_notebook_page",
+    # Whether earlier work is done: models asked "is the research finished?"
+    # search memory instead of loading this. It takes no arguments.
+    "list_background_tasks",
     # Web and research, when the run has them at all.
     "search_web", "search_news", "read_web_page", "record_finding",
     LOAD_TOOLS_TOOL_NAME,

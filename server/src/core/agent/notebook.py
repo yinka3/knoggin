@@ -873,6 +873,12 @@ class RunNotebook:
                     "when history or developments are needed",
                     [ref],
                 )
+                self._add_system_hint(
+                    "get_entity_recent_activity",
+                    {"entity_id": int(entity_id) if entity_id.isdigit() else entity_id},
+                    "when what they have been doing lately is needed",
+                    [ref],
+                )
         elif tool_name == "search_knowledge_messages":
             for item in data if isinstance(data, list) else []:
                 if isinstance(item, dict):

@@ -42,8 +42,10 @@ def test_notebook_deduplicates_entities_and_creates_reference_pages_and_hints():
     assert [hint["tool"] for hint in notebook.possible_next_steps] == [
         "get_entity_relationships",
         "search_episodes",
+        "get_entity_recent_activity",
         "get_entity_relationships",
         "search_episodes",
+        "get_entity_recent_activity",
     ]
     assert notebook.as_dict()["knowledge"]["entities"]["entity:25"]["id"] == 25
 

@@ -486,6 +486,17 @@ def test_a_result_no_section_takes_stays_in_the_notebook_as_an_action():
     assert "job-8" in rendered and "Collect moving quotes" in rendered
 
 
+def test_an_entity_line_shows_the_numeric_id_entity_tools_take():
+    # Measured: shown only "E1 Ada", models called get_entity_recent_activity
+    # with entity_id 1 and read nothing, or another entity's records.
+    notebook = RunNotebook()
+    notebook.apply("search_knowledge_entities", {"data": [
+        {"id": 101, "canonical_name": "Ada", "type": "person"},
+    ]})
+
+    assert "- E1 Ada (entity_id 101) — " in render_notebook(notebook)
+
+
 def test_an_empty_result_or_a_notebook_control_is_not_kept():
     notebook = RunNotebook()
 

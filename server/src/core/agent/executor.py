@@ -182,6 +182,71 @@ def _model_tool_error(failure: Exception, message: str) -> str:
     return failure.message
 
 
+# Where each search tool looks, for telling the user what a run searched.
+_SEARCHED_PLACES = {
+    "search_knowledge_messages": "your messages",
+    "search_episodes": "past conversations",
+    "read_recent_episodes": "recent conversations",
+    "search_project_documents": "the project's documents",
+    "search_knowledge_entities": "the people and things I know about",
+    "load_project_topic_context": "the project's Context",
+    "list_project_files": "the project's files",
+    "search_web": "the web",
+    "search_news": "the news",
+}
+_MAX_PLACES = 4
+_MAX_TERMS = 2
+_TERM_CHARS = 60
+
+
+def found_nothing_message(previous_calls) -> str:
+    """What to tell the user when a run ran out of steps having found nothing.
+
+    Names the places searched and the search terms, so the user can say where
+    else to look or what it is called, instead of only being asked to
+    rephrase.
+    """
+
+    terms: Dict[str, List[str]] = {}
+    for name, raw_args in previous_calls:
+        if name not in _SEARCHED_PLACES:
+            continue
+        try:
+            args = json.loads(raw_args)
+        except (TypeError, ValueError):
+            args = {}
+        found = terms.setdefault(name, [])
+        value = args.get("query") if isinstance(args, dict) else None
+        if not isinstance(value, str) and isinstance(args, dict):
+            topics = args.get("topics")
+            value = ", ".join(t for t in topics if isinstance(t, str)) if isinstance(topics, list) else None
+        value = " ".join(value.split()) if isinstance(value, str) else ""
+        if value and value not in found:
+            found.append(value)
+    places = []
+    for name, place in _SEARCHED_PLACES.items():
+        if name not in terms:
+            continue
+        quoted = [
+            '"' + (term if len(term) <= _TERM_CHARS else term[:_TERM_CHARS].rstrip() + "...") + '"'
+            for term in sorted(terms[name])[:_MAX_TERMS]
+        ]
+        places.append(f"{place} for {' and '.join(quoted)}" if quoted else place)
+    places = places[:_MAX_PLACES]
+    if not places:
+        return (
+            "I couldn't get to an answer: I ran out of steps before I found "
+            "anything to go on. Could you ask again, perhaps with a name or a "
+            "place to look?"
+        )
+    listed = places[0] if len(places) == 1 else f"{', '.join(places[:-1])} and {places[-1]}"
+    return (
+        f"I couldn't find anything on this. I searched {listed}, and nothing "
+        "relevant came up. Is it under another name, or is there somewhere "
+        "else I should look?"
+    )
+
+
 class AgentExecutor:
     """
     Handles the reasoning loop, tool execution, and evidence gathering for an agent run.
@@ -2278,7 +2343,7 @@ class AgentExecutor:
         else:
             self.ctx.finish_without_response()
             clarification_data = {
-                "question": "I'm having trouble with that. Could you rephrase?",
+                "question": found_nothing_message(self.ctx.previous_calls),
                 "usage": self.ctx.usage,
                 "fallback": True,
             }

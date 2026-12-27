@@ -308,8 +308,10 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "get_entity_recent_activity",
             "description": (
-                "Checks for updates or interactions involving an entity within a specific timeframe. "
-                "Use for queries like 'What's the status of X?', 'Have I talked about Y lately?', or 'Catch me up on Z'."
+                "What a person, place or other entity has been doing or been part of lately: the recent "
+                "messages and events that involve them. Use it when the user asks what someone has been up "
+                "to, what's new with them, or to catch up on them ('What has Ada been up to?', 'Anything new "
+                "with the landlord?', 'Catch me up on Z'). Get the entity_id from search_knowledge_entities first."
             ),
             "parameters": {
                 "type": "object",
@@ -1212,8 +1214,12 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "list_background_tasks",
             "description": (
-                "List the background tasks started from this chat and their "
-                "states. An interrupted task was cut off by a restart; running it "
+                "List the background tasks started from this chat (research, deep "
+                "research and other work handed off with start_background_task) "
+                "and the state of each: still running, finished, failed and so "
+                "on. Use it when the user asks whether research or other "
+                "work started earlier is finished, or what came of it; memory "
+                "searches don't hold a task's state. An interrupted task was cut off by a restart; running it "
                 "again starts over and costs a full task, so ask the user before "
                 "starting it again."
             ),
