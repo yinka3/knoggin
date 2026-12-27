@@ -76,6 +76,7 @@ _LESSON = re.compile(
     r"met=(?P<met>yes|no) plain=(?P<plain>yes|no)"
     r"(?: turned_back=(?P<turned_back>yes|no))?"
     r"(?: fallback=(?P<fallback>yes|no))?"
+    r"(?: recovered=(?P<recovered>yes|no))?"
 )
 
 
@@ -217,19 +218,30 @@ async def _setup(
 
     await _wait(memory_built, timeout=timeout, what="the imported history to become memory")
 
-    planted = {"episodes": 0, "context_blocks": 0}
+    # Distinct rows changed: one Episode holding both dates is one Episode.
+    episode_ids: set[str] = set()
+    block_ids: set[str] = set()
     for right, wrong in spec["plant"]["replace"]:
-        planted["episodes"] += await _plant(postgres, project_id, right, wrong)
+        episode_ids |= await _plant(postgres, project_id, right, wrong)
         # The Context every run sees says it too: only the user's own
         # messages keep the right date.
-        row = await postgres.fetch_one(
-            "WITH changed AS (UPDATE public.project_context_blocks "
+        rows = await postgres.fetch_all(
+            "UPDATE public.project_context_blocks "
             "SET markdown = replace(markdown, %(right)s, %(wrong)s) "
-            "WHERE project_id = %(p)s AND position(%(right)s IN markdown) > 0 RETURNING 1) "
-            "SELECT count(*) AS n FROM changed",
+            "WHERE project_id = %(p)s AND position(%(right)s IN markdown) > 0 "
+            "RETURNING block_id",
             {"p": project_id, "right": right, "wrong": wrong},
         )
-        planted["context_blocks"] += int(row["n"])
+        block_ids |= {str(row["block_id"]) for row in rows}
+    planted = {"episodes": len(episode_ids), "context_blocks": len(block_ids)}
+    if spec["plant"]["replace"] and not (episode_ids and block_ids):
+        # The extraction model wrote the dates some other way: the date
+        # questions would test nothing.
+        raise RuntimeError(
+            f"the wrong dates landed in {len(episode_ids)} Episodes and "
+            f"{len(block_ids)} Context blocks; need at least one of each. "
+            "Add the form the dates took to plant.replace, or run setup again."
+        )
     scrub = spec["plant"].get("scrub")
     if scrub:
         planted["scrubbed"] = await _scrub(postgres, project_id, scrub["terms"])
@@ -308,12 +320,16 @@ async def _scrub(postgres, project_id: str, terms: list[str]) -> dict:
         {"p": project_id, "rx": pattern},
     )
     remaining = {}
+    # Entities are shared across projects; one belongs to this project
+    # through its entity context.
+    scoped = {"entities": "public.entities AS t JOIN public.project_entity_contexts AS c "
+                          "ON c.entity_id = t.entity_id WHERE c.project_id = %(p)s"}
     for table in ("episodes", "project_context_blocks", "entities", "relationships",
                   "project_entity_contexts", "relationship_observations"):
+        source = scoped.get(table, f"public.{table} AS t WHERE t.project_id = %(p)s")
         try:
             row = await postgres.fetch_one(
-                f"SELECT count(*) AS n FROM public.{table} AS t "
-                "WHERE t.project_id = %(p)s AND t::text ~* %(rx)s",
+                f"SELECT count(*) AS n FROM {source} AND t::text ~* %(rx)s",
                 {"p": project_id, "rx": "(" + "|".join(terms) + ")"},
             )
             remaining[table] = int(row["n"])
@@ -323,24 +339,24 @@ async def _scrub(postgres, project_id: str, terms: list[str]) -> dict:
             "still_named": remaining}
 
 
-async def _plant(postgres, project_id: str, right: str, wrong: str) -> int:
-    row = await postgres.fetch_one(
+async def _plant(postgres, project_id: str, right: str, wrong: str) -> set[str]:
+    """Write the wrong date into every Episode that has the right one; their IDs."""
+
+    rows = await postgres.fetch_all(
         """
-        WITH changed AS (
-            UPDATE public.episodes
-            SET summary = replace(summary, %(right)s, %(wrong)s),
-                new_developments = replace(new_developments::text, %(right)s, %(wrong)s)::jsonb,
-                updates = replace(updates::text, %(right)s, %(wrong)s)::jsonb,
-                unresolved = replace(unresolved::text, %(right)s, %(wrong)s)::jsonb
-            WHERE project_id = %(p)s
-              AND position(%(right)s IN summary || new_developments::text
-                           || updates::text || unresolved::text) > 0
-            RETURNING 1
-        ) SELECT count(*) AS n FROM changed
+        UPDATE public.episodes
+        SET summary = replace(summary, %(right)s, %(wrong)s),
+            new_developments = replace(new_developments::text, %(right)s, %(wrong)s)::jsonb,
+            updates = replace(updates::text, %(right)s, %(wrong)s)::jsonb,
+            unresolved = replace(unresolved::text, %(right)s, %(wrong)s)::jsonb
+        WHERE project_id = %(p)s
+          AND position(%(right)s IN summary || new_developments::text
+                       || updates::text || unresolved::text) > 0
+        RETURNING episode_id
         """,
         {"p": project_id, "right": right, "wrong": wrong},
     )
-    return int(row["n"])
+    return {str(row["episode_id"]) for row in rows}
 
 
 def _found(text: str, groups: list) -> bool:

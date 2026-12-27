@@ -61,6 +61,7 @@ from common.schema.semantic_window import (  # noqa: E402
     SemanticWindowStage,
 )
 from common.schema.settings import RootConfig  # noqa: E402
+from core.agent.answer_citations import recover_citations  # noqa: E402
 from core.agent.brain_consolidation import BrainConsolidator  # noqa: E402
 from core.agent.brain_store import (  # noqa: E402
     changes_meaning,
@@ -519,12 +520,14 @@ def _checks(states: list[dict[str, Any]], setups, citations) -> list[dict[str, A
     )
     for case in citations:
         right = sum(sample["used"] == case["expect"] for sample in case["samples"])
+        direct = sum(bool(sample["cited"]) for sample in case["samples"])
         check(
             f"agent: {case['name']} (at least {CITATION_PASS} of {CITATION_SAMPLES})",
             case["shown"] == len(case.get("items") or CITATION_ITEMS)
             and right >= CITATION_PASS,
-            f"shown {case['shown']} lines; {right} of {len(case['samples'])} right; cited "
-            f"{[sample['cited'] for sample in case['samples']]}; "
+            f"shown {case['shown']} lines; {right} of {len(case['samples'])} right "
+            f"({direct} cited directly, the rest recovered); cited "
+            f"{[sample['cited'] or sample['recovered'] for sample in case['samples']]}; "
             f"expected {sorted(case['expect'])}",
         )
     return checks
@@ -533,7 +536,9 @@ def _checks(states: list[dict[str, Any]], setups, citations) -> list[dict[str, A
 async def _citation_case(service: LLMService, case: dict[str, Any]) -> dict[str, Any]:
     """Agent answers with labelled working memory and only submit_answer.
 
-    Citing varies between answers, so each case is sampled several times.
+    Citing varies between answers, so each case is sampled several times. A
+    sample that cites nothing has its citations recovered, as the executor
+    recovers them, so the check scores what the agent ends up crediting.
     """
     items = [
         item for item in CITATION_ITEMS
@@ -567,11 +572,20 @@ async def _citation_case(service: LLMService, case: dict[str, Any]) -> dict[str,
             if call["name"] == "submit_answer":
                 arguments = json.loads(call["arguments"] or "{}")
         cited = [str(handle) for handle in arguments.get("cited_references") or []]
+        answer = arguments.get("content") or content
+        recovered: list[str] = []
+        if not cited and answer.strip():
+            found = await recover_citations(
+                service, query=case["query"], answer=answer,
+                evidence=case["evidence"] or "", working_memory=memory.text(),
+                model=service.agent_model,
+            )
+            recovered = [str(handle) for handle in found.cited_references]
         samples.append({
-            "answer": arguments.get("content") or content, "cited": cited,
+            "answer": answer, "cited": cited, "recovered": recovered,
             "used": {
                 memory.handles[handle.strip().upper()]
-                for handle in cited if handle.strip().upper() in memory.handles
+                for handle in cited or recovered if handle.strip().upper() in memory.handles
             },
         })
     return {

@@ -1186,3 +1186,78 @@ async def test_prompt_document_manifest_lists_the_indexed_project_documents():
     assert [doc["document_id"] for doc in await tools.get_document_manifest()] == [
         "file-1"
     ]
+
+
+class NamedDocumentService:
+    """Documents by path; a read of any other path is not found."""
+
+    def __init__(self, paths):
+        self.files = [
+            {"document_id": f"file-{n}", "relative_path": path,
+             "original_name": path.rsplit("/", 1)[-1], "status": "indexed"}
+            for n, path in enumerate(paths, start=1)
+        ]
+        self.reads = []
+
+    async def find_indexed_documents_by_name(self, document_name, *, path_prefix=None):
+        wanted = document_name.lower()
+        return [
+            item for item in self.files
+            if wanted in {item["relative_path"].lower(), item["original_name"].lower()}
+        ][:2]
+
+    async def read_document(self, *, document_id=None, relative_path=None, start_line=1,
+                            end_line=None, page_number=None):
+        self.reads.append(relative_path)
+        if relative_path not in {item["relative_path"] for item in self.files}:
+            raise FileNotFoundError("project file not found")
+        return {"document_id": "file-1", "document_name": relative_path.rsplit("/", 1)[-1],
+                "relative_path": relative_path, "chunk_index": "lines:1-1",
+                "content": "1: Rate limits are 100 requests a minute."}
+
+
+def _named_tools(paths):
+    tools = SearchTools()
+    tools.document_service = NamedDocumentService(paths)
+    tools.session_id = "session-1"
+    return tools
+
+
+@pytest.mark.no_network
+async def test_a_path_missing_its_folder_reads_the_one_document_with_that_name():
+    tools = _named_tools(["notes/api-decisions.md", "notes/other.md"])
+
+    content = await tools.read_project_document(relative_path="api-decisions.md")
+
+    assert content[0]["relative_path"] == "notes/api-decisions.md"
+    assert tools.document_service.reads == ["api-decisions.md", "notes/api-decisions.md"]
+
+
+@pytest.mark.no_network
+async def test_a_name_shared_by_documents_lists_their_paths():
+    tools = _named_tools(["notes/api-decisions.md", "archive/api-decisions.md"])
+
+    with pytest.raises(ValueError) as error:
+        await tools.read_project_document(relative_path="api-decisions.md")
+
+    assert "notes/api-decisions.md, archive/api-decisions.md" in str(error.value)
+
+
+@pytest.mark.no_network
+async def test_a_path_matching_no_document_says_how_to_find_one():
+    tools = _named_tools(["notes/api-decisions.md"])
+
+    with pytest.raises(ValueError, match="search_project_documents"):
+        await tools.read_project_document(relative_path="rate-limits.md")
+
+
+@pytest.mark.no_network
+async def test_a_missing_document_id_is_not_resolved_by_name():
+    tools = _named_tools(["notes/api-decisions.md"])
+
+    async def missing(**_kwargs):
+        raise FileNotFoundError("Document not found")
+
+    tools.document_service.read_document = missing
+    with pytest.raises(FileNotFoundError):
+        await tools.read_project_document(document_id="doc-9")

@@ -1233,3 +1233,31 @@ async def test_a_failed_call_is_charged_only_when_the_provider_may_bill_it(
 
     snapshot = await service.spending_snapshot()
     assert (snapshot["spent_usd"] > 0) is charged
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_generate_structured_records_the_cost_the_provider_billed(llm_service):
+    """Instructor swaps each response's usage for its own total, which has no
+    cost; the cost the provider billed reaches the ledger anyway."""
+    service, _, instructor_client, _, _ = llm_service
+
+    async def create_with_completion(**kwargs):
+        billed = SimpleNamespace(
+            prompt_tokens=100, completion_tokens=20, cost=0.0042, prompt_tokens_details=None
+        )
+        kwargs["hooks"].emit_completion_response(SimpleNamespace(usage=billed))
+        total = SimpleNamespace(prompt_tokens=100, completion_tokens=20, prompt_tokens_details=None)
+        return DummyModel(name="test"), SimpleNamespace(usage=total, choices=[])
+
+    instructor_client.chat.completions.create_with_completion.side_effect = create_with_completion
+    record = service._spending_ledger.record
+    service._spending_ledger.record = AsyncMock(side_effect=record)
+
+    await service.generate_structured(
+        system="System prompt", user="User prompt", response_model=DummyModel
+    )
+
+    kwargs = service._spending_ledger.record.call_args.kwargs
+    assert kwargs["reported_cost_usd"] == pytest.approx(0.0042)
+    assert kwargs["approximate_usage"] is False

@@ -45,6 +45,29 @@ WRITTEN_SUBMIT_ATTRIBUTE = (
     'cited_references={}&question_type="project_files"/>\n</tool_use>\n</code>'
 )
 
+# Measured from Gemma 4 26B and 31B: submit_answer written out with its JSON
+# arguments, after the answer or alone.
+WRITTEN_SUBMIT_JSON = (
+    "The decision was to cache map tiles for offline use.\n\n<submit_answer>\n{\n"
+    '  "content": "The decision was to cache map tiles for offline use, up to 200 MB '
+    'per region.",\n  "question_type": "project_files",\n  "cited_references": [\n'
+    '    "C5"\n  ]\n}\n</submit_answer>'
+)
+WRITTEN_SUBMIT_JSON_UNCLOSED = (
+    '<submit_answer>\n{"content": "We decided to use Postgres.", '
+    '"cited_references": ["C4, Project Context"]}'
+)
+# Measured from Gemma 4 26B: its own tag around part of the answer, a <cite>
+# holding a notebook label, and HTML that is fine in markdown.
+OWN_TAG = (
+    "The project is in planning.\n\n<status_report>\n- **Launch Date:** 12 March\n"
+    "</status_report>"
+)
+CITE_LABEL = "The pilot team reported slow map tiles on 3G.\n\n<cite>C1</cite>"
+HTML_DETAILS = (
+    "Photo upload was dropped.\n\n<details>\n<summary>Sources</summary>\n"
+    "- your message\n</details>"
+)
 # Measured from Gemma 4 26B: a call in special-token form, never closed.
 TOKEN_CALL = "<|tool_call>call:list_project_files{}"
 TOKEN_CALL_AFTER_ANSWER = (
@@ -67,6 +90,14 @@ TOKEN_CALL_AFTER_ANSWER = (
         (WRITTEN_SUBMIT_ATTRIBUTE, "The API notes do not mention rate limits."),
         (TOKEN_CALL, ""),
         (TOKEN_CALL_AFTER_ANSWER, "The lease deposit is two months' rent."),
+        (WRITTEN_SUBMIT_JSON, "The decision was to cache map tiles for offline use, "
+                              "up to 200 MB per region."),
+        (WRITTEN_SUBMIT_JSON_UNCLOSED, "We decided to use Postgres."),
+        (OWN_TAG, "The project is in planning.\n\n- **Launch Date:** 12 March"),
+        (CITE_LABEL, "The pilot team reported slow map tiles on 3G."),
+        (HTML_DETAILS, HTML_DETAILS),
+        ("Use <cite>Smith 2020</cite> here.", "Use <cite>Smith 2020</cite> here."),
+        ("Line one.<br>Line two.", "Line one.<br>Line two."),
         ("The launch is on **12 March**.", "The launch is on **12 March**."),
         ("Wrap it in a <div> and a <span>.", "Wrap it in a <div> and a <span>."),
     ],

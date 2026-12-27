@@ -20,6 +20,7 @@ import httpx
 import instructor
 import tiktoken
 from instructor.core import AsyncInstructor, InstructorRetryException
+from instructor.core.hooks import Hooks
 from loguru import logger
 from openai import (
     APIConnectionError,
@@ -140,6 +141,24 @@ def reported_cost(usage: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if math.isfinite(value) and value >= 0 else None
+
+
+def _keep_usage(kept: list[Any]):
+    """An Instructor hook that keeps each raw response's usage in `kept`."""
+
+    def keep(response: Any) -> None:
+        kept.append(getattr(response, "usage", None))
+
+    return keep
+
+
+def _attempt_usage(kept: list[Any], completion: Any) -> Any:
+    """The provider's own usage for one structured request, cost included,
+    or Instructor's total when no raw response was seen."""
+
+    if kept and kept[-1] is not None:
+        return kept[-1]
+    return getattr(completion, "usage", None)
 
 
 def prompt_cache_tokens(usage: Any) -> tuple[int, int]:
@@ -1058,12 +1077,18 @@ class LLMService:
                 )
                 recorded = False
                 completion = None
+                # Instructor replaces a response's usage with its own running
+                # total, which drops the cost the provider billed; keep the
+                # provider's own usage for this request.
+                provider_usage: list[Any] = []
+                hooks = Hooks()
+                hooks.on("completion:response", _keep_usage(provider_usage))
                 try:
                     (
                         response,
                         completion,
                     ) = await instructor_client.chat.completions.create_with_completion(
-                        **create_kwargs
+                        **create_kwargs, hooks=hooks
                     )
                     await self._record_external_attempt(
                         reservation,
@@ -1071,7 +1096,7 @@ class LLMService:
                         system=system,
                         user=user,
                         content=str(response),
-                        provider_usage=getattr(completion, "usage", None),
+                        provider_usage=_attempt_usage(provider_usage, completion),
                         failed=False,
                         aac_budget=aac_budget,
                     )
@@ -1088,7 +1113,7 @@ class LLMService:
                             model=model,
                             system=system,
                             user=user,
-                            provider_usage=getattr(completion, "usage", None),
+                            provider_usage=_attempt_usage(provider_usage, completion),
                             failed=True,
                             billable=(
                                 completion is not None
@@ -1160,7 +1185,7 @@ class LLMService:
                             model=model,
                             system=system,
                             user=user,
-                            provider_usage=getattr(completion, "usage", None),
+                            provider_usage=_attempt_usage(provider_usage, completion),
                             failed=True,
                             billable=self._may_be_billed(exc),
                             aac_budget=aac_budget,
@@ -1195,7 +1220,7 @@ class LLMService:
                             model=model,
                             system=system,
                             user=user,
-                            provider_usage=getattr(completion, "usage", None),
+                            provider_usage=_attempt_usage(provider_usage, completion),
                             failed=True,
                             billable=self._may_be_billed(
                                 exc,
@@ -1225,7 +1250,7 @@ class LLMService:
                             model=model,
                             system=system,
                             user=user,
-                            provider_usage=getattr(completion, "usage", None),
+                            provider_usage=_attempt_usage(provider_usage, completion),
                             failed=True,
                             billable=True,
                             aac_budget=aac_budget,
@@ -1234,7 +1259,7 @@ class LLMService:
         if response is None:
             raise AssertionError("structured generation completed without a response")
         truncated = self._truncation_message(
-            getattr(completion, "usage", None), system=system, user=user
+            _attempt_usage(provider_usage, completion), system=system, user=user
         )
         if truncated:
             raise LLMContextTruncatedError(truncated, details={"model": model})

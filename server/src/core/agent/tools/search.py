@@ -865,10 +865,50 @@ class DocumentSearchTools:
         }
         if page_number is not None:
             read_kwargs["page_number"] = page_number
-        result = await self.document_service.read_document(
-            **read_kwargs,
-        )
+        try:
+            result = await self.document_service.read_document(
+                **read_kwargs,
+            )
+        except FileNotFoundError:
+            if document_id is not None or relative_path is None:
+                raise
+            read_kwargs["relative_path"] = await self._resolve_document_name(relative_path)
+            result = await self.document_service.read_document(**read_kwargs)
         return [self._with_document_source_context(result)]
+
+    async def _resolve_document_name(self, relative_path: str) -> str:
+        """The one visible document a missing path names, by its file name.
+
+        Measured runs (Gemma 4 31B) asked for "api-decisions.md" when the
+        document was "notes/api-decisions.md", and retried the same path
+        until the run failed: the error said nothing about why. Raises
+        ValueError, which the model sees, when the name matches none or
+        several.
+        """
+
+        name = relative_path.strip().rstrip("/").rsplit("/", 1)[-1]
+        matches = await self.document_service.find_indexed_documents_by_name(name) if name else []
+        wanted = name.lower()
+        selected = [
+            document for document in matches
+            if str(document.get("original_name") or "").lower() == wanted
+            or str(document.get("relative_path") or "").lower().rsplit("/", 1)[-1] == wanted
+        ]
+        if len(selected) == 1:
+            resolved = str(selected[0]["relative_path"])
+            await self._require_focus_document(document_id=None, relative_path=resolved)
+            logger.info("read_project_document: no document at the given path; read {} by its name", resolved)
+            return resolved
+        if selected:
+            paths = ", ".join(str(document["relative_path"]) for document in selected)
+            raise ValueError(
+                f"No document at that path. Documents with that name: {paths}. "
+                "Use one of these paths."
+            )
+        raise ValueError(
+            "No document at that path. Find its path with search_project_documents "
+            "or list_project_documents."
+        )
 
     async def search_project_documents(
         self,

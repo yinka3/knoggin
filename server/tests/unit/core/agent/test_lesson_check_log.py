@@ -377,3 +377,54 @@ async def test_text_before_a_tool_call_is_released_when_held():
 
     assert streamed(events) == "Checking the message. "
     assert events[-1]["event"] == "response"
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_an_answer_citing_nothing_has_its_citations_recovered():
+    run = run_with()
+    llm = ScriptedLLM([submit([])])
+    recoveries = recovering(llm, ["M1", "BR1"])
+
+    events, lines = await execute_with(run, llm)
+
+    assert events[-1]["event"] == "response"
+    assert len(recoveries) == 1
+    assert [ref.split(":", 1)[0] for ref in run.cited_references] == ["message"]
+    assert list(run.brain_items_used) == ["dates"]
+    assert "met=yes plain=no turned_back=no fallback=no recovered=yes" in lines[0]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_an_answer_citing_something_is_not_recovered():
+    run = run_with()
+    llm = ScriptedLLM([submit(["ep_a3f91c"])])
+    recoveries = recovering(llm)
+
+    _, lines = await execute_with(run, llm)
+
+    assert recoveries == []
+    assert "recovered=no" in lines[0]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+@pytest.mark.parametrize(("recovered", "turned_back"), [(["M1"], False), (["ep_a3f91c"], True)])
+async def test_an_enforced_answer_citing_nothing_is_judged_on_what_it_relied_on(
+    recovered, turned_back
+):
+    run = enforced_run()
+    steps = [submit([], "The launch is on 12 March.")]
+    if turned_back:
+        steps.append(submit(["M1"], "The launch is on 12 March.", "submit-2"))
+    llm = ScriptedLLM(steps)
+    recoveries = recovering(llm, recovered)
+
+    events, lines = await execute_with(run, llm)
+
+    # Recovered before the check, and not again when it is accepted.
+    assert len(recoveries) == 1
+    assert len(llm.calls) == (2 if turned_back else 1)
+    assert events[-1]["event"] == "response"
+    assert f"turned_back={'yes' if turned_back else 'no'}" in lines[0]

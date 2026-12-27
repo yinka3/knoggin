@@ -288,6 +288,10 @@ class AgentExecutor:
         # and whether the answer last submitted came that way.
         self._plain_reply = False
         self._answer_was_plain = False
+        # The answer last submitted cited nothing that resolved: no notebook
+        # reference and no Brain line. Its citations are recovered like a
+        # plain reply's.
+        self._answer_cited_nothing = False
         # Whether an answer was turned back for ignoring a domain lesson, and
         # whether the answer is the fallback summary written after the steps
         # ran out, and whether a clarification that asked nothing was refused.
@@ -638,10 +642,15 @@ class AgentExecutor:
                             submit.args.get("question_type"),
                         )
                         self._answer_was_plain = self._plain_reply
+                        self._answer_cited_nothing = not self._plain_reply and not (
+                            self.ctx.cited_references or self.ctx.brain_items_used
+                        )
                         held = held_tokens is not None
-                        if self._plain_reply and held:
-                            # A held plain reply names its sources before it
-                            # is judged, as an accepted one would anyway.
+                        if (self._plain_reply and held) or (
+                            self._answer_cited_nothing and self._lesson_turn_back_open(phase)
+                        ):
+                            # It names its sources before it is judged, as an
+                            # accepted one would anyway.
                             await self._recover_citations(content)
                             self._recovered_for = content
                         turn_back = self._lesson_turn_back(phase, held=held)
@@ -813,7 +822,9 @@ class AgentExecutor:
     async def _final_response(
         self, content: str, artifact: ArtifactDraft | None
     ) -> InternalAgentStreamEvent:
-        if self._answer_was_plain and self._recovered_for != content:
+        if (
+            self._answer_was_plain or self._answer_cited_nothing
+        ) and self._recovered_for != content:
             await self._recover_citations(content)
         self._log_lesson_check()
         artifact = self._complete_artifact(content, artifact)
@@ -849,7 +860,8 @@ class AgentExecutor:
         }
         logger.info(
             "Brain lesson check: model={} lessons={} cited_lessons={} "
-            "primary_sources={} met={} plain={} turned_back={} fallback={}",
+            "primary_sources={} met={} plain={} turned_back={} fallback={} "
+            "recovered={}",
             self.ctx.model or self.llm.agent_model,
             ",".join(lessons),
             ",".join(handle for handle in lessons if handle in followed) or "none",
@@ -858,6 +870,10 @@ class AgentExecutor:
             "yes" if self._answer_was_plain else "no",
             "yes" if self._lesson_turned_back else "no",
             "yes" if self._answer_was_fallback else "no",
+            "yes" if (
+                self._answer_was_plain or self._answer_cited_nothing
+                or self._answer_was_fallback
+            ) else "no",
         )
 
     def _empty_clarification(self, question: object) -> str | None:
@@ -929,6 +945,8 @@ class AgentExecutor:
             for handle in lessons
         )
         enabled = _enabled_tools(self.ctx)
+        # Measured: naming Episodes and the Context as summaries, and saying
+        # how to read the messages, left Gemma 4 more often on the wrong date.
         tools = [
             name for name in (
                 "search_knowledge_messages",
@@ -947,12 +965,17 @@ class AgentExecutor:
     async def _recover_citations(self, content: str) -> None:
         """Name what an uncited answer relied on; its text stays as it is.
 
-        Without this, a plain reply (one that skipped submit_answer) or the
-        fallback summary cites nothing: no sources, no tool or Brain credit.
-        A failed call leaves it that way.
+        Without this, a plain reply (one that skipped submit_answer), an
+        answer whose citations named nothing the run holds, or the fallback
+        summary cites nothing: no sources, no tool or Brain credit. A failed
+        call leaves it that way.
         """
 
-        kind = "fallback summary" if self._answer_was_fallback else "plain reply"
+        kind = (
+            "fallback summary" if self._answer_was_fallback
+            else "plain reply" if self._answer_was_plain
+            else "uncited answer"
+        )
 
         evidence = build_evidence_context(self.ctx) if self.ctx.has_any() else ""
         memory = self.ctx.working_memory if self.ctx.brain_handles else ""
