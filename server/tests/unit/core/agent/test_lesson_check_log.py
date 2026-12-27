@@ -263,3 +263,117 @@ async def test_a_fallback_answer_is_logged_and_recorded_in_the_brain():
     lines = [line for line in logged if "Brain lesson check" in line]
     assert len(lines) == 1
     assert "met=yes plain=no turned_back=no fallback=yes" in lines[0]
+
+
+def plain_reply(text):
+    return [
+        {"event": "token", "data": {"content": text}},
+        {"event": "step_completed", "data": {"content": text, "finish_reason": "stop",
+                                             "usage": {}}},
+    ]
+
+
+def recovering(llm, *cited_lists):
+    """Citation recovery for plain replies names these, one list per call."""
+
+    replies = list(cited_lists)
+    calls = []
+
+    async def recovered(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(cited_references=replies.pop(0), question_type="fact")
+
+    llm.generate_structured = recovered
+    return calls
+
+
+async def execute_with(run, llm):
+    logged = []
+    sink = logger.add(lambda message: logged.append(str(message)), level="INFO")
+    try:
+        events = [
+            event async for event in
+            AgentExecutor(run, llm, SimpleNamespace(document_service=None))._execute_run()
+        ]
+    finally:
+        logger.remove(sink)
+    return events, [line for line in logged if "Brain lesson check" in line]
+
+
+def streamed(events):
+    return "".join(e["data"]["content"] for e in events if e["event"] == "token")
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_a_held_plain_reply_ignoring_the_lesson_is_turned_back_unseen():
+    run = enforced_run()
+    llm = ScriptedLLM([
+        plain_reply("The launch is on 14 March."),
+        submit(["M1", "BR1"], "The launch is on 12 March.", "submit-2"),
+    ])
+    recoveries = recovering(llm, ["ep_a3f91c"])
+
+    events, lines = await execute_with(run, llm)
+
+    # The rejected reply never reached the user.
+    assert "14 March" not in streamed(events)
+    assert len(llm.calls) == 2
+    assert "Answer not accepted yet" in llm.calls[1]["user"]
+    assert events[-1]["event"] == "response"
+    assert "12 March" in events[-1]["data"]["content"]
+    assert len(recoveries) == 1
+    assert "met=yes plain=no turned_back=yes" in lines[0]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+@pytest.mark.parametrize("enforce", [ENFORCED, ("another-model",)])
+async def test_a_plain_reply_citing_the_message_streams_and_is_recovered_once(enforce):
+    run = enforced_run(enforce)
+    llm = ScriptedLLM([plain_reply("The launch is on 12 March.")])
+    recoveries = recovering(llm, ["M1", "BR1"])
+
+    events, lines = await execute_with(run, llm)
+
+    assert streamed(events) == "The launch is on 12 March."
+    assert len(llm.calls) == 1
+    assert events[-1]["event"] == "response"
+    # Held or not, one recovery names its sources.
+    assert len(recoveries) == 1
+    assert [ref.split(":", 1)[0] for ref in run.cited_references] == ["message"]
+    assert "met=yes plain=yes turned_back=no" in lines[0]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_a_second_held_plain_reply_goes_through():
+    run = enforced_run()
+    llm = ScriptedLLM([
+        plain_reply("The launch is on 14 March."),
+        plain_reply("Still 14 March."),
+    ])
+    recoveries = recovering(llm, ["ep_a3f91c"], ["ep_a3f91c"])
+
+    events, lines = await execute_with(run, llm)
+
+    # Once turned back, the next reply streams as it comes.
+    assert streamed(events) == "Still 14 March."
+    assert events[-1]["data"]["content"] == "Still 14 March."
+    assert len(recoveries) == 2
+    assert "met=no plain=yes turned_back=yes" in lines[0]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_text_before_a_tool_call_is_released_when_held():
+    run = enforced_run()
+    llm = ScriptedLLM([[
+        {"event": "token", "data": {"content": "Checking the message. "}},
+        *submit(["M1"]),
+    ]])
+
+    events, _ = await execute_with(run, llm)
+
+    assert streamed(events) == "Checking the message. "
+    assert events[-1]["event"] == "response"

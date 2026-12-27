@@ -18,7 +18,9 @@ Setup, in a throwaway database:
    about the user.
 
 Then each scenario question is asked in a fresh session, ``--runs`` times per
-``--model``. Each run records the answer, whether it has the expected facts
+``--model``. The session and its messages are removed after each run, so a
+later run never finds an earlier answer and every run sees the same project.
+Each run records the answer, whether it has the expected facts
 or the planted wrong ones, the tools called, the Brain items shown and used,
 the domain-lesson check, and the tokens; the cost of every model call is
 added up per model as billed. A report goes to brain_testing/.
@@ -375,6 +377,30 @@ def _date_verdict(text: str, scenario: dict[str, Any]) -> str | None:
     return "wrong"
 
 
+async def _forget_session(runtime, session_id: str) -> None:
+    """Remove a finished run's session and its messages.
+
+    Otherwise a later run's search finds this run's answer as a message,
+    and a model's early mistakes feed its later runs.
+    """
+
+    postgres = runtime.resources.postgres
+    try:
+        await runtime.sessions.delete_session(session_id)
+        await postgres.execute(
+            "DELETE FROM public.sessions WHERE session_id = %(s)s", {"s": session_id}
+        )
+        left = await postgres.fetch_one(
+            "SELECT count(*) AS n FROM public.messages WHERE session_id = %(s)s",
+            {"s": session_id},
+        )
+        if left and left["n"]:
+            raise RuntimeError(f"{left['n']} messages left")
+    except Exception as exc:  # noqa: BLE001 - reported, the run's result stands
+        print(f"  warning: session {session_id} was not removed ({exc}); "
+              "later runs may find its answer", flush=True)
+
+
 async def _ask(runtime, setup: dict[str, Any], scenario: dict[str, Any], model: str) -> dict:
     from loguru import logger
 
@@ -429,6 +455,7 @@ async def _ask(runtime, setup: dict[str, Any], scenario: dict[str, Any], model: 
     )
     lesson = next((match.groupdict() for line in logged if (match := _LESSON.search(line))), None)
     sources = data.get("sources_consulted") or []
+    await _forget_session(runtime, session.session_id)
     return {
         "scenario": scenario["id"], "model": model,
         "outcome": terminal["event"] if terminal else "none",

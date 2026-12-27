@@ -294,6 +294,9 @@ class AgentExecutor:
         self._lesson_turned_back = False
         self._answer_was_fallback = False
         self._clarification_refused = False
+        # The answer text whose citations were already recovered, so a held
+        # plain reply that is accepted is not recovered twice.
+        self._recovered_for: str | None = None
         token_counter = getattr(llm, "count_tokens", None)
         if callable(token_counter):
             ctx.notebook.set_token_counter(token_counter)
@@ -452,6 +455,9 @@ class AgentExecutor:
             pending_tool_calls: List[_ToolCall] = []
             step_failed = False
             step_completed = False
+            # While a shown lesson can still turn the answer back, the step's
+            # text is held until it is known not to be a rejected plain reply.
+            held_tokens: list | None = [] if self._lesson_turn_back_open(phase) else None
 
             async for event in self._step(
                 current_time,
@@ -469,11 +475,19 @@ class AgentExecutor:
                 data = event["data"]
                 self._capture_step_event(event_type, data)
 
+                if event_type == "token" and held_tokens is not None:
+                    held_tokens.append(event)
+                    continue
                 if event_type in ("token", "thinking"):
                     yield event
                     continue
 
                 if event_type == "tool_calls":
+                    if held_tokens and not self._plain_reply:
+                        # Real tool calls: the text before them was no answer.
+                        for token in held_tokens:
+                            yield token
+                        held_tokens.clear()
                     pending_tool_calls.extend(
                         self._parse_tool_calls(
                             data["calls"],
@@ -624,16 +638,27 @@ class AgentExecutor:
                             submit.args.get("question_type"),
                         )
                         self._answer_was_plain = self._plain_reply
-                        turn_back = self._lesson_turn_back(phase)
+                        held = held_tokens is not None
+                        if self._plain_reply and held:
+                            # A held plain reply names its sources before it
+                            # is judged, as an accepted one would anyway.
+                            await self._recover_citations(content)
+                            self._recovered_for = content
+                        turn_back = self._lesson_turn_back(phase, held=held)
                         if turn_back is not None:
                             logger.info(
-                                "AgentExecutor: answer cited no primary source "
-                                "for a shown lesson; turning it back."
+                                "AgentExecutor: {} cited no primary source "
+                                "for a shown lesson; turning it back.",
+                                "held plain reply" if self._plain_reply else "answer",
                             )
                             last_result = [{"tool": "submit_answer", "error": turn_back}]
                             # Still the answer if the run ends before another.
                             synthesis_draft = (content, artifact)
                             break
+                        if held_tokens:
+                            for token in held_tokens:
+                                yield token
+                            held_tokens.clear()
                         if phase is not _AgentPhase.SYNTHESIZE and (
                             self.ctx.new_evidence_gathered
                             or self.ctx.has_completed_deep_research_gap_review()
@@ -788,7 +813,7 @@ class AgentExecutor:
     async def _final_response(
         self, content: str, artifact: ArtifactDraft | None
     ) -> InternalAgentStreamEvent:
-        if self._answer_was_plain:
+        if self._answer_was_plain and self._recovered_for != content:
             await self._recover_citations(content)
         self._log_lesson_check()
         artifact = self._complete_artifact(content, artifact)
@@ -859,26 +884,39 @@ class AgentExecutor:
             "use submit_answer."
         )
 
-    def _lesson_turn_back(self, phase: _AgentPhase) -> str | None:
+    def _lesson_turn_back_open(self, phase: _AgentPhase) -> bool:
+        """Whether this step's answer could still be turned back for a lesson.
+
+        Only for the models configured to enforce domain lessons, once per
+        run, while the run can still read a source: never during synthesis
+        or on the last step.
+        """
+
+        lessons = list(getattr(self.ctx, "brain_lesson_handles", None) or [])
+        model = self.ctx.model or self.llm.agent_model
+        return bool(
+            lessons
+            and not self._lesson_turned_back
+            and phase is not _AgentPhase.SYNTHESIZE
+            and self.ctx.limits.enforces_lessons(model)
+            and self.ctx.attempt_count < self.ctx.limits.max_attempts
+            and self.ctx.call_count < self.ctx.limits.max_calls
+        )
+
+    def _lesson_turn_back(self, phase: _AgentPhase, *, held: bool = False) -> str | None:
         """Why the submitted answer must read its source first, or None.
 
         A domain lesson in working memory says a kind of claim was wrong
-        before and asks for the primary source. For the models configured to
-        enforce it, an answer that cites none is turned back once, while the
-        run can still read one: never a plain reply, whose text has already
-        streamed, nor during synthesis, nor on the last step.
+        before and asks for the primary source. While the turn-back is open
+        (``_lesson_turn_back_open``), an answer that cites none is turned
+        back once. A plain reply only when its text was ``held``: otherwise
+        it has already streamed to the user.
         """
 
         lessons = list(self.ctx.brain_lesson_handles or [])
-        model = self.ctx.model or self.llm.agent_model
         if (
-            not lessons
-            or self._lesson_turned_back
-            or self._plain_reply
-            or phase is _AgentPhase.SYNTHESIZE
-            or not self.ctx.limits.enforces_lessons(model)
-            or self.ctx.attempt_count >= self.ctx.limits.max_attempts
-            or self.ctx.call_count >= self.ctx.limits.max_calls
+            not self._lesson_turn_back_open(phase)
+            or (self._plain_reply and not held)
             or any(
                 RunNotebook.is_primary_reference(reference)
                 for reference in self.ctx.cited_references

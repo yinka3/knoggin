@@ -122,7 +122,8 @@ class AgentLimitSettings(ConfigModel):
     # cited no message, document or page: "off", "all", or the agent models
     # to apply it to. In measured runs Haiku, Sonnet and Qwen4 35B-A3B
     # followed shown lessons on their own; Qwen3.8 27B and Gemma 4 31B often
-    # answered from a summary instead.
+    # answered from a summary instead. For these models a plain-text reply is
+    # held back until accepted, so the user sees its text only then.
     lesson_enforcement: Literal["off", "all"] | List[StrictStr] = Field("off")
 
     @field_validator("lesson_enforcement")
