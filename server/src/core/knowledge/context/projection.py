@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from dataclasses import dataclass
@@ -260,7 +261,7 @@ class ContextProjection:
             raise ContextProjectionConflictError(
                 "CONTEXT.md is not a known stale projection and cannot be overwritten"
             )
-        self._write_file(generated.encode("utf-8"), expected_hash=current_hash)
+        await self._write_file(generated.encode("utf-8"), expected_hash=current_hash)
         await self._record_projection_or_conflict(
             user_name=user_name,
             project_id=project_id,
@@ -444,7 +445,7 @@ class ContextProjection:
             if snapshot is None:
                 return ContextProjectionResult(snapshot=None, changed=False)
             generated = render_context_markdown(snapshot, domain).encode("utf-8")
-            self._write_file(generated, expected_hash=raw_hash)
+            await self._write_file(generated, expected_hash=raw_hash)
             await self._record_projection_or_conflict(
                 user_name=user_name,
                 project_id=project_id,
@@ -489,7 +490,7 @@ class ContextProjection:
         # The DB commit is intentionally not rolled back if this guarded write
         # fails: the accepted source hash lets a later reconciliation repair it
         # without mistaking the already-imported edit for a new mutation.
-        self._write_file(generated, expected_hash=raw_hash)
+        await self._write_file(generated, expected_hash=raw_hash)
         await self._record_projection_or_conflict(
             user_name=user_name,
             project_id=project_id,
@@ -539,8 +540,10 @@ class ContextProjection:
         )
         if state is None or state.current_revision_id is None:
             try:
-                self._filesystem.delete_file(
-                    CONTEXT_FILE_PATH, expected_content_hash=expected_file_hash
+                await asyncio.to_thread(
+                    self._filesystem.delete_file,
+                    CONTEXT_FILE_PATH,
+                    expected_content_hash=expected_file_hash,
                 )
             except (FileNotFoundError, ProjectFilesystemConflictError) as exc:
                 raise ContextProjectionConflictError(
@@ -553,7 +556,7 @@ class ContextProjection:
         if snapshot is None:
             raise RuntimeError("current Context revision cannot be materialized")
         generated = render_context_markdown(snapshot, domain).encode("utf-8")
-        self._write_file(generated, expected_hash=expected_file_hash)
+        await self._write_file(generated, expected_hash=expected_file_hash)
         await self._record_projection_or_conflict(
             user_name=user_name,
             project_id=project_id,
@@ -568,9 +571,13 @@ class ContextProjection:
         except FileNotFoundError:
             return None
 
-    def _write_file(self, content: bytes, *, expected_hash: str | None) -> None:
+    async def _write_file(self, content: bytes, *, expected_hash: str | None) -> None:
+        # In a worker thread: the write waits on the project file lock, and a
+        # document save holding that lock needs this event loop to release it.
+        # Waiting on the loop froze the server until the lock wait timed out.
         try:
-            self._filesystem.write_bytes(
+            await asyncio.to_thread(
+                self._filesystem.write_bytes,
                 CONTEXT_FILE_PATH,
                 content,
                 overwrite=expected_hash is not None,
