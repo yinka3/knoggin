@@ -28,6 +28,19 @@ added up per model as billed. A report goes to brain_testing/.
     python scripts/run_agent_scenarios.py --model anthropic/claude-haiku-5.5 --runs 1
     python scripts/run_agent_scenarios.py --model a --model b --runs 5 --only launch-date
 
+Each harness run builds its own memory, and the extraction model writes it
+differently every time, so results swing between runs with the same code.
+To compare settings or code on the same memory, build it once and start
+each arm from a copy of it:
+
+    python scripts/run_agent_scenarios.py --save-setup ~/scenario-setup
+    python scripts/run_agent_scenarios.py --from-setup ~/scenario-setup --model a ...
+    python scripts/run_agent_scenarios.py --from-setup ~/scenario-setup --model a ... --enforce-lessons a
+    python scripts/run_agent_scenarios.py --drop-setup ~/scenario-setup
+
+The saved memory is a Postgres template database plus the documents folder;
+it stays until --drop-setup.
+
 The local config's models are used for memory building; JEV, the brain
 stage and idle window flushing are turned off so runs do not change the
 project between questions. It spends real money: each run makes several
@@ -58,7 +71,11 @@ REPOSITORY_ROOT = SERVER_ROOT.parent
 sys.path.insert(0, str(SERVER_ROOT / "src"))
 sys.path.insert(0, str(SERVER_ROOT / "scripts"))
 
-from run_full_document_ingestion import _create_database, _drop_database  # noqa: E402
+from run_full_document_ingestion import (  # noqa: E402
+    _create_database,
+    _database_url,
+    _drop_database,
+)
 
 USER_NAME = "scenario_user"
 # The API's default for a new project (api/src/routes/projects.py).
@@ -82,7 +99,7 @@ _LESSON = re.compile(
 
 def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--model", action="append", required=True,
+    parser.add_argument("--model", action="append",
                         help="agent model for the runs; repeat to compare models")
     parser.add_argument("--runs", type=int, default=1, help="runs per scenario and model")
     parser.add_argument("--only", action="append", help="run only these scenario ids")
@@ -102,7 +119,56 @@ def _parse_args(argv=None) -> argparse.Namespace:
                              "agent model ('all' for every model); repeatable")
     parser.add_argument("--setup-timeout", type=int, default=1200,
                         help="seconds to wait for memory building and indexing")
-    return parser.parse_args(argv)
+    saved = parser.add_mutually_exclusive_group()
+    saved.add_argument("--save-setup", type=Path, metavar="DIR",
+                       help="build the memory, save it to DIR for --from-setup, and run nothing")
+    saved.add_argument("--from-setup", type=Path, metavar="DIR",
+                       help="start from the memory saved in DIR instead of building it, "
+                            "so every arm sees the same memory")
+    saved.add_argument("--drop-setup", type=Path, metavar="DIR",
+                       help="remove the memory saved in DIR, and run nothing")
+    args = parser.parse_args(argv)
+    if not args.model and not (args.save_setup or args.drop_setup):
+        parser.error("--model is required unless saving or dropping a setup")
+    return args
+
+
+_SETUP_FILE = "setup.json"
+
+
+def _copy_database(source_url: str, template: str, database: str) -> str:
+    """A new database holding what the template database holds."""
+
+    import psycopg
+    from psycopg import sql
+
+    with psycopg.connect(_database_url(source_url, "postgres"), autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+            sql.Identifier(database), sql.Identifier(template)))
+    return _database_url(source_url, database)
+
+
+def _save_setup(source_url: str, database: str, setup: dict, library: Path, target: Path) -> str:
+    """Keep the built memory: a template copy of the database and the documents."""
+
+    if (target / _SETUP_FILE).exists():
+        raise FileExistsError(f"{target} already holds a setup; --drop-setup it first")
+    template = f"knoggin_agent_setup_{uuid4().hex[:10]}"
+    _copy_database(source_url, database, template)
+    target.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(library, target / "projects")
+    (target / _SETUP_FILE).write_text(
+        json.dumps({"database": template, "setup": setup}, indent=2, default=str),
+        encoding="utf-8",
+    )
+    return template
+
+
+def _drop_setup(source_url: str, target: Path) -> None:
+    saved = json.loads((target / _SETUP_FILE).read_text(encoding="utf-8"))
+    _drop_database(source_url, saved["database"])
+    shutil.rmtree(target / "projects", ignore_errors=True)
+    (target / _SETUP_FILE).unlink()
 
 
 def _harness_config(
@@ -520,13 +586,32 @@ def _summary(results: list[dict], scenarios: dict[str, dict]) -> list[str]:
     return lines
 
 
+async def _skip_saved_brain(runtime, layers: list[str]) -> None:
+    """Leave these Brain layers out of memory saved with them."""
+
+    await runtime.resources.postgres.execute(
+        "DELETE FROM public.brain_items WHERE user_name = %(u)s AND layer = ANY(%(l)s)",
+        {"u": USER_NAME, "l": list(layers)},
+    )
+
+
 async def _main(args: argparse.Namespace) -> int:
     load_dotenv(REPOSITORY_ROOT / ".env")
+    if args.drop_setup:
+        _drop_setup(args.database_url, args.drop_setup)
+        print(f"dropped the setup saved in {args.drop_setup}")
+        return 0
     spec = json.loads(args.scenarios.read_text(encoding="utf-8"))
     scenarios = {s["id"]: s for s in spec["scenarios"] if not args.only or s["id"] in args.only}
     database = f"knoggin_agent_scenarios_{uuid4().hex[:10]}"
     work = Path(tempfile.mkdtemp(prefix="knoggin-agent-scenarios-"))
-    database_url = _create_database(args.database_url, database)
+    saved = None
+    if args.from_setup:
+        saved = json.loads((args.from_setup / _SETUP_FILE).read_text(encoding="utf-8"))
+        database_url = _copy_database(args.database_url, saved["database"], database)
+        shutil.copytree(args.from_setup / "projects", work / "projects")
+    else:
+        database_url = _create_database(args.database_url, database)
     os.environ["DATABASE_URL"] = database_url
     _harness_config(args.config, work / "config", work / "projects", args.enforce_lessons)
 
@@ -538,9 +623,23 @@ async def _main(args: argparse.Namespace) -> int:
     try:
         runtime = await ApplicationRuntime.start(user_name=USER_NAME, config_dir=work / "config")
         meter = _CostMeter(runtime)
-        setup = await _setup(
-            runtime, spec, timeout=args.setup_timeout, skip_brain=args.skip_brain
-        )
+        if saved is not None:
+            setup = saved["setup"]
+            if args.skip_brain:
+                await _skip_saved_brain(runtime, args.skip_brain)
+            print(f"from the setup saved in {args.from_setup}")
+        else:
+            setup = await _setup(
+                runtime, spec, timeout=args.setup_timeout, skip_brain=args.skip_brain
+            )
+        if args.save_setup:
+            await runtime.shutdown()
+            runtime = None
+            template = _save_setup(args.database_url, database, setup, work / "projects",
+                                   args.save_setup)
+            print(f"saved the setup to {args.save_setup} (database {template}); "
+                  f"setup cost ${sum(meter.usd.values()):.3f}")
+            return 0
         print(f"setup: {len(setup['episodes'])} episodes; planted wrong dates in "
               f"{setup['planted']['episodes']} episodes and "
               f"{setup['planted']['context_blocks']} Context blocks")
@@ -569,8 +668,9 @@ async def _main(args: argparse.Namespace) -> int:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     args.output.mkdir(parents=True, exist_ok=True)
     costs = meter.report() if meter is not None else {}
-    report = {"models": args.model, "runs": args.runs, "setup": setup, "costs": costs,
-              "results": results}
+    report = {"models": args.model, "runs": args.runs, "setup": setup,
+              "from_setup": str(args.from_setup) if args.from_setup else None,
+              "costs": costs, "results": results}
     (args.output / f"agent-scenarios-{stamp}.json").write_text(
         json.dumps(report, indent=2, default=str), encoding="utf-8"
     )

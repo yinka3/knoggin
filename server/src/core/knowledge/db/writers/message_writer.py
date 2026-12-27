@@ -73,7 +73,12 @@ class MessageWriter:
     async def write_exchange_embeddings(
         self, *, project_id: str, rows: List[Dict]
     ) -> int:
-        """Store one search vector per closed exchange; rewrites are no-ops."""
+        """Store one search vector per closed exchange; rewrites are no-ops.
+
+        An exchange deleted or forgotten since it was read is skipped, so the
+        rest of the batch is still written and a forgotten exchange does not
+        get its vector back.
+        """
 
         if not rows:
             return 0
@@ -84,14 +89,22 @@ class MessageWriter:
                     """
                     INSERT INTO public.exchange_embeddings (
                         project_id, session_id, user_message_id, embedding
-                    ) VALUES (%s, %s, %s, %s::vector)
+                    )
+                    SELECT message.project_id, message.session_id,
+                           message.message_id, %s::vector
+                    FROM public.messages AS message
+                    WHERE message.project_id = %s
+                      AND message.session_id = %s
+                      AND message.message_id = %s
+                      AND message.role = 'user'
+                      AND message.lifecycle_state <> 'forgotten'
                     ON CONFLICT (project_id, user_message_id) DO NOTHING
                     """,
                     (
+                        json.dumps(list(row["embedding"])),
                         project_id,
                         row["session_id"],
                         int(row["user_message_id"]),
-                        json.dumps(list(row["embedding"])),
                     ),
                 )
                 written += cur.rowcount

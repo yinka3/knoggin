@@ -167,3 +167,58 @@ async def test_closed_exchanges_are_searchable_without_an_episode(real_postgres_
     )
 
     assert sorted(message_id for message_id, _score, _session in found) == [201, 202]
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.requires_pgvector
+@pytest.mark.no_network
+async def test_an_exchange_gone_since_it_was_read_does_not_fail_the_batch(
+    real_postgres_client,
+):
+    from core.knowledge.db.writers.message_writer import MessageWriter
+
+    client = real_postgres_client
+    await client.execute(
+        """
+        INSERT INTO public.sessions (session_id, user_name, project_id, status)
+        VALUES ('session-1', 'ada', 'project-1', 'open'),
+               ('session-2', 'ada', 'project-1', 'open');
+
+        INSERT INTO public.messages (
+            user_name, session_id, message_id, project_id, role, content,
+            lifecycle_state, exchange_state, exchange_outcome,
+            exchange_closed_at_ms, user_msg_id
+        ) VALUES
+            ('ada', 'session-1', 301, 'project-1', 'user', 'Kept ask',
+             'sealed', 'closed', 'assistant_final', 10, NULL),
+            ('ada', 'session-1', 302, 'project-1', 'user', 'Forgotten ask',
+             'sealed', 'closed', 'assistant_final', 11, NULL),
+            ('ada', 'session-2', 303, 'project-1', 'user', 'Deleted ask',
+             'sealed', 'closed', 'assistant_final', 12, NULL);
+        """
+    )
+    pending = await MessageReader(client).get_exchanges_without_embeddings(
+        user_name="ada", project_id="project-1", limit=10
+    )
+    assert [row["user_message_id"] for row in pending] == [301, 302, 303]
+    # After the read: one exchange is forgotten, another session is deleted.
+    await client.execute(
+        """
+        UPDATE public.messages SET lifecycle_state = 'forgotten'
+        WHERE project_id = 'project-1' AND message_id = 302;
+        DELETE FROM public.messages WHERE session_id = 'session-2';
+        """
+    )
+
+    rows = [{**row, "embedding": [1.0] + [0.0] * 767} for row in pending]
+    written = await MessageWriter(client).write_exchange_embeddings(
+        project_id="project-1", rows=rows
+    )
+
+    assert written == 1
+    stored = await client.fetch_all(
+        "SELECT user_message_id FROM public.exchange_embeddings "
+        "WHERE project_id = 'project-1'"
+    )
+    assert [row["user_message_id"] for row in stored] == [301]
