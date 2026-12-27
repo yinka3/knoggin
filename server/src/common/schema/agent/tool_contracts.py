@@ -415,7 +415,9 @@ TOOL_SCHEMAS = [
             "description": (
                 "Use this tool ONLY when the user's request is completely ambiguous and you cannot resolve it yourself. "
                 "If the user mentions a vague concept or person, you MUST attempt to search the graph or recent messages for context first. "
-                "Only ask for clarification if your searches return zero results or conflicting data."
+                "Only ask for clarification if your searches return zero results. Sources that disagree "
+                "are not a reason to ask: read the original messages and say which one you trust. "
+                "The question is sent to the user as it is and ends the run, so it must be a real question."
             ),
             "parameters": {
                 "type": "object",

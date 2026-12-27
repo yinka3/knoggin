@@ -58,6 +58,7 @@ from core.agent.prompt_context import (
     build_user_message,
     format_conversation_history,
 )
+from core.agent.reply_scaffolding import strip_reply_scaffolding
 from core.agent.run import AgentRun
 from core.agent.run_capture import RunCapture
 from core.agent.sources.tool_results import capture_tool_source_candidates
@@ -222,8 +223,12 @@ class AgentExecutor:
         # and whether the answer last submitted came that way.
         self._plain_reply = False
         self._answer_was_plain = False
-        # Whether an answer was turned back for ignoring a domain lesson.
+        # Whether an answer was turned back for ignoring a domain lesson, and
+        # whether the answer is the fallback summary written after the steps
+        # ran out, and whether a clarification that asked nothing was refused.
         self._lesson_turned_back = False
+        self._answer_was_fallback = False
+        self._clarification_refused = False
         token_counter = getattr(llm, "count_tokens", None)
         if callable(token_counter):
             ctx.notebook.set_token_counter(token_counter)
@@ -590,6 +595,16 @@ class AgentExecutor:
                         question = clarification.args.get(
                             "question", "Could you clarify?"
                         )
+                        rejection = self._empty_clarification(question)
+                        if rejection is not None:
+                            logger.info(
+                                "AgentExecutor: clarification asks no question; "
+                                "turning it back."
+                            )
+                            last_result = [
+                                {"tool": "request_clarification", "error": rejection}
+                            ]
+                            break
                         self.ctx.finish_without_response()
                         clarification_data = {
                             "question": question,
@@ -744,7 +759,7 @@ class AgentExecutor:
         }
         logger.info(
             "Brain lesson check: model={} lessons={} cited_lessons={} "
-            "primary_sources={} met={} plain={} turned_back={}",
+            "primary_sources={} met={} plain={} turned_back={} fallback={}",
             self.ctx.model or self.llm.agent_model,
             ",".join(lessons),
             ",".join(handle for handle in lessons if handle in followed) or "none",
@@ -752,6 +767,31 @@ class AgentExecutor:
             "yes" if primary else "no",
             "yes" if self._answer_was_plain else "no",
             "yes" if self._lesson_turned_back else "no",
+            "yes" if self._answer_was_fallback else "no",
+        )
+
+    def _empty_clarification(self, question: object) -> str | None:
+        """Why a clarification that asks the user nothing is not sent, or None.
+
+        Measured runs called request_clarification to say what they would do
+        next ("Let me check the original message") or with placeholder text;
+        either ended the run with no answer. Refused once, while a step is
+        left: a second one is sent as it is.
+        """
+
+        text = question.strip() if isinstance(question, str) else ""
+        if (
+            self._clarification_refused
+            or "?" in text
+            or "\uff1f" in text
+            or self.ctx.attempt_count >= self.ctx.limits.max_attempts
+        ):
+            return None
+        self._clarification_refused = True
+        return (
+            "Not sent: request_clarification asks the user a question, and this "
+            "asks none. To keep researching, call a retrieval tool; to answer, "
+            "use submit_answer."
         )
 
     def _lesson_turn_back(self, phase: _AgentPhase) -> str | None:
@@ -802,11 +842,14 @@ class AgentExecutor:
         )
 
     async def _recover_citations(self, content: str) -> None:
-        """Name what a plain-text answer relied on; its text stays as streamed.
+        """Name what an uncited answer relied on; its text stays as it is.
 
-        Without this, an answer that skipped submit_answer cites nothing: no
-        sources, no tool or Brain credit. A failed call leaves it that way.
+        Without this, a plain reply (one that skipped submit_answer) or the
+        fallback summary cites nothing: no sources, no tool or Brain credit.
+        A failed call leaves it that way.
         """
+
+        kind = "fallback summary" if self._answer_was_fallback else "plain reply"
 
         evidence = build_evidence_context(self.ctx) if self.ctx.has_any() else ""
         memory = self.ctx.working_memory if self.ctx.brain_handles else ""
@@ -820,14 +863,14 @@ class AgentExecutor:
             )
         except Exception as exc:  # noqa: BLE001 - the answer goes out regardless
             logger.info(
-                "AgentExecutor: plain reply; no citations recovered ({}).",
-                type(exc).__name__,
+                "AgentExecutor: {}; no citations recovered ({}).",
+                kind, type(exc).__name__,
             )
             return
         self.ctx.note_answer_citations(found.cited_references, None, found.question_type)
         logger.info(
-            "AgentExecutor: plain reply; recovered {} citations and {} Brain lines ({}).",
-            len(self.ctx.cited_references), len(self.ctx.brain_items_used),
+            "AgentExecutor: {}; recovered {} citations and {} Brain lines ({}).",
+            kind, len(self.ctx.cited_references), len(self.ctx.brain_items_used),
             ", ".join(found.cited_references) or "none",
         )
 
@@ -996,11 +1039,34 @@ class AgentExecutor:
                     text = (event["data"].get("content") or "").strip()
                     truncated = event["data"].get("finish_reason") == "length"
                     # A reply cut off at the output cap is not a final answer.
-                    if not truncated and text and any(
+                    answer = strip_reply_scaffolding(text) if text else ""
+                    if not truncated and text and not answer:
+                        # Only a written-out plan or tool call: not an answer.
+                        yield {
+                            "event": "step_error",
+                            "data": {
+                                "kind": "formatting",
+                                "message": (
+                                    "Your reply wrote a plan or a tool call as text. "
+                                    "Call tools through the tool interface, or answer "
+                                    "with submit_answer."
+                                ),
+                                "usage": event["data"]["usage"],
+                            },
+                        }
+                    elif not truncated and text and any(
                         schema["function"]["name"] == "submit_answer"
                         for schema in tool_schemas
                     ):
-                        # A plain reply with no tool call is the final answer.
+                        # A plain reply with no tool call is the final answer,
+                        # without any plan or tool calls it wrote out.
+                        if answer != text:
+                            logger.info(
+                                "AgentExecutor: plain reply carried {} characters "
+                                "of written-out plan or tool calls; removed.",
+                                len(text) - len(answer),
+                            )
+                        text = answer
                         self._plain_reply = True
                         yield {
                             "event": "tool_calls",
@@ -2182,8 +2248,16 @@ class AgentExecutor:
         if self.ctx.has_any():
             summary = await self._generate_fallback_summary()
             content = summary or "I found information but couldn't summarize it."
+            # The summary cites nothing itself; name what it drew on, as for a
+            # plain reply, so the Brain and salience learn from this run too.
+            self._answer_was_fallback = True
+            if summary:
+                await self._recover_citations(content)
+            self._log_lesson_check()
             artifact = self._complete_artifact(content, None)
             await self._finalize_successfully(content)
+            await self._record_brain_outcome()
+            await self._record_salience()
             event = {
                 "event": "response",
                 "data": {

@@ -227,3 +227,39 @@ def test_lesson_enforcement_setting(setting, model, enforced):
 def test_lesson_enforcement_rejects_blank_model_names():
     with pytest.raises(ValueError):
         AgentLimitSettings(lesson_enforcement=["  "])
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_a_fallback_answer_is_logged_and_recorded_in_the_brain():
+    run = run_with()
+    llm = ScriptedLLM([])
+
+    async def summary(**_kwargs):
+        return "The launch is on 12 March."
+
+    async def recovered(**_kwargs):
+        return SimpleNamespace(cited_references=["M1", "BR1"], question_type="fact")
+
+    llm.generate_text = summary
+    llm.generate_structured = recovered
+    executor = AgentExecutor(run, llm, SimpleNamespace(document_service=None))
+    recorded = []
+
+    async def record():
+        recorded.append(tuple(run.brain_items_used))
+
+    executor._record_brain_outcome = record
+    logged = []
+    sink = logger.add(lambda message: logged.append(str(message)), level="INFO")
+    try:
+        event = await executor._fallback()
+    finally:
+        logger.remove(sink)
+
+    assert event["data"]["fallback"] is True
+    assert [ref.split(":", 1)[0] for ref in run.cited_references] == ["message"]
+    assert recorded == [("dates",)]
+    lines = [line for line in logged if "Brain lesson check" in line]
+    assert len(lines) == 1
+    assert "met=yes plain=no turned_back=no fallback=yes" in lines[0]
