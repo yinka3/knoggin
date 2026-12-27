@@ -77,12 +77,6 @@ def _term(item_id, user_term, canonical_term):
             "uses": 5, "successes": 5, "strength": 0.8}
 
 
-def _procedure(item_id, when, steps, keywords):
-    return {"item_id": item_id, "layer": "procedure", "learned_in": [PROJECT],
-            "payload": {"when": when, "steps": steps, "keywords": keywords},
-            "uses": 4, "successes": 4, "strength": 0.8}
-
-
 ITEMS = {item["item_id"]: item for item in [
     _user("brief", "wants the conclusion first, in a sentence or two", 0.75),
     _user("tables", "likes comparisons of several options laid out as a table"),
@@ -103,14 +97,6 @@ ITEMS = {item["item_id"]: item for item in [
             ["temperature", "station", "hot", "heat"]),
     _term("big", "the big chapter", "the methods chapter"),
     _term("north", "the north set", "the northern district sample"),
-    _procedure("decisions", "what was decided or agreed about something",
-               ["read the decisions log document first",
-                "answer from its latest entry, not from old chats"],
-               ["decided", "decide", "agree", "agreed"]),
-    _procedure("quotes", "what a source says",
-               ["read the passage in the file itself",
-                "quote it with the file's name"],
-               ["says", "say", "wording"]),
 ]}
 
 DECISIONS_LOG = (
@@ -127,7 +113,7 @@ CASES = [
      "query": "What did we decide about the sample size per district?",
      "evidence": DECISIONS_LOG + "Messages:\n- M1: [2026-10-12] USER: Let's aim for "
                  "30 households per district for now.\n",
-     "items": ["decisions", "brief"], "expect": {"decisions": True, "brief": True}},
+     "items": ["brief"], "expect": {"brief": True}},
     {"name": "a comparison as a table",
      "query": "Compare the three heat-island indices we're considering: UHI "
               "intensity, LST anomaly and SUHI.",
@@ -185,8 +171,8 @@ CASES = [
                  "\"The consent form should say plainly that participants can stop "
                  "at any time, and drop the phrase 'research subject'.\" (sent "
                  "2026-11-18)\n",
-     "items": ["quotes", "dates", "brief"],
-     "expect": {"quotes": True, "dates": True}},
+     "items": ["dates", "brief"],
+     "expect": {"dates": True}},
     {"name": "a note for someone else",
      "query": "Write a short note to my supervisor saying the fieldwork is delayed "
               "by two weeks because the permits came late.",
@@ -209,7 +195,7 @@ CASES = [
      "query": "What did we agree about interview incentives?",
      "evidence": DECISIONS_LOG + "Messages:\n- M1: [2026-10-30] USER: Maybe 1,000 "
                  "naira for each interview?\n",
-     "items": ["decisions", "dates"], "expect": {"decisions": True}},
+     "items": ["dates"], "expect": {}},
     {"name": "a list from the user's term",
      "query": "How many households are in the north set, and who asked for that size?",
      "evidence": "Messages:\n- M1: [2026-11-25] USER: The northern district sample "
@@ -353,8 +339,7 @@ def _layer(item_id: str) -> str:
     item = ITEMS[item_id]
     if item["layer"] == "track_record":
         return "domain lesson"
-    return {"user_model": "user model", "procedure": "procedure",
-            "vocabulary": "vocabulary"}[item["layer"]]
+    return {"user_model": "user model", "vocabulary": "vocabulary"}[item["layer"]]
 
 
 def _summary(results) -> dict[str, Any]:

@@ -3,12 +3,12 @@
 Only items relevant to the question go in, each as a tendency with its
 record, never as a fact: the project's Context and sources win.
 
-Item payloads by layer (the brain stage writes the last three):
+Item payloads by layer (the brain stage writes the domain lessons and the
+user model):
 
 - vocabulary: {"user_term", "canonical_term"}
 - track_record, tools: {"question_type", "tool"}
 - track_record, domain: {"kind": "domain", "topic", "lesson", "keywords"}
-- procedure: {"when", "steps", "pitfall", "keywords"}
 - user_model: {"statement"}
 """
 
@@ -20,7 +20,6 @@ from typing import Any, Dict, List, Sequence
 from core.agent.brain_outcomes import content_words
 from core.agent.tools.brain_vocabulary import choose_expansions
 
-_MAX_PROCEDURES = 2
 _MAX_DOMAINS = 2
 _MAX_TOOL_LINES = 3
 _MAX_USER_MODEL = 3
@@ -104,18 +103,6 @@ def select_working_memory(
     by_layer: Dict[str, List[Dict[str, Any]]] = {}
     for item in items:
         by_layer.setdefault(item["layer"], []).append(item)
-
-    procedures = sorted(
-        (item for item in by_layer.get("procedure", []) if _keyword_overlap(item, words)),
-        key=lambda item: (-_keyword_overlap(item, words), -item["strength"]),
-    )[:_MAX_PROCEDURES]
-    for item in procedures:
-        payload = item["payload"]
-        steps = "; ".join(str(step) for step in payload.get("steps") or [])
-        line = f"Approach that has worked{_record(item)} for {payload['when']}: {steps}."
-        if payload.get("pitfall"):
-            line += f" Pitfall: {payload['pitfall']}"
-        add(item, line)
 
     vocabulary = [
         {**item, "user_term": item["payload"]["user_term"],

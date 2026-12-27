@@ -85,8 +85,8 @@ async def test_a_window_teaches_each_agent_once_from_its_own_messages(real_postg
         "Keep answers short": {
             "user_model": [{"statement": "wants short answers", "evidence": ["M1"]}],
             # Cites a message outside the window: dropped.
-            "procedures": [{"when": "anything", "steps": ["guess"], "keywords": ["x"],
-                            "evidence": ["M9"]}],
+            "domain_lessons": [{"topic": "anything", "lesson": "guess", "keywords": ["x"],
+                                "evidence": ["M9"]}],
             "judgments": [{"item": "B1", "verdict": "pushed_back"},
                           {"item": "B7", "verdict": "retire"}],
             "open_loops": [{"kind": "follow_up",
@@ -240,17 +240,17 @@ async def _run_window(client, reply):
 async def _seed_with_lessons(client):
     window_id = await _seed(client)
     # Listed after the shown B1, strongest first: B2, B3, B4.
-    await _item(client, _ACTIVE, "procedure", "procedure:finding code", "active",
-                {"when": "finding code", "steps": ["grep"], "keywords": ["code"]}, 0.9, 3)
+    await _item(client, _ACTIVE, "track_record", "domain:file paths", "active",
+                {"kind": "domain", "topic": "file paths", "lesson": "grep for the name",
+                 "keywords": ["path"]}, 0.9, 3)
     await _item(client, _DOMAIN, "track_record", "domain:versions", "active",
                 {"kind": "domain", "topic": "versions", "lesson": "read the lockfile",
                  "keywords": ["version"]}, 0.8, 3)
-    await _item(client, _CANDIDATE, "procedure", "procedure:what was decided", "candidate",
-                {"when": "what was decided", "steps": ["search episodes"],
+    await _item(client, _CANDIDATE, "track_record", "domain:what was decided", "candidate",
+                {"kind": "domain", "topic": "what was decided", "lesson": "search episodes",
                  "keywords": ["decided"]}, 0.5)
-    await _item(client, _RETIRED, "track_record", "domain:dates", "retired",
-                {"kind": "domain", "topic": "dates", "lesson": "old lesson",
-                 "keywords": ["date"]}, 0.1)
+    await _item(client, _RETIRED, "user_model", "user:wants tables", "retired",
+                {"statement": "wants tables"}, 0.1)
     return window_id
 
 
@@ -260,36 +260,35 @@ async def _seed_with_lessons(client):
 async def test_a_proposal_confirms_a_key_only_when_it_says_the_same_thing(real_postgres_client):
     client = real_postgres_client
     result, calls = await _run_window(client, {
-        "procedures": [
-            # A candidate with other steps: the new version replaces it.
-            {"when": "What was decided?", "steps": ["read messages"],
-             "keywords": ["decided"], "evidence": ["M1"]},
-            # An active item with other steps: nothing changes.
-            {"when": "finding code", "steps": ["read every file"],
-             "keywords": ["code"], "evidence": ["M1"]},
-        ],
         "domain_lessons": [
+            # A candidate with another lesson: the new version replaces it.
+            {"topic": "What was decided?", "lesson": "read messages",
+             "keywords": ["decided"], "evidence": ["M1"]},
+            # An active item with another lesson: nothing changes.
+            {"topic": "file paths", "lesson": "read every file",
+             "keywords": ["path"], "evidence": ["M1"]},
             # The same lesson as the active item: it is confirmed.
             {"topic": "Versions", "lesson": "Read the lockfile.", "keywords": ["v"],
              "evidence": ["M2"]},
+        ],
+        "user_model": [
             # A retired item comes back only as a new candidate.
-            {"topic": "dates", "lesson": "check the source", "keywords": ["date"],
-             "evidence": ["M1"]},
+            {"statement": "Wants tables.", "evidence": ["M1"]},
         ],
     })
 
-    assert "(unconfirmed)" in calls[0] and "[B2] procedure for finding code" in calls[0]
+    assert "(unconfirmed)" in calls[0] and "[B2] lesson on file paths" in calls[0]
     assert result["applied"] == 3
     items = await _items(client)
     replaced = items[_CANDIDATE]
-    assert replaced["payload"]["steps"] == ["read messages"]
+    assert replaced["payload"]["lesson"] == "read messages"
     assert (replaced["status"], replaced["successes"], replaced["supports"]) == (
         "candidate", 1, ["101"],
     )
     assert replaced["learned_in"] == ["project-1"]
     kept = items[_ACTIVE]
-    assert (kept["payload"]["steps"], kept["successes"], kept["status"]) == (
-        ["grep"], 3, "active",
+    assert (kept["payload"]["lesson"], kept["successes"], kept["status"]) == (
+        "grep for the name", 3, "active",
     )
     confirmed = items[_DOMAIN]
     assert (confirmed["successes"], sorted(confirmed["supports"])) == (4, ["102", "999"])
@@ -298,7 +297,7 @@ async def test_a_proposal_confirms_a_key_only_when_it_says_the_same_thing(real_p
     assert (restarted["status"], restarted["successes"], restarted["failures"]) == (
         "candidate", 1, 0,
     )
-    assert restarted["payload"]["lesson"] == "check the source"
+    assert restarted["payload"]["statement"] == "Wants tables."
     assert restarted["supports"] == ["101"]
     assert len(items) == 5  # no new keys
 
@@ -312,40 +311,42 @@ async def test_same_as_names_the_earlier_version_and_a_retired_item_can_be_repla
     client = real_postgres_client
     result, _ = await _run_window(client, {
         "judgments": [{"item": "B2", "verdict": "retire"}],
-        "procedures": [
+        "domain_lessons": [
             # Other words for the unconfirmed B4: it takes the new wording.
-            {"when": "past decisions", "steps": ["search episodes", "read messages"],
+            {"topic": "past decisions", "lesson": "search episodes, then read messages",
              "keywords": ["decision"], "evidence": ["M1"], "same_as": "B4"},
             # B2 was retired above, so the new version starts over.
-            {"when": "finding code", "steps": ["read every file"],
-             "keywords": ["code"], "evidence": ["M1"]},
-            # same_as naming another kind of item, or nothing, is ignored.
-            {"when": "short questions", "steps": ["answer"], "keywords": ["short"],
-             "evidence": ["M1"], "same_as": "B1"},
-        ],
-        "domain_lessons": [
+            {"topic": "file paths", "lesson": "read every file",
+             "keywords": ["path"], "evidence": ["M1"]},
             # The established B3 keeps its own wording.
             {"topic": "package versions", "lesson": "check what is installed",
              "keywords": ["v"], "evidence": ["M2"], "same_as": "B3"},
-            {"topic": "names", "lesson": "spell names as the user does",
-             "keywords": ["name"], "evidence": ["M1"], "same_as": "B99"},
+        ],
+        "user_model": [
+            # same_as naming another kind of item, or nothing, is ignored.
+            {"statement": "answers short questions briefly", "evidence": ["M1"],
+             "same_as": "B3"},
+            {"statement": "spells names as the user does", "evidence": ["M1"],
+             "same_as": "B99"},
         ],
     })
 
     assert result["applied"] == 6
     items = await _items(client)
     merged = items[_CANDIDATE]
-    assert merged["item_key"] == "procedure:what was decided"
-    assert merged["payload"]["when"] == "past decisions"
+    assert merged["item_key"] == "domain:what was decided"
+    assert merged["payload"]["topic"] == "past decisions"
     assert merged["successes"] == 2 and merged["supports"] == ["101", "999"]
     replaced = items[_ACTIVE]
-    assert (replaced["status"], replaced["successes"], replaced["payload"]["steps"]) == (
-        "candidate", 1, ["read every file"],
+    assert (replaced["status"], replaced["successes"], replaced["payload"]["lesson"]) == (
+        "candidate", 1, "read every file",
     )
     domain = items[_DOMAIN]
     assert domain["payload"]["lesson"] == "read the lockfile" and domain["successes"] == 4
     keys = {row["item_key"] for row in items.values()}
-    assert {"procedure:short questions", "domain:names"} <= keys
+    assert {
+        "user:answers short questions briefly", "user:spells names as the user does",
+    } <= keys
     assert len(items) == 7
 
 

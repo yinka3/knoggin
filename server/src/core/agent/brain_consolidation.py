@@ -1,8 +1,8 @@
 """The brain stage: one model call per semantic window and agent.
 
 After a window completes, each agent that talked in it gets one pass. The
-model reads the window and returns small updates: procedures, user-model
-statements, and domain lessons it proposes; judgments on items that were
+model reads the window and returns small updates: user-model statements
+and domain lessons it proposes; judgments on items that were
 shown, suspended, or current; and open loops the agent missed. Only items
 backed by messages in the window are applied, each citing them as supports.
 
@@ -12,6 +12,7 @@ delays memory building, and a pass that fails is not retried.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Sequence
 
@@ -19,7 +20,12 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
 from common.utils.prompt_loader import load_named_prompt
-from core.agent.brain_store import BrainStore, normalize_text, similarity_text
+from core.agent.brain_store import (
+    BrainStore,
+    normalize_text,
+    same_content,
+    similarity_text,
+)
 from core.project.open_loops import OpenLoopStore
 
 _MESSAGE_CHARS = 2_000
@@ -27,12 +33,16 @@ _MAX_MESSAGES = 80
 # A new proposal this close to an item the model was not shown rewords it,
 # so it confirms that item. Measured on hand-written pairs with
 # bge-base-en-v1.5: duplicate lessons scored 0.84-0.86 and different ones at
-# most 0.72; duplicate statements 0.73-0.84 against at most 0.76. Procedures
-# are left out: their "when" is too generic (different ones scored up to
-# 0.83), so they rely on the nearest items being listed for the model.
+# most 0.72; duplicate statements 0.73-0.84 against at most 0.76.
 _DUPLICATE_SIMILARITY = {"user_model": 0.80, "track_record": 0.80}
 # Closer than this but not merged: logged, to tune the thresholds from.
 _NEAR_SIMILARITY = 0.72
+# A statement and a domain lesson this close hold one instruction twice.
+# Measured with bge-base-en-v1.5: one instruction written both ways scored
+# 0.72-0.93, different instructions at most 0.73, so this catches the close
+# copies only. It cannot tell an instruction from a changed version of it
+# (0.75-0.82), so it is only used where the two are known to be one version.
+_SAME_INSTRUCTION_SIMILARITY = 0.80
 # Of the window, this much text says what it is about.
 _WINDOW_TEXT_CHARS = 1_500
 
@@ -44,14 +54,6 @@ class _Draft(BaseModel):
 class _Proposal(_Draft):
     # The B handle of a listed item this proposal is another version of.
     same_as: Optional[str] = Field(default=None, max_length=10)
-
-
-class ProcedureDraft(_Proposal):
-    when: str = Field(min_length=1, max_length=200)
-    steps: List[str] = Field(min_length=1, max_length=6)
-    pitfall: Optional[str] = Field(default=None, max_length=300)
-    keywords: List[str] = Field(min_length=1, max_length=6)
-    evidence: List[str] = Field(min_length=1, max_length=10)
 
 
 class StatementDraft(_Proposal):
@@ -81,7 +83,6 @@ class LoopDraft(_Draft):
 
 
 class BrainConsolidation(_Draft):
-    procedures: List[ProcedureDraft] = Field(default_factory=list, max_length=3)
     user_model: List[StatementDraft] = Field(default_factory=list, max_length=3)
     domain_lessons: List[DomainDraft] = Field(default_factory=list, max_length=3)
     judgments: List[JudgmentDraft] = Field(default_factory=list, max_length=30)
@@ -114,8 +115,6 @@ class AgentWindow:
 def _describe(item: Dict[str, Any]) -> str:
     payload = item["payload"]
     layer = item["layer"]
-    if layer == "procedure":
-        return f"procedure for {payload.get('when')}: {'; '.join(payload.get('steps') or [])}"
     if layer == "user_model":
         return f"user tends to: {payload.get('statement')}"
     if layer == "vocabulary":
@@ -348,6 +347,39 @@ class BrainConsolidator:
         return dict(zip(texts, vectors))
 
     @staticmethod
+    def _statements_repeating_lessons(
+        learned: Sequence[tuple],
+        vectors: Dict[int, List[float]],
+        items: Dict[str, Dict[str, Any]],
+        *,
+        has_evidence,
+    ) -> Dict[int, tuple[int, Optional[str]]]:
+        """Statements in this reply that say what a lesson in it says.
+
+        One reply learns each instruction once, as the lesson. By each such
+        statement's position: the lesson's position, and the listed
+        statement it named as its earlier version, if any.
+        """
+
+        repeats: Dict[int, tuple[int, Optional[str]]] = {}
+        for index, (layer, _key, payload, draft) in enumerate(learned):
+            if layer != "user_model" or index not in vectors:
+                continue
+            for other, (kind, _other_key, lesson, lesson_draft) in enumerate(learned):
+                if kind != "track_record" or other not in vectors or not has_evidence(lesson_draft):
+                    continue
+                similarity = _cosine(vectors[index], vectors[other])
+                if similarity < _SAME_INSTRUCTION_SIMILARITY:
+                    continue
+                logger.info(
+                    "Brain pass: statement {!r} says what lesson {!r} says ({:.2f})",
+                    similarity_text(layer, payload), similarity_text(kind, lesson), similarity,
+                )
+                repeats[index] = (other, _same_as_target(items.get(draft.same_as or ""), layer))
+                break
+        return repeats
+
+    @staticmethod
     async def _unlisted_duplicate(
         cursor,
         store: BrainStore,
@@ -405,6 +437,17 @@ class BrainConsolidator:
         With a ``fingerprint`` (and the embedder that made it), a new
         statement or lesson that rewords an item the model was not shown
         confirms that item instead of starting a second one.
+
+        One instruction is held once, as a statement or as a lesson:
+
+        - a statement that says what a lesson in the same reply says is
+          dropped once that lesson is stored, and the statement it named
+          with same_as is retired; if the lesson is not stored, the
+          statement is learned as usual;
+        - a lesson pushed back on in this window is replaced by a new
+          version of it proposed here, instead of conflicting with it;
+        - an item of the other kind that says what a retired item said is
+          retired with it, unless this window confirmed or learned it.
         """
 
         applied = 0
@@ -420,11 +463,7 @@ class BrainConsolidator:
         # What happened, for one log line per agent and window.
         tally: Dict[str, int] = {}
         learned = (
-            [("procedure", f"procedure:{_normalize(d.when)}", {
-                "when": d.when, "steps": d.steps, "pitfall": d.pitfall,
-                "keywords": d.keywords,
-            }, d) for d in output.procedures]
-            + [("user_model", f"user:{_normalize(d.statement)}", {
+            [("user_model", f"user:{_normalize(d.statement)}", {
                 "statement": d.statement,
             }, d) for d in output.user_model]
             + [("track_record", f"domain:{_normalize(d.topic)}", {
@@ -434,6 +473,13 @@ class BrainConsolidator:
         )
         vectors = await self._proposal_vectors(learned, fingerprint)
         listed = {str(item["item_id"]) for item in items.values() if item.get("item_id")}
+        # Decided once the lessons are learned: a statement is dropped only
+        # when the lesson it repeats was stored.
+        repeats = self._statements_repeating_lessons(
+            learned, vectors, items, has_evidence=lambda draft: bool(evidence_ids(draft.evidence)),
+        )
+        # Lessons pushed back on in this window, which a new version may replace.
+        pushed_back: Dict[str, Dict[str, Any]] = {}
         async with self._postgres.transaction() as cursor:
             # Judgments first, so a proposal meets the state the model meant:
             # a lesson it retired here can be proposed again as a new version.
@@ -470,19 +516,48 @@ class BrainConsolidator:
                 touched.append(item_id)
                 if judgment.verdict in {"held_up", "confirm"}:
                     confirmed.add(item_id)
+                if judgment.verdict == "pushed_back" and item["layer"] == "track_record":
+                    pushed_back[item_id] = item
                 # Push-back retires a statement about the user outright.
                 if judgment.verdict == "retire" or (
                     judgment.verdict == "pushed_back" and item["layer"] == "user_model"
                 ):
                     retire.append(item_id)
                 applied += 1
+            # The user corrected a lesson and this window says what to do
+            # instead: the new version replaces it rather than conflicting.
+            for index, (layer, key, payload, draft) in enumerate(learned):
+                if layer != "track_record" or not evidence_ids(draft.evidence):
+                    continue
+                named = _same_as_target(items.get(draft.same_as or ""), layer)
+                for item_id, item in pushed_back.items():
+                    old = item.get("payload") or {}
+                    same_topic = key == f"domain:{_normalize(old.get('topic'))}"
+                    if (named == item_id or same_topic) and not same_content(layer, old, payload):
+                        retire.append(item_id)
+                        tally["track_record:replaced after push-back"] = (
+                            tally.get("track_record:replaced after push-back", 0) + 1
+                        )
+            retire = list(dict.fromkeys(retire))
             await store.rescore(cursor, list(dict.fromkeys(touched)), retire=retire)
+            # Read before this window's new versions take their vectors.
+            copies = []
+            if fingerprint and retire:
+                copies = await store.other_kind_copies(
+                    cursor, item_ids=retire, fingerprint=fingerprint,
+                    min_similarity=_SAME_INSTRUCTION_SIMILARITY,
+                    exclude_item_ids=set(touched) | confirmed | set(retire),
+                )
 
             learned_ids: List[str] = []
-            for index, (layer, key, payload, draft) in enumerate(learned):
+
+            async def learn_proposal(index: int) -> Optional[str]:
+                """Store one proposal; the item now holding it, if it was stored."""
+                nonlocal applied
+                layer, key, payload, draft = learned[index]
                 ids = evidence_ids(draft.evidence)
                 if not ids or not key.split(":", 1)[1]:
-                    continue
+                    return None
                 target = _same_as_target(items.get(draft.same_as or ""), layer)
                 matched = "same_as"
                 vector = vectors.get(index)
@@ -494,7 +569,7 @@ class BrainConsolidator:
                     )
                     matched = "duplicate"
                 if target is not None and target in confirmed:
-                    continue
+                    return target
                 outcome = None
                 if target is not None:
                     outcome = await store.confirm_listed(
@@ -512,12 +587,58 @@ class BrainConsolidator:
                     outcome = matched
                 tally[f"{layer}:{outcome}"] = tally.get(f"{layer}:{outcome}", 0) + 1
                 if item_id is None or outcome in {"conflict", "skipped"}:
-                    continue
+                    return None
                 if vector is not None and fingerprint and outcome in {"created", "restarted"}:
                     await store.store_embeddings({item_id: vector}, fingerprint, cursor=cursor)
                 confirmed.add(item_id)
                 learned_ids.append(item_id)
                 applied += 1
+                return item_id
+
+            stored: Dict[int, str] = {}
+            for index in range(len(learned)):
+                if index not in repeats and (item_id := await learn_proposal(index)):
+                    stored[index] = item_id
+            # A statement repeating a stored lesson is dropped, and the
+            # statement it named ends with it. If the lesson was not stored
+            # (it conflicted with an established one), the statement is
+            # learned after all, so the instruction is not lost.
+            ended: List[str] = []
+            for index, (lesson_index, earlier) in repeats.items():
+                if lesson_index not in stored:
+                    tally["user_model:kept, its lesson was not stored"] = (
+                        tally.get("user_model:kept, its lesson was not stored", 0) + 1
+                    )
+                    await learn_proposal(index)
+                    continue
+                tally["user_model:same as a lesson"] = (
+                    tally.get("user_model:same as a lesson", 0) + 1
+                )
+                if earlier is not None and earlier not in confirmed:
+                    ended.append(earlier)
+            if ended:
+                await store.rescore(cursor, [], retire=ended)
+                if fingerprint:
+                    copies += await store.other_kind_copies(
+                        cursor, item_ids=ended, fingerprint=fingerprint,
+                        min_similarity=_SAME_INSTRUCTION_SIMILARITY,
+                        exclude_item_ids=set(touched) | confirmed | set(retire) | set(ended),
+                    )
+            # Retiring one copy of an instruction ends the other kind's copy,
+            # unless this window confirmed or learned that copy itself.
+            copies = list({
+                copy["item_id"]: copy for copy in copies if copy["item_id"] not in confirmed
+            }.values())
+            for copy in copies:
+                logger.info(
+                    "Brain pass: retiring {} {!r}: it says what retired {} {!r} said ({:.2f})",
+                    copy["layer"], similarity_text(copy["layer"], copy["payload"]),
+                    copy["of_layer"], similarity_text(copy["of_layer"], copy["of_payload"]),
+                    copy["similarity"],
+                )
+            if copies:
+                await store.rescore(cursor, [], retire=[copy["item_id"] for copy in copies])
+                tally["retired with their copy"] = len(copies)
             await store.rescore(cursor, learned_ids)
             await store.mark_judged(
                 cursor, project_id=project_id, user_message_ids=window.user_message_ids
@@ -550,11 +671,17 @@ class BrainConsolidator:
         return applied
 
 
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / norm if norm else 0.0
+
+
 def _same_as_target(item: Optional[Dict[str, Any]], layer: str) -> Optional[str]:
     """The listed item a proposal names as its earlier version, if it is one.
 
-    It must be the same kind of lesson: a procedure for a procedure, a
-    statement for a statement, a domain lesson for a domain lesson.
+    It must be the same kind of lesson: a statement for a statement, a
+    domain lesson for a domain lesson.
     """
     if item is None or item.get("layer") != layer:
         return None

@@ -66,7 +66,7 @@ _RESCORE_BY_ID = _RESCORE.replace(
     "item.item_key = ANY(%(keys)s)", "item.item_id = ANY(%(item_ids)s::uuid[])"
 )
 # The layers the brain stage writes and judges, and what it may re-check.
-CONSOLIDATED_LAYERS = ("procedure", "user_model", "track_record")
+CONSOLIDATED_LAYERS = ("user_model", "track_record")
 # Items the brain stage lists for a window: the nearest to its messages
 # first, then the strongest, up to the total.
 _NEAREST_LISTED = 15
@@ -78,8 +78,6 @@ EMBEDDING_DIMENSIONS = 768
 def similarity_text(layer: str, payload: Dict[str, Any]) -> str | None:
     """What an item says, for comparing it with others; None if not compared."""
 
-    if layer == "procedure":
-        return str(payload.get("when") or "").strip() or None
     if layer == "user_model":
         return str(payload.get("statement") or "").strip() or None
     if layer == "track_record" and payload.get("kind") == "domain":
@@ -102,13 +100,9 @@ def same_content(layer: str, old: Dict[str, Any], new: Dict[str, Any]) -> bool:
     """Whether two versions of an item under one key teach the same thing.
 
     The key holds what a lesson is about; this compares what it says: a
-    procedure's steps, a domain lesson's lesson, a statement's wording.
-    Pitfalls and keywords may differ between versions of one lesson.
+    domain lesson's lesson, a statement's wording. Keywords may differ
+    between versions of one lesson.
     """
-    if layer == "procedure":
-        def steps(payload: Dict[str, Any]) -> list[str]:
-            return [normalize_text(step) for step in payload.get("steps") or []]
-        return steps(old) == steps(new)
     field_name = "statement" if layer == "user_model" else "lesson"
     return normalize_text(old.get(field_name)) == normalize_text(new.get(field_name))
 
@@ -313,8 +307,8 @@ class BrainStore:
     ) -> tuple[str, str | None]:
         """Propose or reconfirm one item from a window, citing its messages.
 
-        The key says which lesson this is; the content (a procedure's steps, a
-        domain lesson's text) must match too before a proposal confirms it:
+        The key says which lesson this is; the content (a statement's wording,
+        a domain lesson's text) must match too before a proposal confirms it:
 
         - no item, or a retired one: the proposal starts as a new candidate;
         - same content: it confirms the item;
@@ -522,7 +516,7 @@ class BrainStore:
             SELECT item_id, layer, payload FROM public.brain_items
             WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
               AND status <> 'retired'
-              AND (layer IN ('procedure', 'user_model')
+              AND (layer = 'user_model'
                    OR (layer = 'track_record' AND payload->>'kind' = 'domain'))
               AND embedding_fingerprint IS DISTINCT FROM %(fingerprint)s
             ORDER BY updated_at DESC
@@ -590,6 +584,55 @@ class BrainStore:
             return None
         return {**dict(row), "item_id": str(row["item_id"]),
                 "payload": _payload(row["payload"]), "similarity": float(row["similarity"])}
+
+    async def other_kind_copies(
+        self,
+        cursor,
+        *,
+        item_ids: Sequence[str],
+        fingerprint: str,
+        min_similarity: float,
+        exclude_item_ids: Collection[str] = (),
+    ) -> List[Dict[str, Any]]:
+        """Items of the other kind that say what one of these items says.
+
+        A statement for a domain lesson and the reverse, not retired, at
+        least ``min_similarity`` to one of ``item_ids`` under this
+        fingerprint, and not in ``exclude_item_ids``.
+        """
+
+        if not item_ids:
+            return []
+        await cursor.execute(
+            """
+            SELECT DISTINCT ON (other.item_id) other.item_id, other.layer, other.payload,
+                   gone.layer AS of_layer, gone.payload AS of_payload,
+                   1 - (other.embedding <=> gone.embedding) AS similarity
+            FROM public.brain_items AS gone
+            JOIN public.brain_items AS other
+              ON other.user_name = gone.user_name AND other.agent_id = gone.agent_id
+            WHERE gone.user_name = %(user_name)s AND gone.agent_id = %(agent_id)s
+              AND gone.item_id = ANY(%(item_ids)s::uuid[])
+              AND gone.embedding_fingerprint = %(fingerprint)s
+              AND other.embedding_fingerprint = %(fingerprint)s
+              AND other.status <> 'retired'
+              AND NOT (other.item_id = ANY(%(exclude)s::uuid[]))
+              AND (gone.layer = 'user_model') <> (other.layer = 'user_model')
+              AND (other.layer = 'user_model'
+                   OR (other.layer = 'track_record' AND other.payload->>'kind' = 'domain'))
+              AND 1 - (other.embedding <=> gone.embedding) >= %(min_similarity)s
+            ORDER BY other.item_id, other.embedding <=> gone.embedding
+            """,
+            self._params(
+                item_ids=list(item_ids), fingerprint=fingerprint,
+                min_similarity=min_similarity, exclude=list(exclude_item_ids),
+            ),
+        )
+        return [
+            {**dict(row), "item_id": str(row["item_id"]), "payload": _payload(row["payload"]),
+             "of_payload": _payload(row["of_payload"]), "similarity": float(row["similarity"])}
+            for row in await cursor.fetchall()
+        ]
 
     async def has_key(self, cursor, *, layer: str, key: str) -> bool:
         await cursor.execute(

@@ -21,16 +21,6 @@ def _item(item_id, layer, payload, *, learned_in=("knoggin",), strength=0.8,
 
 
 ITEMS = [
-    _item("proc", "procedure", {
-        "when": "what was decided about something",
-        "steps": ["search_episodes", "read_episode_messages", "cite the messages"],
-        "pitfall": "search_knowledge_messages alone misses indirect decisions.",
-        "keywords": ["decide", "decision"],
-    }, learned_in=("knoggin", "thesis")),
-    _item("proc-code", "procedure", {
-        "when": "where something is in the code", "steps": ["grep_project_files"],
-        "keywords": ["code"],
-    }),
     _item("vocab", "vocabulary", {"user_term": "sarah", "canonical_term": "sarah okafor"},
           learned_in=("thesis",), strength=0.9),
     _item("tools", "track_record", {"question_type": "past_conversations",
@@ -56,27 +46,24 @@ def test_only_items_bearing_on_the_question_are_shown_with_their_record():
     )
 
     assert memory.lines == [
-        "- [BR1] Approach that has worked (held up 8 of 9) for what was decided about "
-        "something: search_episodes; read_episode_messages; cite the messages. "
-        "Pitfall: search_knowledge_messages alone misses indirect decisions.",
-        '- [BR2] "sarah" here usually means sarah okafor.',
-        "- [BR3] Dates: wrong before; read the source message before stating one. "
+        '- [BR1] "sarah" here usually means sarah okafor.',
+        "- [BR2] Dates: wrong before; read the source message before stating one. "
         "[learned in Knoggin]",
-        "- [BR4] For past conversations, search_episodes results were used 11 of 14 times. "
+        "- [BR3] For past conversations, search_episodes results were used 11 of 14 times. "
         "[learned in Knoggin]",
-        "- [BR5] The user tends to: want the conclusion first, briefly (held up 6 of 7) "
+        "- [BR4] The user tends to: want the conclusion first, briefly (held up 6 of 7) "
         "[learned in Knoggin]",
     ]
-    # The code procedure did not match; weak tool statistics stay hidden.
-    assert memory.shown_item_ids == ["proc", "vocab", "dates", "tools", "brief"]
+    # Weak tool statistics stay hidden.
+    assert memory.shown_item_ids == ["vocab", "dates", "tools", "brief"]
     # Each line has a label the answer can cite.
     assert memory.handles == {
-        "BR1": "proc", "BR2": "vocab", "BR3": "dates", "BR4": "tools", "BR5": "brief",
+        "BR1": "vocab", "BR2": "dates", "BR3": "tools", "BR4": "brief",
     }
     # The domain lesson is marked, so its answer can be checked for a source.
-    assert memory.lesson_handles == ["BR3"]
+    assert memory.lesson_handles == ["BR2"]
     assert memory.lessons == {
-        "BR3": "Dates: wrong before; read the source message before stating one."
+        "BR2": "Dates: wrong before; read the source message before stating one."
     }
 
 

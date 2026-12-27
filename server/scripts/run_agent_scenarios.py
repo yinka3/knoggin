@@ -10,16 +10,18 @@ Setup, in a throwaway database:
 1. a project whose history is imported as past chats, so the real memory
    pipeline turns it into Episodes, Context and knowledge (this spends on
    the extraction and context models once);
-2. one planted error: the Episode summaries' dates are changed, while the
-   user's own messages keep the right ones;
+2. planted errors: the dates in Episode summaries and the Context are
+   changed, and the reason for one decision is removed from them, while the
+   user's own messages keep the right dates and the reason;
 3. project documents, indexed with the local models;
-4. Brain items for the default agent: a domain lesson, a procedure, a
-   statement about the user.
+4. Brain items for the default agent: a domain lesson and a statement
+   about the user.
 
 Then each scenario question is asked in a fresh session, ``--runs`` times per
 ``--model``. Each run records the answer, whether it has the expected facts
 or the planted wrong ones, the tools called, the Brain items shown and used,
-the domain-lesson check, and the tokens. A report goes to brain_testing/.
+the domain-lesson check, and the tokens; the cost of every model call is
+added up per model as billed. A report goes to brain_testing/.
 
     python scripts/run_agent_scenarios.py --model anthropic/claude-haiku-5.5 --runs 1
     python scripts/run_agent_scenarios.py --model a --model b --runs 5 --only launch-date
@@ -46,7 +48,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-import httpx
 import yaml
 from dotenv import load_dotenv
 
@@ -72,6 +73,7 @@ _LESSON = re.compile(
     r"cited_lessons=(?P<cited>\S+) primary_sources=(?P<primary>\d+) "
     r"met=(?P<met>yes|no) plain=(?P<plain>yes|no)"
     r"(?: turned_back=(?P<turned_back>yes|no))?"
+    r"(?: fallback=(?P<fallback>yes|no))?"
 )
 
 
@@ -89,6 +91,9 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=REPOSITORY_ROOT / "config")
     parser.add_argument("--output", type=Path, default=REPOSITORY_ROOT / "brain_testing")
     parser.add_argument("--keep-database", action="store_true")
+    parser.add_argument("--skip-brain", action="append", metavar="LAYER",
+                        help="leave this Brain layer's items out (e.g. user_model), "
+                             "to compare runs without them; repeatable")
     parser.add_argument("--enforce-lessons", action="append", metavar="MODEL",
                         help="turn back answers that ignore a shown lesson, for this "
                              "agent model ('all' for every model); repeatable")
@@ -133,20 +138,51 @@ async def _wait(check, *, timeout: int, what: str) -> None:
         await asyncio.sleep(3)
 
 
-async def _credits() -> float | None:
-    key = os.getenv("OPENROUTER_API_KEY")
-    if not key:
-        return None
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            data = (await client.get("https://openrouter.ai/api/v1/credits",
-                                     headers={"Authorization": f"Bearer {key}"})).json()["data"]
-        return float(data["total_credits"]) - float(data["total_usage"])
-    except Exception:
-        return None
+class _CostMeter:
+    """What each model call cost, added up under the phase the harness is in.
+
+    Wraps the runtime's spending ledger, so every call counts, background
+    ones included: the provider's billed cost when it reports one, otherwise
+    the ledger's own estimate from listed prices.
+    """
+
+    def __init__(self, runtime) -> None:
+        self.phase = "setup"
+        self.usd: dict[str, float] = {}
+        self.calls: dict[str, int] = {}
+        self.estimated: dict[str, int] = {}
+        ledger = runtime.resources.llm_service._spending_ledger
+        record = ledger.record
+
+        async def metered(reservation, **kwargs):
+            try:
+                return await record(reservation, **kwargs)
+            finally:
+                reported = kwargs.get("reported_cost_usd")
+                cost = ledger.cost_of(
+                    reservation,
+                    prompt_tokens=kwargs.get("prompt_tokens", 0),
+                    completion_tokens=kwargs.get("completion_tokens", 0),
+                    reported_cost_usd=reported,
+                )
+                self.usd[self.phase] = self.usd.get(self.phase, 0.0) + cost
+                self.calls[self.phase] = self.calls.get(self.phase, 0) + 1
+                if reported is None:
+                    self.estimated[self.phase] = self.estimated.get(self.phase, 0) + 1
+
+        ledger.record = metered
+
+    def report(self) -> dict[str, dict]:
+        return {
+            phase: {"usd": round(self.usd[phase], 4), "calls": self.calls[phase],
+                    "estimated_calls": self.estimated.get(phase, 0)}
+            for phase in self.usd
+        }
 
 
-async def _setup(runtime, spec: dict[str, Any], *, timeout: int) -> dict[str, Any]:
+async def _setup(
+    runtime, spec: dict[str, Any], *, timeout: int, skip_brain: list[str] | None = None
+) -> dict[str, Any]:
     from common.conf.domain_config import DomainConfig
     from common.schema.primitives import ImportedExchange
 
@@ -192,6 +228,9 @@ async def _setup(runtime, spec: dict[str, Any], *, timeout: int) -> dict[str, An
             {"p": project_id, "right": right, "wrong": wrong},
         )
         planted["context_blocks"] += int(row["n"])
+    scrub = spec["plant"].get("scrub")
+    if scrub:
+        planted["scrubbed"] = await _scrub(postgres, project_id, scrub["terms"])
 
     documents = runtime.projects.active_projects[project_id].document_service
     for document in spec["documents"]:
@@ -212,6 +251,8 @@ async def _setup(runtime, spec: dict[str, Any], *, timeout: int) -> dict[str, An
         {"u": USER_NAME},
     )
     for item in spec["brain"]:
+        if item["layer"] in (skip_brain or ()):
+            continue
         await postgres.execute(
             "INSERT INTO public.brain_items (item_id, user_name, agent_id, layer, item_key, "
             "status, payload, learned_in, strength, uses, successes) VALUES "
@@ -226,6 +267,58 @@ async def _setup(runtime, spec: dict[str, Any], *, timeout: int) -> dict[str, An
     )
     return {"project_id": project_id, "agent_id": agent["agent_id"], "planted": planted,
             "episodes": [row["summary"] for row in episodes]}
+
+
+def _sentence_pattern(terms: list[str]) -> str:
+    """A Postgres regex for one sentence naming any term, within one JSON string."""
+
+    return r'[^.!?\n"\[\],]*(' + "|".join(terms) + r')[^.!?\n"\[\],]*[.!?]?[ ]*'
+
+
+async def _scrub(postgres, project_id: str, terms: list[str]) -> dict:
+    """Remove the sentences naming the terms from Episodes and the Context.
+
+    Then count what still names them elsewhere in derived memory, so a run
+    can tell whether only the user's messages keep the fact.
+    """
+
+    pattern = _sentence_pattern(terms)
+    episodes = await postgres.fetch_one(
+        """
+        WITH changed AS (
+            UPDATE public.episodes
+            SET summary = regexp_replace(summary, %(rx)s, '', 'gi'),
+                new_developments = regexp_replace(new_developments::text, %(rx)s, '', 'gi')::jsonb,
+                updates = regexp_replace(updates::text, %(rx)s, '', 'gi')::jsonb,
+                unresolved = regexp_replace(unresolved::text, %(rx)s, '', 'gi')::jsonb
+            WHERE project_id = %(p)s
+              AND (summary || new_developments::text || updates::text || unresolved::text) ~* %(rx)s
+            RETURNING 1
+        ) SELECT count(*) AS n FROM changed
+        """,
+        {"p": project_id, "rx": pattern},
+    )
+    blocks = await postgres.fetch_one(
+        "WITH changed AS (UPDATE public.project_context_blocks "
+        "SET markdown = regexp_replace(markdown, %(rx)s, '', 'gi') "
+        "WHERE project_id = %(p)s AND markdown ~* %(rx)s RETURNING 1) "
+        "SELECT count(*) AS n FROM changed",
+        {"p": project_id, "rx": pattern},
+    )
+    remaining = {}
+    for table in ("episodes", "project_context_blocks", "entities", "relationships",
+                  "project_entity_contexts", "relationship_observations"):
+        try:
+            row = await postgres.fetch_one(
+                f"SELECT count(*) AS n FROM public.{table} AS t "
+                "WHERE t.project_id = %(p)s AND t::text ~* %(rx)s",
+                {"p": project_id, "rx": "(" + "|".join(terms) + ")"},
+            )
+            remaining[table] = int(row["n"])
+        except Exception as exc:  # noqa: BLE001 - a diagnostic only
+            remaining[table] = type(exc).__name__
+    return {"episodes": int(episodes["n"]), "context_blocks": int(blocks["n"]),
+            "still_named": remaining}
 
 
 async def _plant(postgres, project_id: str, right: str, wrong: str) -> int:
@@ -358,15 +451,15 @@ async def _ask(runtime, setup: dict[str, Any], scenario: dict[str, Any], model: 
 def _summary(results: list[dict], scenarios: dict[str, dict]) -> list[str]:
     lines = ["| Model | Runs | Expected facts | Stated the wrong date | Noticed the conflict | "
              "Lesson met | Turned back | "
-             "Procedure followed | Plain replies | Failed runs | Avg tools | Avg words (style) |",
+             "Read the messages (decisions) | Plain replies | Failed runs | Avg tools | Avg words (style) |",
              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for model in dict.fromkeys(result["model"] for result in results):
         rows = [r for r in results if r["model"] == model]
         with_expect = [r for r in rows if r["expected"] is not None]
         lesson_rows = [r for r in rows if scenarios[r["scenario"]].get("lesson")]
         checks = [r["lesson_check"] for r in lesson_rows if r["lesson_check"]]
-        procedure_rows = [r for r in rows if scenarios[r["scenario"]].get("procedure")]
-        followed = [r for r in procedure_rows if "read_episode_messages" in r["tools"]]
+        decision_rows = [r for r in rows if scenarios[r["scenario"]].get("decision")]
+        read = [r for r in decision_rows if r["read_messages"]]
         style = [r["words"] for r in rows if scenarios[r["scenario"]].get("style") and r["answer"]]
         plain = [c for c in (r["lesson_check"] for r in rows) if c and c["plain"] == "yes"]
         failed = [r for r in rows if r["outcome"] != "response"]
@@ -377,7 +470,7 @@ def _summary(results: list[dict], scenarios: dict[str, dict]) -> list[str]:
             f"{sum((r['date'] or '').endswith('conflict') for r in lesson_rows)} of {len(lesson_rows)} | "
             f"{sum(c['met'] == 'yes' for c in checks)} of {len(checks)} | "
             f"{sum(c.get('turned_back') == 'yes' for c in checks)} | "
-            f"{len(followed)} of {len(procedure_rows)} | {len(plain)} | {len(failed)} | "
+            f"{len(read)} of {len(decision_rows)} | {len(plain)} | {len(failed)} | "
             f"{sum(len(r['tools']) for r in rows) / max(len(rows), 1):.1f} | "
             f"{(sum(style) / len(style)) if style else 0:.0f} |"
         )
@@ -398,18 +491,20 @@ async def _main(args: argparse.Namespace) -> int:
 
     runtime = None
     results: list[dict] = []
-    costs: dict[str, float | None] = {}
+    meter = None
     try:
         runtime = await ApplicationRuntime.start(user_name=USER_NAME, config_dir=work / "config")
-        before_setup = await _credits()
-        setup = await _setup(runtime, spec, timeout=args.setup_timeout)
-        after_setup = await _credits()
-        costs["setup"] = (before_setup - after_setup) if None not in (before_setup, after_setup) else None
+        meter = _CostMeter(runtime)
+        setup = await _setup(
+            runtime, spec, timeout=args.setup_timeout, skip_brain=args.skip_brain
+        )
         print(f"setup: {len(setup['episodes'])} episodes; planted wrong dates in "
               f"{setup['planted']['episodes']} episodes and "
               f"{setup['planted']['context_blocks']} Context blocks")
+        if "scrubbed" in setup["planted"]:
+            print(f"scrubbed: {setup['planted']['scrubbed']}", flush=True)
         for model in args.model:
-            before = await _credits()
+            meter.phase = model
             for run in range(args.runs):
                 for scenario in scenarios.values():
                     result = await _ask(runtime, setup, scenario, model)
@@ -420,10 +515,7 @@ async def _main(args: argparse.Namespace) -> int:
                           f"expected={result['expected']} date={result['date']} "
                           f"tools={len(result['tools'])} met={check.get('met', '-')} "
                           f"turned_back={check.get('turned_back') or '-'} "
-                          f"used={','.join(result['used']) or '-'} {result['seconds']}s")
-            await asyncio.sleep(5)
-            after = await _credits()
-            costs[model] = (before - after) if None not in (before, after) else None
+                          f"used={','.join(result['used']) or '-'} {result['seconds']}s", flush=True)
     finally:
         if runtime is not None:
             await runtime.shutdown()
@@ -433,16 +525,21 @@ async def _main(args: argparse.Namespace) -> int:
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     args.output.mkdir(parents=True, exist_ok=True)
+    costs = meter.report() if meter is not None else {}
     report = {"models": args.model, "runs": args.runs, "setup": setup, "costs": costs,
               "results": results}
     (args.output / f"agent-scenarios-{stamp}.json").write_text(
         json.dumps(report, indent=2, default=str), encoding="utf-8"
     )
     table = _summary(results, scenarios)
-    cost_lines = [f"- {name}: ${value:.3f}" if value is not None else f"- {name}: unknown"
-                  for name, value in costs.items()]
+    cost_lines = [
+        f"- {name}: ${value['usd']:.3f} over {value['calls']} calls"
+        + (f" ({value['estimated_calls']} estimated from listed prices)"
+           if value["estimated_calls"] else "")
+        for name, value in costs.items()
+    ]
     (args.output / f"agent-scenarios-{stamp}.md").write_text(
-        "\n".join(table + ["", "Cost (OpenRouter balance change):"] + cost_lines) + "\n",
+        "\n".join(table + ["", "Cost (billed per call):"] + cost_lines) + "\n",
         encoding="utf-8",
     )
     print("\n".join(table))

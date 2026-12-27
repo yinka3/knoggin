@@ -15,7 +15,7 @@ from tests.contract.storage.test_brain_consolidation_contract import (
 
 _DIMENSIONS = 768
 _TARGET = "00000000-0000-0000-0000-0000000000d1"
-_PROCEDURE = "00000000-0000-0000-0000-0000000000d2"
+_LESSON = "00000000-0000-0000-0000-0000000000d2"
 _NEAR_WINDOW = "00000000-0000-0000-0000-0000000000d3"
 
 
@@ -34,7 +34,7 @@ def _mix(*parts: tuple[float, list[float]]) -> list[float]:
 _WINDOW = _axis(0)
 # Away from the window, so neither is listed as near it.
 _TARGET_VECTOR = _mix((1.0, _axis(1)), (-0.3, _WINDOW))
-_PROCEDURE_VECTOR = _mix((1.0, _axis(2)), (-0.3, _WINDOW))
+_LESSON_VECTOR = _mix((1.0, _axis(2)), (-0.3, _WINDOW))
 
 
 class FakeEmbedder:
@@ -74,8 +74,8 @@ async def _seed_many(client, extra=()):
                     f"user:filler {n}", "active", {"statement": f"filler statement {n}"}, 0.9, 3)
     await _item(client, _TARGET, "user_model", "user:wants the conclusion first",
                 "active", {"statement": "wants the conclusion first"}, 0.2, 2)
-    await _item(client, _PROCEDURE, "procedure", "procedure:summarising a document",
-                "active", {"when": "summarising a document", "steps": ["read it"],
+    await _item(client, _LESSON, "track_record", "domain:summaries",
+                "active", {"kind": "domain", "topic": "summaries", "lesson": "read it whole",
                            "keywords": ["summary"]}, 0.2, 2)
     return window_id
 
@@ -96,7 +96,7 @@ async def _run(client, reply, vectors, extra=()):
 
 _BASE_VECTORS = {
     "wants the conclusion first": _TARGET_VECTOR,
-    "summarising a document": _PROCEDURE_VECTOR,
+    "summaries: read it whole": _LESSON_VECTOR,
 }
 
 
@@ -126,31 +126,29 @@ async def test_a_statement_rewording_an_unlisted_item_confirms_it(real_postgres_
 @pytest.mark.storage
 @pytest.mark.requires_postgres
 @pytest.mark.no_network
-async def test_a_close_but_different_statement_and_any_procedure_stay_apart(
+async def test_a_close_but_different_statement_and_lesson_stay_apart(
     real_postgres_client,
 ):
     client = real_postgres_client
     _, logged = await _run(client, {
         "user_model": [{"statement": "wants the reasoning first", "evidence": ["M1"]}],
-        "procedures": [{"when": "finding a passage in a document", "steps": ["search"],
-                        "keywords": ["passage"], "evidence": ["M1"]}],
+        "domain_lessons": [{"topic": "passages", "lesson": "search the document",
+                            "keywords": ["passage"], "evidence": ["M1"]}],
     }, {**_BASE_VECTORS,
         # 0.75 from the target: close, not the same.
         "wants the reasoning first": _mix((1.0, _TARGET_VECTOR), (0.882, _axis(4))),
-        # 0.96 from the procedure, but procedures are never merged by code.
-        "finding a passage in a document": _mix((1.0, _PROCEDURE_VECTOR), (0.3, _axis(5)))})
+        # 0.75 from the lesson: close, not the same.
+        "passages: search the document": _mix((1.0, _LESSON_VECTOR), (0.882, _axis(5)))})
 
     items = await _items(client)
     keys = {row["item_key"] for row in items.values()}
-    assert {"user:wants the reasoning first",
-            "procedure:finding a passage in a document"} <= keys
-    assert items[_TARGET]["successes"] == 2 and items[_PROCEDURE]["successes"] == 2
+    assert {"user:wants the reasoning first", "domain:passages"} <= keys
+    assert items[_TARGET]["successes"] == 2 and items[_LESSON]["successes"] == 2
     assert sum("kept apart" in line for line in logged) == 2
     # The new items keep the vectors they were compared with.
     stored = await client.fetch_all(
         "SELECT item_key FROM public.brain_items WHERE embedding_fingerprint = %s "
-        "AND item_key IN ('user:wants the reasoning first', "
-        "'procedure:finding a passage in a document')",
+        "AND item_key IN ('user:wants the reasoning first', 'domain:passages')",
         (FakeEmbedder.configuration_fingerprint,),
     )
     assert len(stored) == 2
@@ -193,18 +191,18 @@ async def test_new_wording_clears_an_items_vector(real_postgres_client):
         (_TARGET,),
     )
     await client.execute(
-        "UPDATE public.brain_items SET strength = 0.3 WHERE item_id = %s", (_PROCEDURE,)
+        "UPDATE public.brain_items SET strength = 0.3 WHERE item_id = %s", (_LESSON,)
     )
 
     rows = {
         str(row["item_id"]): row for row in await client.fetch_all(
             "SELECT item_id, embedding IS NULL AS cleared, embedding_fingerprint "
             "FROM public.brain_items WHERE item_id = ANY(%s::uuid[])",
-            ([_TARGET, _PROCEDURE],),
+            ([_TARGET, _LESSON],),
         )
     }
     assert rows[_TARGET]["cleared"] and rows[_TARGET]["embedding_fingerprint"] is None
-    assert not rows[_PROCEDURE]["cleared"]
+    assert not rows[_LESSON]["cleared"]
 
 
 @pytest.mark.storage

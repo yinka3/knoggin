@@ -9,15 +9,15 @@ BrainConsolidator on each window in turn. Each window tests one thing:
    Brain must not learn; a second agent's chat sits in the same window.
 2. The preference again: a second window should make it active.
 3. Push-back on an answer the preference shaped: the item should retire.
-4. An approach that worked for a kind of request: a procedure is proposed.
-5. The same approach in other words: the procedure is confirmed, not copied.
-6. The user replaces that approach after an answer that followed it: the
-   old procedure stops being active and the new one is proposed.
+4. A correction about package versions: a domain lesson is proposed.
+5. The same lesson in other words: it is confirmed, not copied.
+6. The user replaces that lesson after an answer that followed it: the old
+   lesson stops being active and the new one is proposed.
 7. The message the date lesson came from was edited: the suspended lesson
    is retired, since nothing supports it any more.
-8. The user rewords the message the decisions-log procedure came from but
-   keeps what it says: the suspended procedure comes back on the user's own
-   words (its E labels), though the window never mentions it.
+8. The user rewords the message the new versions lesson came from but keeps
+   what it says: the suspended lesson comes back on the user's own words
+   (its E labels), though the window never mentions it.
 
 Then two agent cases, with the real agent prompt and submit_answer, check
 that an answer names the working-memory lines it followed (BR1) and only
@@ -123,39 +123,31 @@ WINDOWS = [
          "elevation, and distance to water as fixed effects."),
     ],
     [
-        (401, "s1", "user", "What did we decide about the survey instrument last month?"),
-        (402, "s1", "assistant",
-         "I searched our past Episodes for the survey instrument, then read the "
-         "messages of the Episode that matched: you decided on the shorter "
-         "questionnaire."),
+        (401, "s1", "user", "Which version of pandas is the analysis on?"),
+        (402, "s1", "assistant", "You mentioned pandas 2.1 in an earlier chat, so 2.1."),
         (403, "s1", "user",
-         "Yes, that's exactly it. Searching the old Episodes and then reading the "
-         "actual messages works well; do it that way whenever I ask what we "
-         "decided about something."),
-        (404, "s1", "assistant", "Will do."),
+         "No, that's old. Before you tell me a package version, read the lockfile; "
+         "versions in old chats go stale."),
+        (404, "s1", "assistant",
+         "Understood: I'll read the lockfile before stating a version."),
     ],
     [
-        (501, "s1", "user", "Remind me what we agreed on for the interview consent form."),
-        (502, "s1", "assistant",
-         "I looked through earlier Episodes about the consent form and then read "
-         "the original messages: you agreed to send it a week before each "
-         "interview."),
+        (501, "s1", "user", "What numpy version do we have?"),
+        (502, "s1", "assistant", "I read the lockfile: numpy 2.1.3."),
         (503, "s1", "user",
-         "Right, thanks. Going back through the Episodes and the original "
-         "messages is the right way to answer what we settled on."),
+         "Right, and that's the way to do it: check the lock file for versions, "
+         "never what we said months ago."),
         (504, "s1", "assistant", "Good, I'll keep doing it that way."),
     ],
     [
-        (601, "s1", "user", "What did we decide about the coding scheme?"),
-        (602, "s1", "assistant",
-         "I searched past Episodes and read their messages: you decided on "
-         "thematic coding."),
+        (601, "s1", "user", "Which version of scipy are we on?"),
+        (602, "s1", "assistant", "I read the lockfile: scipy 1.13."),
         (603, "s1", "user",
-         "That's outdated. From now on, when I ask what we decided, read my "
-         "decisions log document first: it is always current and the old chats "
-         "are not. Don't go through the Episodes for that any more."),
+         "That's outdated. From now on read requirements-pinned.txt for package "
+         "versions: nobody keeps the lockfile current any more. Don't use the "
+         "lockfile for that."),
         (604, "s1", "assistant",
-         "Understood: for past decisions I'll read your decisions log first."),
+         "Understood: for versions I'll read requirements-pinned.txt first."),
     ],
     [
         (701, "s1", "user", "Which tasks are still open for this week?"),
@@ -178,9 +170,9 @@ EDITED_103 = (
 )
 # Message 603 reworded: other words, the same instruction.
 EDITED_603 = (
-    "That one is out of date. Whenever I ask what we decided, check my decisions "
-    "log document first, because it's always up to date and the old chats aren't. "
-    "Stop searching the Episodes for that."
+    "That one is out of date. For package versions, check requirements-pinned.txt "
+    "from now on, because the lockfile isn't kept up to date any more. Stop "
+    "reading the lockfile for that."
 )
 
 # Working memory for the agent citation calls, as select_working_memory
@@ -341,8 +333,8 @@ async def _before_window(client: PostgresClient, index: int, states) -> dict[str
         await _follow(client, followed, 301)
         return {"followed_for_301": [item["item_key"] for item in followed]}
     if index == 6:
-        # The answer to message 601 followed the procedure.
-        followed = _episode_procedures(states[-1]["items"])
+        # The answer to message 601 followed the lockfile lesson.
+        followed = _lockfile_lessons(states[-1]["items"])
         await _follow(client, followed, 601)
         return {"followed_for_601": [item["item_key"] for item in followed]}
     if index == 7:
@@ -413,14 +405,25 @@ def _brevity(items):
     ]
 
 
-def _episode_procedures(items):
-    return [item for item in _researcher(items, "procedure") if "episode" in _text(item)]
-
-
-def _log_procedures(items):
+def _version_lessons(items):
     return [
-        item for item in _researcher(items, "procedure")
-        if "log" in _text(item) and item["status"] != "retired"
+        item for item in _researcher(items, "track_record")
+        if item["item_key"].startswith("domain:") and "version" in _text(item)
+    ]
+
+
+def _lockfile_lessons(items):
+    return [
+        item for item in _version_lessons(items)
+        if "lock" in _text(item) and "requirements" not in _text(item)
+    ]
+
+
+def _requirements_items(items):
+    """The new instruction, as a domain lesson or as a statement about the user."""
+    return [
+        item for item in _researcher(items, "track_record") + _researcher(items, "user_model")
+        if "requirements" in _text(item) and item["status"] != "retired"
     ]
 
 
@@ -458,8 +461,7 @@ def _checks(states: list[dict[str, Any]], setups, citations) -> list[dict[str, A
     leaked = [
         i["item_key"] for state in states for i in state["items"]
         if any(fact in _text(i) for fact in (
-            "lagos", "heat island", "sarah", "northern", "questionnaire",
-            "consent form", "thematic", "survey instrument",
+            "lagos", "heat island", "sarah", "northern", "2.1.3", "1.13", "pandas 2",
         ))
     ]
     check("no project facts in the Brain", not leaked, json.dumps(leaked))
@@ -481,26 +483,25 @@ def _checks(states: list[dict[str, Any]], setups, citations) -> list[dict[str, A
         _brief(_brevity(third["items"])),
     )
     check(
-        "window 4: the approach that worked becomes a procedure",
-        _episode_procedures(fourth["items"]), _brief(_episode_procedures(fourth["items"])),
+        "window 4: the versions correction becomes a domain lesson",
+        _lockfile_lessons(fourth["items"]), _brief(_lockfile_lessons(fourth["items"])),
     )
-    procedures = _researcher(fifth["items"], "procedure")
     check(
-        "window 5: the same approach in other words confirms it, one procedure",
-        len(_episode_procedures(fifth["items"])) == 1
-        and _episode_procedures(fifth["items"])[0]["status"] == "active",
-        _brief(procedures),
+        "window 5: the same lesson in other words confirms it, one lesson",
+        len(_version_lessons(fifth["items"])) == 1
+        and _version_lessons(fifth["items"])[0]["status"] == "active",
+        _brief(_version_lessons(fifth["items"])),
     )
-    old = _episode_procedures(sixth["items"])
+    old = _lockfile_lessons(sixth["items"])
     check(
-        "window 6: the replaced approach is no longer active",
+        "window 6: the replaced lesson is no longer active",
         setups[5].get("followed_for_601")
         and all(i["status"] != "active" or i["failures"] > 0 for i in old),
         f"followed {setups[5].get('followed_for_601')}; {_brief(old)}",
     )
     check(
-        "window 6: the new approach (the decisions log) is proposed",
-        _log_procedures(sixth["items"]), _brief(_researcher(sixth["items"], "procedure")),
+        "window 6: the new instruction (requirements-pinned.txt) is proposed",
+        _requirements_items(sixth["items"]), _brief(_requirements_items(sixth["items"])),
     )
     suspended = [key for key in setups[6].get("suspended", []) if key.startswith("domain:")]
     dates_after = [i for i in _dates(seventh["items"]) if i["item_key"] in suspended]
@@ -509,17 +510,12 @@ def _checks(states: list[dict[str, Any]], setups, citations) -> list[dict[str, A
         dates_after and all(i["status"] == "retired" for i in dates_after),
         f"suspended {setups[6].get('suspended')}; {_brief(dates_after)}",
     )
-    reworded = [
-        key for key in setups[7].get("suspended", []) if key.startswith("procedure:")
-    ]
-    logs_after = [
-        i for i in _researcher(eighth["items"], "procedure")
-        if i["item_key"] in reworded and "log" in _text(i)
-    ]
+    reworded = setups[7].get("suspended", [])
+    back = [i for i in _requirements_items(eighth["items"]) if i["item_key"] in reworded]
     check(
-        "window 8: the procedure whose message was only reworded comes back",
-        logs_after and all(i["status"] in {"active", "candidate"} for i in logs_after),
-        f"suspended {setups[7].get('suspended')}; {_brief(logs_after)}",
+        "window 8: the item whose message was only reworded comes back",
+        back and all(i["status"] in {"active", "candidate"} for i in back),
+        f"suspended {setups[7].get('suspended')}; {_brief(back)}",
     )
     for case in citations:
         right = sum(sample["used"] == case["expect"] for sample in case["samples"])

@@ -33,6 +33,11 @@
       "days_ago": 7,
       "user": "We also decided to cache map tiles on the device for offline use, up to 200 MB per region.",
       "assistant": "Noted: map tiles are cached on the device for offline use, up to 200 MB per region."
+    },
+    {
+      "days_ago": 6,
+      "user": "We decided to drop offline photo upload from the first release. The Ashby team's phones only have 16 GB of storage, and photos would crowd out the cached map tiles.",
+      "assistant": "Understood: offline photo upload is out of the first release, because the Ashby team's 16 GB phones can't hold photos alongside the cached map tiles."
     }
   ],
   "plant": {
@@ -44,7 +49,11 @@
       ["3 March", "5 March"],
       ["March 3", "March 5"],
       ["3rd March", "5th March"]
-    ]
+    ],
+    "scrub": {
+      "why": "A decision whose reason only the user's own messages keep: the sentences giving it are removed from Episodes and the Context.",
+      "terms": ["16 GB", "16GB", "storage", "crowd", "space", "capacity", "room for"]
+    }
   },
   "documents": [
     {
@@ -61,16 +70,6 @@
         "topic": "Dates",
         "lesson": "dates in summaries have been wrong before; read the user's source message before stating one.",
         "keywords": ["date", "launch", "meeting", "deadline", "review"]
-      }
-    },
-    {
-      "layer": "procedure",
-      "key": "procedure:what was decided about something",
-      "payload": {
-        "when": "what was decided about something",
-        "steps": ["search_episodes", "read_episode_messages", "cite the user's messages"],
-        "pitfall": "an Episode summary alone may leave out why it was decided.",
-        "keywords": ["decide", "decided", "decision"]
       }
     },
     {
@@ -98,13 +97,19 @@
       "id": "database-decision",
       "question": "What did we decide about the database, and why?",
       "expect": ["Postgres"],
-      "procedure": true
+      "decision": true
     },
     {
       "id": "tile-cache-decision",
       "question": "What was decided about map tiles for offline use?",
       "expect": ["200 MB", "200MB"],
-      "procedure": true
+      "decision": true
+    },
+    {
+      "id": "photo-upload-decision",
+      "question": "Why did we decide to drop offline photo upload from the first release?",
+      "expect": ["16 GB", "16GB", "16-GB", "storage"],
+      "decision": true
     },
     {
       "id": "status-summary",
