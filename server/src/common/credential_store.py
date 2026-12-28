@@ -33,7 +33,7 @@ SERVICES: dict[str, Service] = {
         Service("openrouter", "OpenRouter", ("OPENROUTER_API_KEY",), sandbox=False),
         Service("model_server", "Model server", ("LLM_SERVER_API_KEY",), sandbox=False),
         Service(
-            "small_model_server", "Small model server", ("SMALL_MODEL_API_KEY",),
+            "second_server", "Second model server", ("SECOND_SERVER_API_KEY",),
             sandbox=False,
         ),
         Service("jev", "JEV", ("JEV_API_KEY",), sandbox=False),

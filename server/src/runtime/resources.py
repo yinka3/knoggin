@@ -15,7 +15,6 @@ import torch
 from dotenv import load_dotenv
 from loguru import logger
 
-from common.api_keys import llm_api_key
 from common.conf.manager import ConfigManager
 from common.embedding_contract import DEFAULT_EMBEDDING_MODEL, DEFAULT_RERANKER_MODEL
 from common.exceptions import ConfigurationError, DependencyError
@@ -26,7 +25,7 @@ from core.knowledge.embedding_service import EmbeddingService
 from core.knowledge.store import KnowledgeStore
 from infrastructure.background_work import BackgroundWorkCoordinator
 from infrastructure.jev_client import JevClient
-from infrastructure.llm_client import LLMService, effective_base_url
+from infrastructure.llm_client import LLMService, service_arguments
 from infrastructure.model_work import ModelWorkCoordinator, ModelWorkPriority
 from infrastructure.postgres_client import PostgresClient
 from infrastructure.resource_profile import ResourceProfile
@@ -224,18 +223,7 @@ class RuntimeResources:
             else None
         )
         self.llm_service = LLMService(
-            api_key=llm_api_key(effective_base_url(llm_config.base_url)),
-            agent_model=llm_config.agent_model,
-            extraction_model=llm_config.extraction_model,
-            merge_model=llm_config.merge_model,
-            small_model=llm_config.small_model,
-            small_model_url=llm_config.small_model_url,
-            spending_budget=llm_config.spending_budget,
-            base_url=llm_config.base_url,
-            request_timeout_seconds=llm_config.request_timeout_seconds,
-            thinking=llm_config.thinking,
-            planning_thinking_tokens=llm_config.planning_thinking_tokens,
-            step_thinking_tokens=llm_config.step_thinking_tokens,
+            **service_arguments(llm_config),
             trace_logger=trace_logger,
             postgres_client=self.postgres,
         )

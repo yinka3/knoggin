@@ -138,7 +138,7 @@ Knoggin works with any OpenAI-compatible server, such as Ollama, LM Studio, or v
    - `agent_model` answers your questions and calls tools. It needs tool-calling support (for example Qwen 2.5/3 or Llama 3.1 and later), and a stronger model gives better answers.
    - `extraction_model` builds memory in the background: Episodes, Context updates, and relationships. It runs often, so a smaller, faster model is usually a good trade. After each Context update it also checks every new block against the blocks already in its section. When the new block is a newer state of one ("Moved to Denver" beside "Lives in Boston"), the old block is replaced instead of kept beside it. That costs one small call for each update that adds such a block; set `developer_settings.ingestion.context.check_additions: false` to turn it off, or `check_model` to use another model.
    - `merge_model` gives advice when you review possible duplicate entities. It runs rarely, so a stronger model costs little.
-   - `small_model` does short jobs that happen while you wait, so a fast, cheap model fits. Today that's one job: when the agent answers in plain text instead of through its answer tool, it names the sources the answer used. Its calls never think, whatever `thinking` is set to. Leave it empty to use `extraction_model`. To run it on another server, set `small_model_url` to that server's address; `small_model` must then name a model there. Any OpenAI-compatible server works: Ollama on your machine or another one on your network, or vLLM on a rented GPU, while the other models stay on OpenRouter. A key for that server, if it needs one, goes in `SMALL_MODEL_API_KEY`; it never gets `OPENROUTER_API_KEY` or `LLM_SERVER_API_KEY`, which belong to other servers. `KNOGGIN_LLM_BASE_URL` doesn't change `small_model_url`, so when the API runs in Compose, point it at the Ollama service (`http://ollama:11434/v1`). With a spending limit set, add `model_pricing` for a local model, at 0 if it's free.
+   - `small_model` does short jobs that happen while you wait, so a fast, cheap model fits. Today that's one job: when the agent answers in plain text instead of through its answer tool, it names the sources the answer used. Its calls never think, whatever `thinking` is set to. Leave it empty to use `extraction_model`.
 
    ```yaml
    llm:
@@ -156,7 +156,7 @@ Knoggin works with any OpenAI-compatible server, such as Ollama, LM Studio, or v
    KNOGGIN_DOCKER_LLM_BASE_URL=http://ollama:11434/v1
    ```
 
-   Compose passes it to the API container as `KNOGGIN_LLM_BASE_URL`, which overrides `base_url` without saving to `knoggin.yml`. A Knoggin run outside Docker shares the same settings and keeps using `http://localhost:11434/v1`. `COMPOSE_PROFILES=ollama` also starts Ollama with a plain `docker compose up -d`. `GET /v1/settings` shows an active override as `llm.base_url_override`. All the models are served by the same `base_url`, except a `small_model` with its own `small_model_url`. No API key is needed for a local server; a server that asks for one gets `LLM_SERVER_API_KEY`. To test the settings, `POST /v1/settings/llm/check` reports whether Knoggin can reach the server, whether it accepts the key, whether the chosen models are there, and their context sizes (the small model's on its own server when `small_model_url` is set), without generating any text. Large models on limited hardware can take minutes per call, so raise `request_timeout_seconds` if requests time out.
+   Compose passes it to the API container as `KNOGGIN_LLM_BASE_URL`, which overrides `base_url` without saving to `knoggin.yml`. A Knoggin run outside Docker shares the same settings and keeps using `http://localhost:11434/v1`. `COMPOSE_PROFILES=ollama` also starts Ollama with a plain `docker compose up -d`. `GET /v1/settings` shows an active override as `llm.base_url_override`. All the models are served by the same `base_url`, unless you split them across two servers (see [Splitting models across two servers](#splitting-models-across-two-servers)). No API key is needed for a local server; a server that asks for one gets `LLM_SERVER_API_KEY`. To test the settings, `POST /v1/settings/llm/check` reports whether Knoggin can reach the server, whether it accepts the key, whether the chosen models are there, and their context sizes, for each server when there are two, without generating any text. Large models on limited hardware can take minutes per call, so raise `request_timeout_seconds` if requests time out.
 
 3. Thinking is limited by default. Local servers can only turn a model's thinking on or off, so Knoggin uses `thinking: planning_only`: the model thinks on the agent's planning step and final answer, and not on tool steps or memory building. On a 27B Qwen this was several times faster with the same results. On OpenRouter, agent steps think within `planning_thinking_tokens` and `step_thinking_tokens`, and memory building and other background calls are asked not to think; a model whose thinking can't be turned off runs at its lowest effort. Set `thinking: off` to disable it everywhere, or `thinking: provider_default` to let the model think on every step; Knoggin then warns that responses will be several times slower.
 
@@ -184,7 +184,7 @@ Without a GPU, the Compose Ollama runs models on the CPU. To give it an NVIDIA G
 
 ## Using a remote model server
 
-The model server can run on another machine, such as a GPU server or cloud VM, while Knoggin and your memory stay on yours. Set `base_url` to the server's address, and if it asks for a key, put that in `LLM_SERVER_API_KEY`. Your `OPENROUTER_API_KEY` is never sent to it. To put only the small model on that machine, set `small_model_url` instead, with its key in `SMALL_MODEL_API_KEY`.
+The model server can run on another machine, such as a GPU server or cloud VM, while Knoggin and your memory stay on yours. Set `base_url` to the server's address, and if it asks for a key, put that in `LLM_SERVER_API_KEY`. Your `OPENROUTER_API_KEY` is never sent to it. To put only some models on that machine, see [Splitting models across two servers](#splitting-models-across-two-servers).
 
 How to reach the server depends on how you run Knoggin:
 
@@ -206,9 +206,32 @@ autossh -M 0 -N -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L 11434:loca
 
 To check the setup, `POST /v1/settings/llm/check` reports whether Knoggin can reach the server, whether it accepts the key, whether your three models are there, and their context sizes.
 
+### Splitting models across two servers
+
+Each model can run on `base_url` or on a second server, so you can keep the agent on OpenRouter and build memory on your own GPU, which runs often and costs nothing there:
+
+```yaml
+llm:
+  base_url: https://openrouter.ai/api/v1
+  second_server_url: http://gpu-box:11434/v1
+  agent_model: google/gemini-3-flash-preview
+  merge_model: anthropic/claude-haiku-5.5
+  extraction_model: qwen3:8b
+  extraction_server: second
+  small_model: gemma4:e4b
+  small_server: second
+```
+
+- **Which server:** `agent_server`, `extraction_server`, `merge_server` and `small_server` are each `base` (the default) or `second`. A call goes to the second server when its model is one a role there names, so Context and Brain model overrides follow that role's model.
+- **One server per model:** a model name can't be on both servers. An empty `small_model` is the extraction model, so with `small_server: second`, either move extraction there too or name a small model.
+- **The second server:** any OpenAI-compatible server except OpenRouter, which goes in `base_url`: Ollama, vLLM, LM Studio, here or on another machine. To use a local model for everything instead, set `base_url` to it.
+- **Its key:** `SECOND_SERVER_API_KEY`, if it needs one. It never gets `OPENROUTER_API_KEY` or `LLM_SERVER_API_KEY`, which belong to `base_url`.
+- **Compose:** `KNOGGIN_LLM_BASE_URL` doesn't change `second_server_url`, so when the API runs in Compose and the second server is the Ollama service, use `http://ollama:11434/v1`.
+- **Spending limit:** with one set, add `model_pricing` for the second server's models, at 0 if they're free.
+
 ## Configuration
 
-`.env.example` lists database, model, and credential settings. Provider API keys (`OPENROUTER_API_KEY`, `LLM_SERVER_API_KEY`, `SMALL_MODEL_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, `JEV_API_KEY`) are read from the environment or `.env`, or saved as logins; they are never saved in `knoggin.yml`. `OPENROUTER_API_KEY` is sent only to OpenRouter; a model server at any other `base_url` gets `LLM_SERVER_API_KEY`, if it needs a key at all. The application runtime also takes a configuration directory and manages `knoggin.yml` there.
+`.env.example` lists database, model, and credential settings. Provider API keys (`OPENROUTER_API_KEY`, `LLM_SERVER_API_KEY`, `SECOND_SERVER_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, `JEV_API_KEY`) are read from the environment or `.env`, or saved as logins; they are never saved in `knoggin.yml`. `OPENROUTER_API_KEY` is sent only to OpenRouter; a model server at any other `base_url` gets `LLM_SERVER_API_KEY`, if it needs a key at all. The application runtime also takes a configuration directory and manages `knoggin.yml` there.
 
 Set `timezone` at the top of `knoggin.yml` to your IANA zone, such as `timezone: America/New_York`. Memory building reads each message's sent time on that clock, so "I went today" at 9pm is filed under the right day, and the agent tells time in it. Unset, Knoggin uses the machine's zone, which inside Docker is usually UTC. See [server/README.md](server/README.md) for its runtime entry point.
 

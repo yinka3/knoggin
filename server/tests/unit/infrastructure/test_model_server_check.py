@@ -15,7 +15,7 @@ MODELS = {"agent_model": "qwen3:14b", "extraction_model": "qwen3:8b", "merge_mod
 @pytest.fixture(autouse=True)
 def keys(monkeypatch):
     for name in (
-        "OPENROUTER_API_KEY", "LLM_SERVER_API_KEY", "SMALL_MODEL_API_KEY", "KNOGGIN_LLM_BASE_URL",
+        "OPENROUTER_API_KEY", "LLM_SERVER_API_KEY", "SECOND_SERVER_API_KEY", "KNOGGIN_LLM_BASE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("common.credential_store._path", lambda: None)
@@ -123,36 +123,45 @@ async def test_a_chosen_small_model_is_checked_and_an_empty_one_is_not():
     assert "Not on this server: gemma4:e4b" in result["message"]
 
 
-async def test_a_small_model_at_small_model_url_is_checked_on_that_server(monkeypatch):
+async def test_each_server_is_checked_for_the_roles_that_run_on_it(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter")
-    hosted = LLMSettings()
-    names = (hosted.agent_model, hosted.extraction_model, hosted.merge_model)
-    local = "http://localhost:11434/v1"
-    openrouter = server(models=names, ollama=False)
-    ollama = server(models=("gemma4:e4b",), loaded={"gemma4:e4b": 32_768})
+    gpu = "http://gpu-box:11434/v1"
+    openrouter = server(
+        models=("google/gemini-3-flash-preview", "anthropic/claude-haiku-5.5"), ollama=False
+    )
+    ollama = server(models=("qwen3:8b", "gemma4:e4b"), loaded={"qwen3:8b": 32_768})
 
     def either(request):
-        return (ollama if request.url.host == "localhost" else openrouter).handle_request(request)
+        return (ollama if request.url.host == "gpu-box" else openrouter).handle_request(request)
 
     async def check(small_model):
         return await check_model_server(
-            LLMSettings(small_model=small_model, small_model_url=local),
+            LLMSettings(
+                second_server_url=gpu, extraction_model="qwen3:8b", extraction_server="second",
+                small_model=small_model, small_server="second",
+            ),
             transport=httpx.MockTransport(either),
         )
 
     result = await check("gemma4:e4b")
     assert result["ok"] is True
-    assert [m["role"] for m in result["models"]] == ["agent_model", "extraction_model", "merge_model"]
-    small = result["small_model_server"]
-    assert small["server"] == "ollama" and small["base_url"] == local
-    assert small["key"] == {"variable": "SMALL_MODEL_API_KEY", "configured": False, "refused": None}
-    assert small["models"][0]["context_tokens"] == 32_768
+    assert [m["role"] for m in result["models"]] == ["agent_model", "merge_model"]
+    second = result["second_server"]
+    assert second["server"] == "ollama" and second["base_url"] == gpu
+    assert second["key"] == {"variable": "SECOND_SERVER_API_KEY", "configured": False, "refused": None}
+    assert [(m["role"], m["name"]) for m in second["models"]] == [
+        ("extraction_model", "qwen3:8b"), ("small_model", "gemma4:e4b"),
+    ]
+    assert second["models"][0]["context_tokens"] == 32_768
 
     missing = await check("qwen4:4b")
     assert missing["ok"] is False
     assert missing["message"] == (
-        f"Small model server ({local}): Not on this server: qwen4:4b. Pull it with `ollama pull`."
+        f"Second server ({gpu}): Not on this server: qwen4:4b. Pull it with `ollama pull`."
     )
+    assert (await check_model_server(
+        LLMSettings(), transport=httpx.MockTransport(either)
+    ))["second_server"] is None
 
 async def test_the_openrouter_key_never_reaches_another_server(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter")
@@ -226,12 +235,12 @@ async def test_a_key_over_plain_http_outside_the_network_is_warned_about(monkeyp
     ):
         assert await warnings(home) == [], home
 
-    # The small model's server is warned about with its own key.
-    monkeypatch.setenv("SMALL_MODEL_API_KEY", "small-key")
+    # The second server is warned about with its own key.
+    monkeypatch.setenv("SECOND_SERVER_API_KEY", "second-key")
     assert await warnings(
-        "http://10.0.0.5:8000/v1", small_model="qwen3:8b",
-        small_model_url="http://34.120.5.9:8000/v1",
+        "http://10.0.0.5:8000/v1", small_model="gemma4:e4b", small_server="second",
+        second_server_url="http://34.120.5.9:8000/v1",
     ) == [
-        "SMALL_MODEL_API_KEY would be sent unencrypted to 34.120.5.9; "
+        "SECOND_SERVER_API_KEY would be sent unencrypted to 34.120.5.9; "
         "use an https:// address for a server outside your network"
     ]

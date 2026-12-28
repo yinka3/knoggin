@@ -41,10 +41,9 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY_ROOT = SERVER_ROOT.parent
 sys.path.insert(0, str(SERVER_ROOT / "src"))
 
-from common.api_keys import llm_api_key  # noqa: E402
 from common.schema.settings import RootConfig  # noqa: E402
 from core.agent.replay import load_recorded_run, replay  # noqa: E402
-from infrastructure.llm_client import LLMService, effective_base_url  # noqa: E402
+from infrastructure.llm_client import LLMService  # noqa: E402
 from infrastructure.postgres_client import PostgresClient  # noqa: E402
 
 GRADER = """You compare two answers to the same question, given the evidence the
@@ -67,18 +66,8 @@ class Grade(BaseModel):
 
 
 def _service(config: RootConfig, postgres: PostgresClient) -> LLMService:
-    llm = config.llm
-    return LLMService(
-        api_key=llm_api_key(effective_base_url(llm.base_url)),
-        agent_model=llm.agent_model, extraction_model=llm.extraction_model,
-        merge_model=llm.merge_model, small_model=llm.small_model, small_model_url=llm.small_model_url,
-        spending_budget=llm.spending_budget,
-        base_url=llm.base_url, request_timeout_seconds=llm.request_timeout_seconds,
-        thinking=llm.thinking, planning_thinking_tokens=llm.planning_thinking_tokens,
-        step_thinking_tokens=llm.step_thinking_tokens,
-        # Live replays and grading count against the same spending cap.
-        postgres_client=postgres,
-    )
+    # Live replays and grading count against the same spending cap.
+    return LLMService.from_settings(config.llm, postgres_client=postgres)
 
 
 def _evidence(recorded, limit: int = 40_000) -> str:

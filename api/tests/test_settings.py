@@ -119,19 +119,22 @@ def test_settings_http_round_trip_redacts_secrets_and_reports_restart(
                 assert (await client.get("/v1/settings")).json()["settings"]["llm"][
                     "small_model"
                 ] == "gemma4:e4b"
-                local = await client.patch(
-                    "/v1/settings/llm", json={"small_model_url": "http://localhost:11434/v1"}
-                )
-                assert local.status_code == 200
-                assert (await client.get("/v1/settings")).json()["settings"]["llm"][
-                    "small_model_url"
-                ] == "http://localhost:11434/v1"
-                # Without a small model, small_model_url names no model to run there.
-                orphaned = await client.patch("/v1/settings/llm", json={"small_model": ""})
-                assert orphaned.status_code == 422
-                await client.patch("/v1/settings/llm", json={"small_model": "", "small_model_url": ""})
+                second = await client.patch("/v1/settings/llm", json={
+                    "second_server_url": "http://gpu-box:11434/v1", "small_server": "second",
+                })
+                assert second.status_code == 200
+                view = (await client.get("/v1/settings")).json()["settings"]["llm"]
+                assert view["second_server_url"] == "http://gpu-box:11434/v1"
+                assert view["small_server"] == "second" and view["agent_server"] == "base"
+                assert view["second_server_api_key_configured"] is False
+                # Empty, the small model is the extraction model, which runs at base_url.
+                both = await client.patch("/v1/settings/llm", json={"small_model": ""})
+                assert both.status_code == 422
+                await client.patch("/v1/settings/llm", json={
+                    "small_model": "", "small_server": "base", "second_server_url": "",
+                })
                 assert manager.config.llm.small_model is None
-                assert manager.config.llm.small_model_url is None
+                assert manager.config.llm.second_server_url is None
                 jev = await client.patch(
                     "/v1/settings/jev", json={"shutdown_timeout_seconds": 8}
                 )

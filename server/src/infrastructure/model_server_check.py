@@ -15,18 +15,17 @@ from urllib.parse import urlsplit
 import httpx
 
 from common.api_keys import (
-    SMALL_MODEL_API_KEY_ENV,
+    SECOND_SERVER_API_KEY_ENV,
     is_openrouter_url,
     llm_api_key,
     llm_api_key_variable,
-    small_model_api_key,
+    second_server_api_key,
 )
 from common.schema.settings import LLMSettings
 from infrastructure.llm_client import base_url_override, effective_base_url
 
-# small_model is checked only when set (empty, it is the extraction model),
-# and on small_model_url's server when that is set.
-ROLES = ("agent_model", "extraction_model", "merge_model", "small_model")
+# small_model is checked only when set; empty, it is the extraction model.
+ROLES = ("agent", "extraction", "merge", "small")
 # Knoggin's prompts often need more than this; Ollama's default is about 2K.
 SMALL_CONTEXT_TOKENS = 16_384
 # Names that only resolve on the user's own network: a Compose service name
@@ -105,32 +104,35 @@ async def check_model_server(
     timeout: float = 10.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict:
-    """Check base_url's server for its models, and small_model_url's, when set,
-    for the small model. That server is reported under small_model_server,
-    None when the small model shares base_url; warnings collects both."""
+    """Check each server for the models of the roles that run on it. The
+    second server is reported under second_server, None when it is not set;
+    warnings collects both."""
+
+    def roles_on(server: str) -> list[tuple[str, str]]:
+        return [
+            (f"{role}_model", getattr(settings, f"{role}_model")) for role in ROLES
+            if getattr(settings, f"{role}_model")
+            and getattr(settings, f"{role}_server") == server
+        ]
 
     base_url = effective_base_url(settings.base_url)
-    roles = [
-        (role, getattr(settings, role)) for role in ROLES
-        if getattr(settings, role) and not (role == "small_model" and settings.small_model_url)
-    ]
     result = await _check_server(
-        base_url, roles,
+        base_url, roles_on("base"),
         variable=llm_api_key_variable(base_url), key=llm_api_key(base_url),
         from_environment=base_url_override() is not None,
         timeout=timeout, transport=transport,
     )
-    result["small_model_server"] = None
-    if settings.small_model_url and settings.small_model:
-        small = await _check_server(
-            settings.small_model_url, [("small_model", settings.small_model)],
-            variable=SMALL_MODEL_API_KEY_ENV, key=small_model_api_key(),
+    result["second_server"] = None
+    if settings.second_server_url:
+        second = await _check_server(
+            settings.second_server_url, roles_on("second"),
+            variable=SECOND_SERVER_API_KEY_ENV, key=second_server_api_key(),
             from_environment=False, timeout=timeout, transport=transport,
         )
-        result["small_model_server"] = small
-        result["warnings"] += small["warnings"]
-        if not small["ok"]:
-            problem = f"Small model server ({settings.small_model_url}): {small['message']}"
+        result["second_server"] = second
+        result["warnings"] += second["warnings"]
+        if not second["ok"]:
+            problem = f"Second server ({settings.second_server_url}): {second['message']}"
             result["message"] = (
                 f"{result['message']}; {problem}" if not result["ok"] else problem
             )

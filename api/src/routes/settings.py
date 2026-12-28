@@ -68,7 +68,8 @@ async def retry_applies(request):
 # Fields a check may try before they are saved. Keys never come in a request.
 _CHECK_FIELDS = frozenset({
     "base_url", "agent_model", "extraction_model", "merge_model", "small_model",
-    "small_model_url",
+    "second_server_url", "agent_server", "extraction_server", "merge_server",
+    "small_server",
 })
 
 

@@ -53,7 +53,6 @@ from run_full_document_ingestion import (  # noqa: E402
     _drop_database,
 )
 
-from common.api_keys import llm_api_key  # noqa: E402
 from common.schema.semantic_window import (  # noqa: E402
     SemanticWindowMessage,
     SemanticWindowOrigin,
@@ -76,7 +75,7 @@ from core.agent.working_memory import select_working_memory  # noqa: E402
 from core.knowledge.db.writers.semantic_window_writer import (  # noqa: E402
     SemanticWindowWriter,
 )
-from infrastructure.llm_client import LLMService, effective_base_url  # noqa: E402
+from infrastructure.llm_client import LLMService  # noqa: E402
 from infrastructure.postgres_client import PostgresClient  # noqa: E402
 
 USER = "ada"
@@ -609,17 +608,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     service = None
     try:
         await client.connect()
-        service = LLMService(
-            api_key=llm_api_key(effective_base_url(llm_config.base_url)),
-            agent_model=llm_config.agent_model,
-            extraction_model=llm_config.extraction_model,
-            merge_model=llm_config.merge_model,
-            small_model=llm_config.small_model, small_model_url=llm_config.small_model_url,
-            spending_budget=llm_config.spending_budget,
-            base_url=llm_config.base_url,
-            request_timeout_seconds=llm_config.request_timeout_seconds,
-            postgres_client=client,
-        )
+        service = LLMService.from_settings(llm_config, postgres_client=client)
         llm = RecordingLLM(service)
         consolidator = BrainConsolidator(llm, postgres=client, model=model)
         await _seed(client)

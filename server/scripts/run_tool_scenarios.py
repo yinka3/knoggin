@@ -42,14 +42,13 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY_ROOT = SERVER_ROOT.parent
 sys.path.insert(0, str(SERVER_ROOT / "src"))
 
-from common.api_keys import llm_api_key  # noqa: E402
 from common.schema.agent.identity import AgentConfig  # noqa: E402
 from common.schema.settings import RootConfig  # noqa: E402
 from common.utils.agent_identity import EDITABLE_BRAIN_SECTIONS  # noqa: E402
 from core.agent.executor import AgentExecutor  # noqa: E402
 from core.agent.run import AgentIdentity, AgentRun, AgentRunLimits  # noqa: E402
 from core.agent.tools.registry import Tools  # noqa: E402
-from infrastructure.llm_client import LLMService, effective_base_url  # noqa: E402
+from infrastructure.llm_client import LLMService  # noqa: E402
 
 # --- the scenarios -----------------------------------------------------------
 #
@@ -585,15 +584,7 @@ async def _main(args) -> int:
         yaml.safe_load(args.config.read_text()) or {} if args.config.exists() else {}
     )
     llm = config.llm
-    service = LLMService(
-        api_key=llm_api_key(effective_base_url(llm.base_url)),
-        agent_model=llm.agent_model, extraction_model=llm.extraction_model,
-        merge_model=llm.merge_model, small_model=llm.small_model, small_model_url=llm.small_model_url,
-        spending_budget=llm.spending_budget,
-        base_url=llm.base_url, request_timeout_seconds=llm.request_timeout_seconds,
-        thinking=llm.thinking, planning_thinking_tokens=llm.planning_thinking_tokens,
-        step_thinking_tokens=llm.step_thinking_tokens,
-    )
+    service = LLMService.from_settings(llm)
     await service.load_tokenizer()
     models = list(dict.fromkeys(
         (args.model or []) + (list(TEST_MODELS) if args.test_models else [])

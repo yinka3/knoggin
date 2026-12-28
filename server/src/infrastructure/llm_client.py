@@ -30,7 +30,7 @@ from openai import (
     RateLimitError,
 )
 
-from common.api_keys import is_openrouter_url, llm_api_key, small_model_api_key
+from common.api_keys import is_openrouter_url, llm_api_key, second_server_api_key
 from common.exceptions import (
     ConfigurationError,
     LLMBudgetExceededError,
@@ -217,6 +217,26 @@ def prompt_cache_tokens(usage: Any) -> tuple[int, int]:
 _MODEL_LIST_RETRY_SECONDS = 60.0
 
 
+
+def service_arguments(settings: LLMSettings) -> dict[str, Any]:
+    """LLMService's arguments for these settings, its key and servers included."""
+
+    return {
+        "api_key": llm_api_key(effective_base_url(settings.base_url)),
+        "base_url": settings.base_url,
+        "agent_model": settings.agent_model,
+        "extraction_model": settings.extraction_model,
+        "merge_model": settings.merge_model,
+        "small_model": settings.small_model,
+        "spending_budget": settings.spending_budget,
+        "request_timeout_seconds": settings.request_timeout_seconds,
+        "thinking": settings.thinking,
+        "planning_thinking_tokens": settings.planning_thinking_tokens,
+        "step_thinking_tokens": settings.step_thinking_tokens,
+        "second_server_url": settings.second_server_url,
+        "second_server_models": settings.second_server_models(),
+    }
+
 class LLMService:
     @property
     def spending_ledger(self) -> ExternalModelSpendingLedger:
@@ -237,16 +257,26 @@ class LLMService:
         extraction_model: str = "anthropic/claude-haiku-5.5",
         merge_model: str = "anthropic/claude-haiku-5.5",
         small_model: str | None = None,
-        small_model_url: str | None = None,
         spending_budget: LLMSpendingBudgetSettings | None = None,
         postgres_client=None,
         request_timeout_seconds: float = 300.0,
         thinking: str = "planning_only",
         planning_thinking_tokens: int = 4_096,
         step_thinking_tokens: int = 1_024,
+        second_server_url: str | None = None,
+        second_server_models: frozenset[str] = frozenset(),
+        _second_server: bool = False,
     ):
+        # The service for second_server_url is an LLMService of its own, made
+        # by this one; its address and key never come from the environment's
+        # base_url settings.
+        self._is_second_server = _second_server
+        # Calls whose model is one of second_server_models go to this service.
+        self._second: LLMService | None = None
+        self._second_models: frozenset[str] = frozenset()
+        self._second_retirements: set[asyncio.Task] = set()
         self._api_key = (api_key or "").strip()
-        self._base_url = effective_base_url(base_url)
+        self._base_url = self._server_url(base_url)
         self._is_openrouter = is_openrouter_url(self._base_url)
         self._request_timeout_seconds = request_timeout_seconds
         self._thinking = thinking
@@ -259,6 +289,8 @@ class LLMService:
         self._extraction_model = extraction_model
         self._merge_model = merge_model
         self._small_model = small_model
+        self._spending_budget = spending_budget
+        self._postgres_client = postgres_client
         self._spending_ledger = ExternalModelSpendingLedger(
             spending_budget, postgres_client=postgres_client
         )
@@ -268,12 +300,6 @@ class LLMService:
             self._openrouter_balance.configure(self._base_url, self._api_key)
         self._client = None
         self._raw_client = None
-        # small_model's own server, when llm.small_model_url names one.
-        self._small_url: str | None = None
-        self._small_key = ""
-        self._small_timeout = request_timeout_seconds
-        self._small_raw: AsyncOpenAI | None = None
-        self._small_client: AsyncInstructor | None = None
         self._tokenizer = None
         self._retired_clients: set[AsyncOpenAI] = set()
         self._retirement_tasks: dict[AsyncOpenAI, asyncio.Task] = {}
@@ -313,25 +339,80 @@ class LLMService:
             )
         else:
             logger.warning("LLMService initialized without API key")
-        self._connect_small_model(small_model_url, request_timeout_seconds)
 
-    def _connect_small_model(self, small_model_url: str | None, timeout_seconds: float) -> None:
-        """Point small-model calls at small_model_url's server, or back at base_url."""
+        self._set_second_server(second_server_url, second_server_models)
 
-        url = small_model_url or None
-        key = small_model_api_key() if url else ""
-        if (url, key, timeout_seconds) == (self._small_url, self._small_key, self._small_timeout):
-            return
-        previous = self._small_raw
-        self._small_raw, self._small_client = (
-            self._build_clients(key, url, timeout_seconds) if url else (None, None)
+    @classmethod
+    def from_settings(
+        cls,
+        settings: LLMSettings,
+        *,
+        postgres_client=None,
+        trace_logger: Optional[Any] = None,
+    ) -> "LLMService":
+        return cls(
+            **service_arguments(settings),
+            trace_logger=trace_logger,
+            postgres_client=postgres_client,
         )
-        self._small_url, self._small_key, self._small_timeout = url, key, timeout_seconds
+
+    def _server_url(self, configured: str | None) -> str:
+        if self._is_second_server:
+            return configured or ""
+        return effective_base_url(configured)
+
+    def _server_key(self, base_url: str) -> str:
+        return second_server_api_key() if self._is_second_server else llm_api_key(base_url)
+
+    def _set_second_server(self, url: str | None, models: frozenset[str]) -> None:
+        """Start, keep or stop the service for second_server_url."""
+
+        self._second_models = frozenset(models) if url else frozenset()
+        current = self._second
+        if current is not None and current._base_url == url:
+            return
+        self._second = None
         if url:
-            logger.info(f"LLMService: small model {self.small_model} runs at {url}")
-        elif previous is not None:
-            logger.info("LLMService: small model runs at base_url again")
-        self._retire_client(previous)
+            self._second = LLMService(
+                api_key=second_server_api_key(),
+                base_url=url,
+                trace_logger=self._trace,
+                agent_model=self._agent_model,
+                extraction_model=self._extraction_model,
+                merge_model=self._merge_model,
+                small_model=self._small_model,
+                # Its own ledger over the same database, so both count against
+                # one limit, while its model list prices only its own models.
+                spending_budget=self._spending_budget,
+                postgres_client=self._postgres_client,
+                request_timeout_seconds=self._request_timeout_seconds,
+                thinking=self._thinking,
+                planning_thinking_tokens=self._thinking_tokens["high"],
+                step_thinking_tokens=self._thinking_tokens["medium"],
+                _second_server=True,
+            )
+            logger.info(
+                f"LLMService: second server {url} runs "
+                f"{', '.join(sorted(self._second_models)) or 'no models yet'}"
+            )
+        if current is not None:
+            self._retire_second(current)
+
+    def _retire_second(self, service: "LLMService") -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # no loop to close it on; its clients close with the process
+        task = loop.create_task(service.close(), name="llm-second-server-retirement")
+        self._second_retirements.add(task)
+        task.add_done_callback(self._second_retirements.discard)
+
+    def _route(self, model: str) -> "LLMService | None":
+        """The second server's service, when this model runs there."""
+
+        if self._second is not None and model in self._second_models:
+            return self._second
+        return None
 
     @staticmethod
     def _build_clients(
@@ -395,7 +476,10 @@ class LLMService:
                     counts["cached_prompt_tokens"] / counts["prompt_tokens"], 4
                 ) if counts["prompt_tokens"] else 0.0,
             }
-            for model, counts in sorted(self._prompt_cache.items())
+            for model, counts in sorted({
+                **self._prompt_cache,
+                **(self._second._prompt_cache if self._second is not None else {}),
+            }.items())
         }
         return snapshot
 
@@ -403,13 +487,9 @@ class LLMService:
     def is_configured(self) -> bool:
         return bool(not self._closed and self._client and self._raw_client)
 
-    def _get_clients(self, small_server: bool = False) -> tuple[AsyncOpenAI, AsyncInstructor]:
+    def _get_clients(self) -> tuple[AsyncOpenAI, AsyncInstructor]:
         if self._closed:
             raise ConfigurationError("LLM service has been closed")
-        if small_server:
-            if self._small_raw is None or self._small_client is None:
-                raise ConfigurationError("llm.small_model_url is not set")
-            return self._small_raw, self._small_client
         if not self.is_configured:
             raise ConfigurationError(
                 "LLM API key not configured. "
@@ -454,8 +534,8 @@ class LLMService:
             self._retired_clients.discard(client)
 
     @asynccontextmanager
-    async def _client_snapshot(self, small_server: bool = False):
-        raw_client, instructor_client = self._get_clients(small_server)
+    async def _client_snapshot(self):
+        raw_client, instructor_client = self._get_clients()
         self._client_usage[raw_client] = self._client_usage.get(raw_client, 0) + 1
         request_task = asyncio.current_task()
         if request_task is not None:
@@ -477,8 +557,8 @@ class LLMService:
         if self._closed:
             raise RuntimeError("Cannot update a closed LLM service")
 
-        base_url = effective_base_url(settings.base_url)
-        api_key = llm_api_key(base_url)
+        base_url = self._server_url(settings.base_url)
+        api_key = self._server_key(base_url)
         connection_changed = (
             api_key != self._api_key
             or base_url != self._base_url
@@ -551,9 +631,18 @@ class LLMService:
                 f"{settings.small_model or settings.extraction_model}"
             )
             self._small_model = settings.small_model
-        self._connect_small_model(settings.small_model_url, settings.request_timeout_seconds)
 
+        self._spending_budget = settings.spending_budget
         self._schedule_budget_settings_update(settings.spending_budget)
+
+        if self._is_second_server:
+            return
+        url = settings.second_server_url
+        self._set_second_server(url, settings.second_server_models())
+        if self._second is not None:
+            self._second.update_settings(
+                settings.model_copy(update={"base_url": url, "second_server_url": None})
+            )
 
     def _schedule_budget_settings_update(
         self,
@@ -580,9 +669,7 @@ class LLMService:
                 "Could not apply the new LLM spending budget"
             )
 
-    def _system_message(
-        self, system: SystemPrompt, *, small_server: bool = False
-    ) -> Dict[str, Any]:
+    def _system_message(self, system: SystemPrompt) -> Dict[str, Any]:
         """Mark reusable system text for provider prompt caching.
 
         OpenRouter forwards explicit cache markers to providers that need them
@@ -593,7 +680,7 @@ class LLMService:
         """
 
         parts = [system] if isinstance(system, str) else [part for part in system if part]
-        if not self._is_openrouter or small_server:
+        if not self._is_openrouter:
             return {"role": "system", "content": "".join(parts)}
         return {
             "role": "system",
@@ -607,7 +694,9 @@ class LLMService:
     def thinking_warning(self) -> str | None:
         """Explain the cost of letting a local server think on every step."""
 
-        return local_thinking_warning(self._base_url, self._thinking)
+        return local_thinking_warning(self._base_url, self._thinking) or (
+            self._second.thinking_warning if self._second is not None else None
+        )
 
     def _request_options(
         self,
@@ -616,17 +705,15 @@ class LLMService:
         temperature: float,
         reasoning: Optional[str],
         max_completion_tokens: int | None = None,
-        small_server: bool = False,
     ) -> Dict[str, Any]:
         """Sampling and provider fields this model accepts.
 
         OpenRouter is asked to require every sent parameter, so one the model
         rejects (newer Anthropic models take no temperature) leaves no
-        provider at all. A model the list does not describe gets them all, as
-        does one on small_model_url's server, which that list does not cover.
+        provider at all. A model the list does not describe gets them all.
         """
 
-        supported = None if small_server else (self._listed_parameters or {}).get(model)
+        supported = (self._listed_parameters or {}).get(model)
         options: Dict[str, Any] = {}
         if supported is None or "temperature" in supported:
             options["temperature"] = temperature
@@ -636,8 +723,7 @@ class LLMService:
         if not takes_reasoning:
             reasoning = None
         if extra_body := self._provider_extra_body(
-            reasoning, max_completion_tokens,
-            model=model if takes_reasoning else None, small_server=small_server,
+            reasoning, max_completion_tokens, model=model if takes_reasoning else None
         ):
             options["extra_body"] = extra_body
         return options
@@ -648,11 +734,10 @@ class LLMService:
         max_completion_tokens: int | None = None,
         *,
         model: str | None = None,
-        small_server: bool = False,
     ) -> Dict[str, Any] | None:
         """Provider-specific request fields, including thinking control."""
 
-        if self._is_openrouter and not small_server:
+        if self._is_openrouter:
             return self._openrouter_extra_body(
                 reasoning, max_completion_tokens, model=model
             )
@@ -702,6 +787,8 @@ class LLMService:
         does not say. Ollama reports the size it actually serves only while
         the model is loaded, so that answer is read fresh each time."""
 
+        if (second := self._route(model)) is not None:
+            return await second.context_window(model)
         client = self._raw_client
         if client is None:
             return None
@@ -795,10 +882,8 @@ class LLMService:
         system: str,
         user: str,
         additional_prompt_tokens: int = 0,
-        small_server: bool = False,
     ) -> _BudgetReservation:
-        openrouter = self._is_openrouter and not small_server
-        if openrouter:
+        if self._is_openrouter:
             await self._load_model_list()
         reservation = await self._spending_ledger.reserve(
             model=model,
@@ -807,7 +892,7 @@ class LLMService:
                 + max(additional_prompt_tokens, 0)
             ),
         )
-        if openrouter:
+        if self._is_openrouter:
             try:
                 await self._openrouter_balance.admit(
                     reservation.token, reservation.reserved_cost_usd
@@ -843,15 +928,12 @@ class LLMService:
         ),
     }
 
-    def _credit_refusal(
-        self, exc: BaseException, *, small_server: bool = False
-    ) -> LLMBudgetExceededError | None:
+    def _credit_refusal(self, exc: BaseException) -> LLMBudgetExceededError | None:
         """OpenRouter answers 402 when credits or a spending limit ran out;
         no retry can succeed, so it ends the call as a spent budget."""
 
         if not (
             self._is_openrouter
-            and not small_server
             and isinstance(exc, APIStatusError)
             and exc.status_code == 402
         ):
@@ -1020,6 +1102,11 @@ class LLMService:
     ) -> str:
         """Generate an unstructured text completion."""
         model = model or self._extraction_model
+        if (second := self._route(model)) is not None:
+            return await second.generate_text(
+                system=system, user=user, model=model, temperature=temperature,
+                reasoning=reasoning, aac_budget=aac_budget,
+            )
         system_message = self._system_message(system)
         system = system_text(system)
 
@@ -1138,6 +1225,23 @@ class LLMService:
 
         raise AssertionError("unreachable")
 
+    async def generate_small(
+        self,
+        *,
+        response_model: type[ResponseT],
+        system: SystemPrompt,
+        user: str,
+        temperature: float = 0.0,
+        aac_budget: Any = None,
+    ) -> ResponseT:
+        """A structured call to the small model, with thinking off, on the
+        server its role runs on."""
+        return await self.generate_structured(
+            response_model=response_model, system=system, user=user,
+            model=self.small_model, temperature=temperature, reasoning="off",
+            aac_budget=aac_budget,
+        )
+
     async def generate_structured(
         self,
         *,
@@ -1150,45 +1254,15 @@ class LLMService:
         aac_budget: Any = None,
     ) -> ResponseT:
         """Generate and validate a structured completion with Instructor."""
-        return await self._structured(
-            response_model=response_model, system=system, user=user,
-            model=model or self._extraction_model, temperature=temperature,
-            reasoning=reasoning, aac_budget=aac_budget, small_server=False,
-        )
-
-    async def generate_small(
-        self,
-        *,
-        response_model: type[ResponseT],
-        system: SystemPrompt,
-        user: str,
-        temperature: float = 0.0,
-        aac_budget: Any = None,
-    ) -> ResponseT:
-        """A structured call to the small model with thinking off, sent to
-        small_model_url when one is set."""
-        return await self._structured(
-            response_model=response_model, system=system, user=user,
-            model=self.small_model, temperature=temperature, reasoning="off",
-            aac_budget=aac_budget, small_server=self._small_raw is not None,
-        )
-
-    async def _structured(
-        self,
-        *,
-        response_model: type[ResponseT],
-        system: SystemPrompt,
-        user: str,
-        model: str,
-        temperature: float,
-        reasoning: Optional[str],
-        aac_budget: Any,
-        small_server: bool,
-    ) -> ResponseT:
-        """One structured completion. small_server sends it to small_model_url's server."""
-        system_message = self._system_message(system, small_server=small_server)
+        model = model or self._extraction_model
+        if (second := self._route(model)) is not None:
+            return await second.generate_structured(
+                response_model=response_model, system=system, user=user, model=model,
+                temperature=temperature, reasoning=reasoning, aac_budget=aac_budget,
+            )
+        system_message = self._system_message(system)
         system = system_text(system)
-        if self._is_openrouter and not small_server:
+        if self._is_openrouter:
             # The options below depend on what the listing says the model takes.
             await self._load_model_list()
         create_kwargs: Dict[str, Any] = {
@@ -1202,12 +1276,11 @@ class LLMService:
             # receives its own budget reservation and usage record.
             "max_retries": 0,
             **self._request_options(
-                model, temperature=temperature, reasoning=reasoning,
-                small_server=small_server,
+                model, temperature=temperature, reasoning=reasoning
             ),
         }
 
-        async with self._client_snapshot(small_server=small_server) as (_, instructor_client):
+        async with self._client_snapshot() as (_, instructor_client):
             response = None
             validation_failures = 0
             transport_failures = 0
@@ -1217,7 +1290,6 @@ class LLMService:
                     model=model,
                     system=system,
                     user=user,
-                    small_server=small_server,
                 )
                 recorded = False
                 completion = None
@@ -1268,8 +1340,7 @@ class LLMService:
                         )
                         recorded = True
                     if provider_exc is not None:
-                        refusal = self._credit_refusal(provider_exc, small_server=small_server)
-                        if refusal is not None:
+                        if (refusal := self._credit_refusal(provider_exc)) is not None:
                             raise refusal from exc
                         if (
                             self._is_transient_provider_error(provider_exc)
@@ -1336,8 +1407,7 @@ class LLMService:
                             aac_budget=aac_budget,
                         )
                         recorded = True
-                    refusal = self._credit_refusal(exc, small_server=small_server)
-                    if refusal is not None:
+                    if (refusal := self._credit_refusal(exc)) is not None:
                         raise refusal from exc
                     if (
                         self._is_transient_provider_error(exc)
@@ -1497,6 +1567,15 @@ class LLMService:
     ) -> AsyncIterator[InternalAgentStreamEvent]:
         """Streaming completion with tools. Defaults to agent model."""
         model = model or self._agent_model
+        if (second := self._route(model)) is not None:
+            async with aclosing(second.stream_with_tools(
+                system=system, user=user, tools=tools, model=model,
+                temperature=temperature, reasoning=reasoning, aac_budget=aac_budget,
+                max_completion_tokens=max_completion_tokens,
+            )) as routed:
+                async for event in routed:
+                    yield event
+            return
         is_openrouter = self._is_openrouter
         async with self._client_snapshot() as (raw_client, _):
             # Closing this generator must close the inner one right away, so
@@ -1838,20 +1917,20 @@ class LLMService:
 
     async def close(self):
         async with self._close_lock:
+            second, self._second = self._second, None
             await self._close_owned_clients()
+            if second is not None:
+                await second.close()
+            if self._second_retirements:
+                await asyncio.gather(*tuple(self._second_retirements), return_exceptions=True)
 
     async def _close_owned_clients(self):
         self._closed = True
         active_client = self._raw_client
         if active_client is not None:
             self._retired_clients.add(active_client)
-        small_client = self._small_raw
-        if small_client is not None:
-            self._retired_clients.add(small_client)
         self._raw_client = None
         self._client = None
-        self._small_raw = None
-        self._small_client = None
         self._api_key = ""
 
         current_task = asyncio.current_task()
@@ -1877,7 +1956,8 @@ class LLMService:
             )
 
         clients = set(self._retired_clients)
-        clients.update(client for client in (active_client, small_client) if client is not None)
+        if active_client is not None:
+            clients.add(active_client)
         failures = []
         for client in clients:
             try:

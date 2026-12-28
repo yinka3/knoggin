@@ -1445,10 +1445,14 @@ def test_the_small_model_is_the_extraction_model_until_one_is_chosen(monkeypatch
     assert chosen.small_model == "small-v1"
 
 
-def _two_servers(monkeypatch):
+
+GPU = "http://gpu-box:11434/v1"
+
+
+def _clients(monkeypatch):
     """AsyncOpenAI and Instructor patched to hand out one client per build."""
 
-    for name in ("LLM_SERVER_API_KEY", "SMALL_MODEL_API_KEY"):
+    for name in ("LLM_SERVER_API_KEY", "SECOND_SERVER_API_KEY", "KNOGGIN_LLM_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("common.credential_store._path", lambda: None)
     raws, instructors = [], []
@@ -1464,124 +1468,148 @@ def _two_servers(monkeypatch):
         wrapper = MagicMock()
         wrapper.raw = client
         wrapper.chat.completions.create_with_completion = AsyncMock(
-            return_value=(DummyModel(name="small"), MagicMock())
+            return_value=(DummyModel(name="done"), MagicMock())
         )
         instructors.append(wrapper)
         return wrapper
 
-    return raws, instructors, raw, instructed
+    patches = (
+        patch("infrastructure.llm_client.instructor.from_openai", side_effect=instructed),
+        patch("infrastructure.llm_client.AsyncOpenAI", side_effect=raw),
+    )
+    return raws, instructors, patches
 
 
 @pytest.mark.unit
 @pytest.mark.no_network
-async def test_a_small_model_at_small_model_url_gets_its_own_server(monkeypatch):
-    raws, instructors, raw, instructed = _two_servers(monkeypatch)
+async def test_a_role_on_the_second_server_is_sent_there(monkeypatch):
+    raws, instructors, (patch_instructor, patch_openai) = _clients(monkeypatch)
+    # Neither base_url's key nor its environment override reaches the second
+    # server.
     monkeypatch.setenv("LLM_SERVER_API_KEY", "base-server-key")
-    with (
-        patch("infrastructure.llm_client.instructor.from_openai", side_effect=instructed),
-        patch("infrastructure.llm_client.AsyncOpenAI", side_effect=raw),
-    ):
+    monkeypatch.setenv("KNOGGIN_LLM_BASE_URL", "http://base.test/v1")
+    with patch_instructor, patch_openai:
         service = LLMService(
-            api_key="key", extraction_model="extract-v1", small_model="gemma4:e4b",
-            small_model_url="http://localhost:11434/v1", thinking="provider_default",
+            api_key="base-server-key", agent_model="agent-v1", extraction_model="qwen3:8b",
+            small_model="gemma4:e4b", second_server_url=GPU,
+            second_server_models=frozenset({"qwen3:8b", "gemma4:e4b"}),
         )
-        main, small = instructors
-        assert small.raw.built_with["base_url"] == "http://localhost:11434/v1"
-        # Without SMALL_MODEL_API_KEY it gets no key: never the OpenRouter key
-        # or LLM_SERVER_API_KEY, which belong to other servers.
-        assert small.raw.built_with["api_key"] == "no-key-required"
+        main, second = instructors
+        assert main.raw.built_with["base_url"] == "http://base.test/v1"
+        assert second.raw.built_with["base_url"] == GPU
+        assert second.raw.built_with["api_key"] == "no-key-required"
 
-        result = await service.generate_small(
-            response_model=DummyModel, system="Name the labels.", user="QUESTION: ..."
+        # Memory building's default model runs there, and so does the small model.
+        await service.generate_structured(response_model=DummyModel, system="Extract.", user="u")
+        await service.generate_small(response_model=DummyModel, system="Cite.", user="u")
+        await service.generate_structured(
+            response_model=DummyModel, system="s", user="u", model="agent-v1"
         )
 
-    assert result.name == "small"
-    main.chat.completions.create_with_completion.assert_not_awaited()
-    kwargs = small.chat.completions.create_with_completion.call_args.kwargs
-    assert kwargs["model"] == "gemma4:e4b"
-    assert kwargs["temperature"] == 0.0
-    # The local server's way to turn thinking off, and no OpenRouter fields or
-    # cache markers, though base_url is OpenRouter.
-    assert kwargs["extra_body"] == {"reasoning_effort": "none"}
-    assert kwargs["messages"][0] == {"role": "system", "content": "Name the labels."}
+    extraction, small = second.chat.completions.create_with_completion.call_args_list
+    assert extraction.kwargs["model"] == "qwen3:8b"
+    assert extraction.kwargs["messages"][0] == {"role": "system", "content": "Extract."}
+    assert extraction.kwargs["extra_body"] == {"reasoning_effort": "none"}
+    assert small.kwargs["model"] == "gemma4:e4b"
+    assert small.kwargs["temperature"] == 0.0
+    assert main.chat.completions.create_with_completion.call_args.kwargs["model"] == "agent-v1"
 
 
 @pytest.mark.unit
 @pytest.mark.no_network
-async def test_without_small_model_url_small_calls_use_base_url_and_its_listing(monkeypatch):
-    raws, instructors, raw, instructed = _two_servers(monkeypatch)
-    with (
-        patch("infrastructure.llm_client.instructor.from_openai", side_effect=instructed),
-        patch("infrastructure.llm_client.AsyncOpenAI", side_effect=raw),
-    ):
+async def test_streams_text_and_context_sizes_follow_the_model_to_its_server(monkeypatch):
+    _, _, (patch_instructor, patch_openai) = _clients(monkeypatch)
+    with patch_instructor, patch_openai:
         service = LLMService(
-            api_key="key", base_url="http://localhost:11434/v1", extraction_model="qwen3:8b"
+            api_key="key", agent_model="qwen3:32b", second_server_url=GPU,
+            second_server_models=frozenset({"qwen3:32b"}),
         )
-        await service.generate_small(response_model=DummyModel, system="s", user="u")
+    second = service._second
+    seen = []
 
-    assert len(instructors) == 1
-    kwargs = instructors[0].chat.completions.create_with_completion.call_args.kwargs
-    assert kwargs["model"] == "qwen3:8b"
-    assert kwargs["extra_body"] == {"reasoning_effort": "none"}
+    async def stream(**kwargs):
+        seen.append(kwargs)
+        yield {"event": "token", "data": {"content": "hi"}}
+
+    second.stream_with_tools = stream
+    second.generate_text = AsyncMock(return_value="text")
+    second.context_window = AsyncMock(return_value=32_768)
+
+    events = [event async for event in service.stream_with_tools(system="s", user="u", tools=[])]
+    assert events == [{"event": "token", "data": {"content": "hi"}}]
+    assert seen[0]["model"] == "qwen3:32b" and seen[0]["reasoning"] == "low"
+    assert await service.generate_text(system="s", user="u", model="qwen3:32b") == "text"
+    assert await service.context_window("qwen3:32b") == 32_768
+    # A model no role on the second server names stays at base_url.
+    assert service._route("anthropic/claude-haiku-5.5") is None
 
 
 @pytest.mark.unit
 @pytest.mark.no_network
-async def test_changing_small_model_url_replaces_its_client_and_close_closes_it(monkeypatch):
-    raws, instructors, raw, instructed = _two_servers(monkeypatch)
-    with (
-        patch("infrastructure.llm_client.instructor.from_openai", side_effect=instructed),
-        patch("infrastructure.llm_client.AsyncOpenAI", side_effect=raw),
-    ):
-        # No key, as LLM_SERVER_API_KEY is unset, so an unchanged update
-        # rebuilds nothing.
-        service = LLMService(
-            api_key="", base_url="http://gpu.test/v1", small_model="gemma4:e4b",
-            small_model_url="http://localhost:11434/v1",
-        )
-        first_small = raws[1]
-        same = LLMSettings(
-            base_url="http://gpu.test/v1", small_model="gemma4:e4b",
-            small_model_url="http://localhost:11434/v1",
-        )
-        service.update_settings(same)
-        assert len(raws) == 2  # nothing changed, nothing rebuilt
+async def test_settings_changes_start_move_and_stop_the_second_server(monkeypatch):
+    raws, instructors, (patch_instructor, patch_openai) = _clients(monkeypatch)
+    base = {"base_url": "http://base.test/v1", "extraction_model": "qwen3:8b"}
+    with patch_instructor, patch_openai:
+        # No key for base_url, so an unchanged update rebuilds nothing there.
+        service = LLMService(api_key="", base_url="http://base.test/v1", extraction_model="qwen3:8b")
+        assert service._route("qwen3:8b") is None
 
-        monkeypatch.setenv("SMALL_MODEL_API_KEY", "small-key")
-        service.update_settings(
-            same.model_copy(update={"small_model_url": "http://10.0.0.7:8000/v1"})
+        on_gpu = LLMSettings(
+            **base, second_server_url=GPU, extraction_server="second", small_server="second"
         )
-        second_small = raws[-1]
-        # Its own key, read again, goes to the new address.
-        assert second_small.built_with == {
-            "base_url": "http://10.0.0.7:8000/v1", "api_key": "small-key",
-            "timeout": 300.0, "max_retries": 0,
+        service.update_settings(on_gpu)
+        first = service._second
+        assert service._route("qwen3:8b") is first
+        service.update_settings(on_gpu)
+        assert service._second is first and len(raws) == 2
+
+        # A key set for the second server is read again and sent there.
+        monkeypatch.setenv("SECOND_SERVER_API_KEY", "second-key")
+        service.update_settings(on_gpu)
+        assert raws[-1].built_with == {
+            "base_url": GPU, "api_key": "second-key", "timeout": 300.0, "max_retries": 0,
         }
 
-        service.update_settings(LLMSettings(base_url="http://gpu.test/v1"))
-        assert service._small_raw is None
-        await service.generate_small(response_model=DummyModel, system="s", user="u")
-        assert service._client.chat.completions.create_with_completion.await_count == 1
-        assert second_small is not service._raw_client
+        # Moving the role back keeps the server but sends it nothing.
+        service.update_settings(on_gpu.model_copy(update={
+            "extraction_server": "base", "small_server": "base",
+        }))
+        assert service._second is first and service._route("qwen3:8b") is None
+
+        service.update_settings(on_gpu.model_copy(update={"second_server_url": "http://10.0.0.7/v1"}))
+        moved = service._second
+        assert moved is not first and moved._base_url == "http://10.0.0.7/v1"
+        await asyncio.gather(*service._second_retirements)
+        assert first._closed
+
+        service.update_settings(LLMSettings(**base))
+        assert service._second is None
+        await asyncio.gather(*service._second_retirements)
+        assert moved._closed
 
         await service.close()
-
-    first_small.close.assert_awaited()
-    second_small.close.assert_awaited()
+    assert all(client.close.await_count for client in raws)
 
 
 @pytest.mark.unit
 @pytest.mark.no_network
-def test_small_model_url_must_name_another_server_and_its_model():
-    assert LLMSettings(small_model_url="  ").small_model_url is None
-    assert LLMSettings(
-        small_model="gemma4:e4b", small_model_url="http://localhost:11434/v1/"
-    ).small_model_url == "http://localhost:11434/v1"
+def test_settings_put_each_model_on_one_server():
+    assert LLMSettings(second_server_url=" ").second_server_url is None
+    settings = LLMSettings(
+        second_server_url=f"{GPU}/", extraction_model="qwen3:8b",
+        extraction_server="second", small_server="second",
+    )
+    assert settings.second_server_url == GPU
+    assert settings.second_server_models() == {"qwen3:8b"}
 
-    with pytest.raises(ValueError, match="needs small_model"):
-        LLMSettings(small_model_url="http://localhost:11434/v1")
-    with pytest.raises(ValueError, match="other than OpenRouter"):
-        LLMSettings(small_model="x", small_model_url="https://openrouter.ai/api/v1")
+    with pytest.raises(ValueError, match="second_server_url is not set"):
+        LLMSettings(extraction_server="second")
+    with pytest.raises(ValueError, match="can't be OpenRouter"):
+        LLMSettings(second_server_url="https://openrouter.ai/api/v1")
     with pytest.raises(ValueError, match="http:// or https://"):
-        LLMSettings(small_model="x", small_model_url="localhost:11434")
-
+        LLMSettings(second_server_url="gpu-box:11434")
+    # Calls find their server by model name, so one name can't be on both.
+    with pytest.raises(ValueError, match="run on different servers"):
+        LLMSettings(second_server_url=GPU, merge_server="second")
+    with pytest.raises(ValueError, match="set small_model"):
+        LLMSettings(second_server_url=GPU, extraction_model="qwen3:8b", extraction_server="second")

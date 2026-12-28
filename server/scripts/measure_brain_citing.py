@@ -40,7 +40,6 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY_ROOT = SERVER_ROOT.parent
 sys.path.insert(0, str(SERVER_ROOT / "src"))
 
-from common.api_keys import llm_api_key  # noqa: E402
 from common.exceptions import LLMBudgetExceededError  # noqa: E402
 from common.schema.settings import RootConfig  # noqa: E402
 from core.agent.answer_citations import recover_citations  # noqa: E402
@@ -50,7 +49,7 @@ from core.agent.tools.registry import (  # noqa: E402
     get_tool_schemas,
 )
 from core.agent.working_memory import select_working_memory  # noqa: E402
-from infrastructure.llm_client import LLMService, effective_base_url  # noqa: E402
+from infrastructure.llm_client import LLMService  # noqa: E402
 
 PROJECT = "thesis"
 PROJECTS = {PROJECT: {"name": "Thesis", "description": ""}}
@@ -440,16 +439,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             {"case": case["name"], "working_memory": memory.text()}
             for case, memory, _ in prepared
         ]}
-    service = LLMService(
-        api_key=llm_api_key(effective_base_url(llm_config.base_url)),
-        agent_model=llm_config.agent_model,
-        extraction_model=llm_config.extraction_model,
-        merge_model=llm_config.merge_model,
-        small_model=llm_config.small_model, small_model_url=llm_config.small_model_url,
-        spending_budget=llm_config.spending_budget,
-        base_url=llm_config.base_url,
-        request_timeout_seconds=llm_config.request_timeout_seconds,
-    )
+    service = LLMService.from_settings(llm_config)
     judge_model = llm_config.merge_model
     gate = asyncio.Semaphore(args.concurrency)
 
