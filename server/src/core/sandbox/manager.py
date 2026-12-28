@@ -109,7 +109,9 @@ def _host_run_binds(project_root: Path, host_root: Path, project_id: str, path: 
 
     folder = project_root / path
     binds = []
-    for entry in sorted(folder.iterdir()) if folder.is_dir() else ():
+    # By plain name: Windows paths sort without case, which would order the
+    # mounts differently there.
+    for entry in sorted(folder.iterdir(), key=lambda item: item.name) if folder.is_dir() else ():
         if host_run_part(entry.name) is None or entry.is_symlink():
             continue
         relative = f"{path}/{entry.name}"
