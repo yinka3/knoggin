@@ -16,6 +16,8 @@ from common.utils.agent_identity import (
 from common.utils.time_utils import get_now, parse_iso_time
 from core.agent.brain_store import wipe_brain
 from core.agent.tools.registry import get_registered_tool_names
+from core.knowledge.db.readers.agent_reader import AgentReader
+from core.knowledge.db.writers.agent_writer import AgentWriter
 
 _UNSET = object()
 
@@ -70,6 +72,8 @@ class AgentManager:
         self.resources = resources
         self.user_name = user_name
         self.pg = resources.postgres
+        self.reader = AgentReader(self.pg)
+        self.writer = AgentWriter(self.pg)
         self._lifecycle_lock = asyncio.Lock()
 
     @staticmethod
@@ -93,90 +97,33 @@ class AgentManager:
 
     async def list_agents(self) -> List[AgentConfig]:
         """List all agents for the user."""
-        query = '''
-            SELECT agent_id, name, persona, brain, model, temperature,
-                   enabled_tools, is_default, aac_enabled, spawned_by,
-                   brain_revision, created_at, last_turn_at
-            FROM public.agents
-            WHERE user_name = %(user_name)s
-        '''
-        rows = await self.pg.fetch_all(query, {"user_name": self.user_name})
-
+        rows = await self.reader.list_agents(user_name=self.user_name)
         return [agent_from_row(row) for row in rows]
 
     async def get_agent(self, agent_id: str) -> Optional[AgentConfig]:
         """Get agent by ID."""
-        query = '''
-            SELECT agent_id, name, persona, brain, model, temperature,
-                   enabled_tools, is_default, aac_enabled, spawned_by,
-                   brain_revision, created_at, last_turn_at
-            FROM public.agents
-            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-        '''
-        rows = await self.pg.fetch_all(
-            query,
-            {"user_name": self.user_name, "agent_id": agent_id},
-        )
-        if not rows:
-            return None
-
-        return agent_from_row(rows[0])
+        row = await self.reader.get_agent(user_name=self.user_name, agent_id=agent_id)
+        return agent_from_row(row) if row else None
 
     async def get_agent_by_name(self, name: str) -> Optional[AgentConfig]:
         """Get agent by name (case-insensitive)."""
-        query = '''
-            SELECT agent_id, name, persona, brain, model, temperature,
-                   enabled_tools, is_default, aac_enabled, spawned_by,
-                   brain_revision, created_at, last_turn_at
-            FROM public.agents
-            WHERE user_name = %(user_name)s AND LOWER(name) = LOWER(%(name)s)
-            LIMIT 1
-        '''
-        rows = await self.pg.fetch_all(
-            query,
-            {"user_name": self.user_name, "name": name},
-        )
-        if not rows:
-            return None
-
-        return agent_from_row(rows[0])
+        row = await self.reader.get_agent_by_name(user_name=self.user_name, name=name)
+        return agent_from_row(row) if row else None
 
     async def ensure_default_agent(self) -> str:
         """Create or repair the durable default-agent invariant at startup."""
         async with self._lifecycle_lock:
-            query = (
-                "SELECT agent_id FROM public.agents "
-                "WHERE user_name = %(user_name)s AND is_default = true LIMIT 1"
-            )
-            rows = await self.pg.fetch_all(query, {"user_name": self.user_name})
-            if rows:
-                return rows[0]["agent_id"]
+            default_id = await self.reader.default_agent_id(user_name=self.user_name)
+            if default_id:
+                return default_id
 
-            existing = await self.pg.fetch_all(
-                """
-                SELECT agent_id
-                FROM public.agents
-                WHERE user_name = %(user_name)s
-                ORDER BY created_at ASC, agent_id ASC
-                LIMIT 1
-                """,
-                {"user_name": self.user_name},
-            )
-            if existing:
-                agent_id = existing[0]["agent_id"]
-                await self.pg.execute(
-                    """
-                    UPDATE public.agents
-                    SET is_default = true, updated_at = now()
-                    WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-                    """,
-                    {"user_name": self.user_name, "agent_id": agent_id},
-                )
-                return agent_id
+            oldest_id = await self.reader.oldest_agent_id(user_name=self.user_name)
+            if oldest_id:
+                await self.writer.mark_default(user_name=self.user_name, agent_id=oldest_id)
+                return oldest_id
 
             await self._seed_default_agents()
-            rows = await self.pg.fetch_all(query, {"user_name": self.user_name})
-            return rows[0]["agent_id"]
+            return await self.reader.default_agent_id(user_name=self.user_name)
 
     async def ensure_maintenance_agent(self) -> str:
         """Create the user's Maintenance agent if it is missing. It owns the
@@ -187,50 +134,24 @@ class AgentManager:
         seed = load_agent_config("MAINTENANCE_AGENT")
         agent_id = f"maintenance_{self.user_name}"
         brain = normalize_agent_brain(seed.brain or "", seed.persona_markdown)
-        await self.pg.execute(
-            """
-            WITH inserted AS (
-                INSERT INTO public.agents (
-                    agent_id, user_name, name, persona, brain, model, temperature,
-                    enabled_tools, is_default
-                ) VALUES (
-                    %(agent_id)s, %(user_name)s, %(name)s, %(persona)s, %(brain)s,
-                    %(model)s, %(temperature)s, %(enabled_tools)s, false
-                )
-                ON CONFLICT (agent_id) DO NOTHING
-                RETURNING agent_id, user_name, brain_revision, brain
-            )
-            INSERT INTO public.agent_brain_snapshots (
-                agent_id, revision, user_name, content, edited_by,
-                change_type, change_summary
-            )
-            SELECT agent_id, brain_revision, user_name, COALESCE(brain, ''),
-                   'seed', 'initial_seed', 'Initial Brain'
-            FROM inserted
-            """,
-            {
-                "agent_id": agent_id,
-                "user_name": self.user_name,
-                "name": seed.name,
-                "persona": seed.persona_markdown,
-                "brain": brain,
-                "model": seed.model,
-                "temperature": seed.temperature,
-                "enabled_tools": json.dumps(seed.enabled_tools),
-            },
+        await self.writer.insert_maintenance_agent(
+            agent_id=agent_id,
+            user_name=self.user_name,
+            name=seed.name,
+            persona=seed.persona_markdown,
+            brain=brain,
+            model=seed.model,
+            temperature=seed.temperature,
+            enabled_tools=json.dumps(seed.enabled_tools),
         )
         return agent_id
 
     async def get_default_agent_id(self) -> str:
         """Read the startup-initialized default agent without mutating state."""
-        rows = await self.pg.fetch_all(
-            "SELECT agent_id FROM public.agents "
-            "WHERE user_name = %(user_name)s AND is_default = true LIMIT 1",
-            {"user_name": self.user_name},
-        )
-        if not rows:
+        default_id = await self.reader.default_agent_id(user_name=self.user_name)
+        if not default_id:
             raise RuntimeError("Default agent has not been initialized")
-        return rows[0]["agent_id"]
+        return default_id
 
     async def create_agent(
         self,
@@ -262,41 +183,16 @@ class AgentManager:
             else None
         )
 
-        query = '''
-            WITH inserted AS (
-                INSERT INTO public.agents (
-                agent_id, user_name, name, persona, brain,
-                model, temperature, enabled_tools, is_default, aac_enabled
-                ) VALUES (
-                    %(agent_id)s, %(user_name)s, %(name)s, %(persona)s, %(brain)s,
-                    %(model)s, %(temperature)s, %(enabled_tools)s, false, false
-                )
-                RETURNING agent_id, user_name, brain_revision, brain
-            )
-            INSERT INTO public.agent_brain_snapshots (
-                agent_id, revision, user_name, content, edited_by,
-                change_type, change_summary
-            )
-            SELECT
-                agent_id,
-                brain_revision,
-                user_name,
-                COALESCE(brain, ''),
-                'user',
-                'initial_seed',
-                'Initial Brain'
-            FROM inserted
-        '''
-        await self.pg.execute(query, {
-            "agent_id": agent_id,
-            "user_name": self.user_name,
-            "name": candidate.name,
-            "persona": persona_markdown,
-            "brain": brain,
-            "model": model,
-            "temperature": candidate.temperature,
-            "enabled_tools": tools_json
-        })
+        await self.writer.insert_agent(
+            agent_id=agent_id,
+            user_name=self.user_name,
+            name=candidate.name,
+            persona=persona_markdown,
+            brain=brain,
+            model=model,
+            temperature=candidate.temperature,
+            enabled_tools=tools_json,
+        )
 
         logger.info(f"Created agent: {name} ({agent_id})")
         return await self.get_agent(agent_id)
@@ -340,42 +236,17 @@ class AgentManager:
             spawned_by=parent_id,
         )
         self._validate_enabled_tools(candidate.enabled_tools)
-        await self.pg.execute(
-            """
-            WITH inserted AS (
-                INSERT INTO public.agents (
-                    agent_id, user_name, name, persona, brain,
-                    model, temperature, enabled_tools, is_default,
-                    aac_enabled, spawned_by
-                ) VALUES (
-                    %(agent_id)s, %(user_name)s, %(name)s, %(persona)s,
-                    %(brain)s, %(model)s, %(temperature)s, %(enabled_tools)s,
-                    false, false, %(spawned_by)s
-                )
-                RETURNING agent_id, user_name, brain_revision, brain
-            )
-            INSERT INTO public.agent_brain_snapshots (
-                agent_id, revision, user_name, content, edited_by,
-                change_type, change_summary
-            )
-            SELECT agent_id, brain_revision, user_name, COALESCE(brain, ''),
-                   'aac_spawn', 'specialist_spawn', %(change_summary)s
-            FROM inserted
-            """,
-            {
-                "agent_id": specialist_id,
-                "user_name": self.user_name,
-                "name": candidate.name,
-                "persona": candidate.persona_markdown,
-                "brain": candidate.brain,
-                "model": candidate.model,
-                "temperature": candidate.temperature,
-                "enabled_tools": json.dumps(candidate.enabled_tools),
-                "spawned_by": parent_id,
-                "change_summary": build_brain_snapshot_summary(
-                    "specialist_spawn"
-                ),
-            },
+        await self.writer.insert_specialist(
+            agent_id=specialist_id,
+            user_name=self.user_name,
+            name=candidate.name,
+            persona=candidate.persona_markdown,
+            brain=candidate.brain,
+            model=candidate.model,
+            temperature=candidate.temperature,
+            enabled_tools=json.dumps(candidate.enabled_tools),
+            spawned_by=parent_id,
+            change_summary=build_brain_snapshot_summary("specialist_spawn"),
         )
         created = await self.get_agent(specialist_id)
         if created is None:
@@ -429,86 +300,41 @@ class AgentManager:
         )
         self._validate_enabled_tools(candidate.enabled_tools)
 
-        updates = []
-        params = {"user_name": self.user_name, "agent_id": agent_id}
+        changes: dict = {}
         expected_revision: int | None = None
+        snapshot_summary: str | None = None
 
         if name is not _UNSET:
-            updates.append("name = %(name)s")
-            params["name"] = candidate.name
+            changes["name"] = candidate.name
         if brain is not _UNSET:
             expected_revision = self._require_expected_brain_revision(
                 expected_brain_revision
             )
-            new_revision = int(config.brain_revision or 1) + 1
-            normalized_brain = (
+            changes["brain"] = (
                 normalize_agent_brain(brain, config.persona_markdown)
                 if brain is not None
                 else None
             )
-            updates.append("brain = %(brain)s")
-            updates.append("brain_revision = brain_revision + 1")
-            params["brain"] = normalized_brain
-            params["expected_brain_revision"] = expected_revision
+            new_revision = int(config.brain_revision or 1) + 1
+            if should_snapshot_brain_revision(new_revision):
+                snapshot_summary = build_brain_snapshot_summary("full_user_update")
         if model is not _UNSET:
-            updates.append("model = %(model)s")
-            params["model"] = model
+            changes["model"] = model
         if temperature is not _UNSET:
-            updates.append("temperature = %(temperature)s")
-            params["temperature"] = candidate.temperature
+            changes["temperature"] = candidate.temperature
         if enabled_tools is not _UNSET:
-            updates.append("enabled_tools = %(enabled_tools)s")
-            params["enabled_tools"] = json.dumps(candidate.enabled_tools)
+            changes["enabled_tools"] = json.dumps(candidate.enabled_tools)
 
-        if not updates:
+        if not changes:
             return config
 
-        updates.append("updated_at = now()")
-        set_clause = ", ".join(updates)
-        where_clause = """
-                WHERE user_name = %(user_name)s
-                  AND agent_id = %(agent_id)s
-        """
-        if brain is not _UNSET:
-            where_clause += " AND brain_revision = %(expected_brain_revision)s"
-
-        if brain is not _UNSET and should_snapshot_brain_revision(new_revision):
-            params["change_summary"] = build_brain_snapshot_summary(
-                "full_user_update"
-            )
-            query = f'''
-                WITH updated AS (
-                    UPDATE public.agents
-                    SET {set_clause}
-                    {where_clause}
-                    RETURNING agent_id, user_name, brain_revision, brain
-                )
-                INSERT INTO public.agent_brain_snapshots (
-                    agent_id,
-                    revision,
-                    user_name,
-                    content,
-                    edited_by,
-                    change_type,
-                    change_summary
-                )
-                SELECT
-                    agent_id,
-                    brain_revision,
-                    user_name,
-                    COALESCE(brain, ''),
-                    'user',
-                    'full_user_update',
-                    %(change_summary)s
-                FROM updated
-            '''
-        else:
-            query = f'''
-                UPDATE public.agents
-                SET {set_clause}
-                {where_clause}
-            '''
-        updated = await self.pg.execute(query, params)
+        updated = await self.writer.update_agent(
+            user_name=self.user_name,
+            agent_id=agent_id,
+            changes=changes,
+            expected_brain_revision=expected_revision,
+            snapshot_summary=snapshot_summary,
+        )
         if brain is not _UNSET and updated != 1:
             latest = await self.get_agent(agent_id)
             if latest is None:
@@ -534,17 +360,8 @@ class AgentManager:
             return None
 
         persona = PersonaProfile.from_value(profile).to_markdown()
-        await self.pg.execute(
-            """
-            UPDATE public.agents
-            SET persona = %(persona)s, updated_at = now()
-            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-            """,
-            {
-                "persona": persona,
-                "user_name": self.user_name,
-                "agent_id": agent_id,
-            },
+        await self.writer.set_persona(
+            user_name=self.user_name, agent_id=agent_id, persona=persona
         )
         logger.info(f"Updated agent persona from settings: {config.name} ({agent_id})")
         return await self.get_agent(agent_id)
@@ -561,31 +378,17 @@ class AgentManager:
         config = await self.get_agent(agent_id)
         if not config:
             return None
-        await self.pg.execute(
-            """
-            UPDATE public.agents
-            SET aac_enabled = %(aac_enabled)s, updated_at = now()
-            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-            """,
-            {
-                "user_name": self.user_name,
-                "agent_id": agent_id,
-                "aac_enabled": enabled,
-            },
+        await self.writer.set_aac_enabled(
+            user_name=self.user_name, agent_id=agent_id, enabled=enabled
         )
         return await self.get_agent(agent_id)
 
     async def mark_turn_completed(self, agent_id: str) -> bool:
         """Persist one agent's most recent successful execution timestamp."""
 
-        updated = await self.pg.execute(
-            """
-            UPDATE public.agents
-            SET last_turn_at = %(last_turn_at)s, updated_at = NOW()
-            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-            """,
-            # The engine's clock, which the prompt compares this against.
-            {"user_name": self.user_name, "agent_id": agent_id, "last_turn_at": get_now()},
+        # The engine's clock, which the prompt compares this against.
+        updated = await self.writer.mark_turn_completed(
+            user_name=self.user_name, agent_id=agent_id, at=get_now()
         )
         return bool(updated)
 
@@ -607,14 +410,8 @@ class AgentManager:
             if not config or config.is_default:
                 return False
 
-            deleted = await self.pg.execute(
-                """
-                DELETE FROM public.agents
-                WHERE user_name = %(user_name)s
-                  AND agent_id = %(agent_id)s
-                  AND is_default = false
-                """,
-                {"user_name": self.user_name, "agent_id": agent_id},
+            deleted = await self.writer.delete_agent(
+                user_name=self.user_name, agent_id=agent_id
             )
             if deleted != 1:
                 return False
@@ -624,38 +421,10 @@ class AgentManager:
     async def set_default_agent(self, agent_id: str) -> bool:
         """Set an agent as default. Returns False if not found."""
         async with self._lifecycle_lock:
-            async with self.pg.transaction() as cur:
-                await cur.execute(
-                    """
-                    SELECT agent_id
-                    FROM public.agents
-                    WHERE user_name = %(user_name)s
-                      AND agent_id = %(agent_id)s
-                    FOR UPDATE
-                    """,
-                    {"user_name": self.user_name, "agent_id": agent_id},
-                )
-                if await cur.fetchone() is None:
-                    return False
-                await cur.execute(
-                    """
-                    UPDATE public.agents
-                    SET is_default = false,
-                        updated_at = now()
-                    WHERE user_name = %(user_name)s AND is_default = true
-                    """,
-                    {"user_name": self.user_name},
-                )
-                await cur.execute(
-                    """
-                    UPDATE public.agents
-                    SET is_default = true,
-                        updated_at = now()
-                    WHERE user_name = %(user_name)s
-                      AND agent_id = %(agent_id)s
-                    """,
-                    {"user_name": self.user_name, "agent_id": agent_id},
-                )
+            if not await self.writer.set_default(
+                user_name=self.user_name, agent_id=agent_id
+            ):
+                return False
 
             logger.info(f"Set default agent: {agent_id}")
             return True
@@ -698,40 +467,14 @@ class AgentManager:
         )
         brain = normalize_agent_brain(brain, persona)
 
-        query = '''
-            WITH inserted AS (
-                INSERT INTO public.agents (
-                agent_id, user_name, name, persona, brain, model, temperature,
-                enabled_tools, is_default
-                ) VALUES (
-                    %(agent_id)s, %(user_name)s, %(name)s, %(persona)s, %(brain)s,
-                    %(model)s, %(temperature)s, %(enabled_tools)s, true
-                )
-                ON CONFLICT (user_name) WHERE is_default DO NOTHING
-                RETURNING agent_id, user_name, brain_revision, brain
-            )
-            INSERT INTO public.agent_brain_snapshots (
-                agent_id, revision, user_name, content, edited_by,
-                change_type, change_summary
-            )
-            SELECT
-                agent_id,
-                brain_revision,
-                user_name,
-                COALESCE(brain, ''),
-                'seed',
-                'initial_seed',
-                'Initial Brain'
-            FROM inserted
-        '''
-        await self.pg.execute(query, {
-            "agent_id": stella_id,
-            "user_name": self.user_name,
-            "name": name,
-            "persona": persona,
-            "brain": brain,
-            "model": model,
-            "temperature": temperature,
-            "enabled_tools": tools_json
-        })
+        await self.writer.insert_default_agent(
+            agent_id=stella_id,
+            user_name=self.user_name,
+            name=name,
+            persona=persona,
+            brain=brain,
+            model=model,
+            temperature=temperature,
+            enabled_tools=tools_json,
+        )
         logger.info(f"Seeded default agent: {name}")

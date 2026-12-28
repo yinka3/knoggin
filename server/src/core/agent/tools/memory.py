@@ -18,6 +18,8 @@ from common.utils.agent_identity import (
     replace_brain_section,
     should_snapshot_brain_revision,
 )
+from core.knowledge.db.readers.agent_reader import AgentReader
+from core.knowledge.db.writers.agent_writer import AgentWriter
 
 if TYPE_CHECKING:
     from core.knowledge.store import KnowledgeStore
@@ -49,19 +51,13 @@ class MemoryTools:
                 "read_agent_brain", "No durable agent identity is active"
             )
 
-        rows = await self.postgres.fetch_all(
-            """
-            SELECT brain, persona, brain_revision
-            FROM public.agents
-            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-            """,
-            {"user_name": self.user_name, "agent_id": target_agent},
+        row = await AgentReader(self.postgres).brain_state(
+            user_name=self.user_name, agent_id=target_agent
         )
-        if not rows:
+        if row is None:
             raise ToolExecutionError(
                 "read_agent_brain", "Active agent identity was not found"
             )
-        row = rows[0]
         return {
             "content": normalize_agent_brain_for_read(
                 row.get("brain") or "",
@@ -80,37 +76,20 @@ class MemoryTools:
                 "list_agent_brain_snapshots", "No durable agent identity is active"
             )
 
-        current_rows = await self.postgres.fetch_all(
-            """
-            SELECT brain_revision
-            FROM public.agents
-            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-            """,
-            {"user_name": self.user_name, "agent_id": target_agent},
+        reader = AgentReader(self.postgres)
+        current_revision = await reader.brain_revision(
+            user_name=self.user_name, agent_id=target_agent
         )
-        if not current_rows:
+        if current_revision is None:
             raise ToolExecutionError(
                 "list_agent_brain_snapshots",
                 "Active agent identity was not found",
             )
-        snapshot_rows = await self.postgres.fetch_all(
-            """
-            SELECT
-                revision,
-                edited_by,
-                change_type,
-                changed_section,
-                change_summary,
-                restored_from_revision,
-                created_at
-            FROM public.agent_brain_snapshots
-            WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-            ORDER BY revision DESC
-            """,
-            {"user_name": self.user_name, "agent_id": target_agent},
+        snapshot_rows = await reader.list_brain_snapshots(
+            user_name=self.user_name, agent_id=target_agent
         )
         return {
-            "current_revision": int(current_rows[0].get("brain_revision", 1)),
+            "current_revision": current_revision,
             "snapshot_interval": BRAIN_SNAPSHOT_INTERVAL,
             "snapshot_policy": BRAIN_SNAPSHOT_POLICY,
             "snapshots": snapshot_rows,
@@ -124,33 +103,13 @@ class MemoryTools:
                 "read_agent_brain_snapshot", "No durable agent identity is active"
             )
 
-        rows = await self.postgres.fetch_all(
-            """
-            SELECT
-                revision,
-                content,
-                edited_by,
-                change_type,
-                changed_section,
-                change_summary,
-                restored_from_revision,
-                created_at
-            FROM public.agent_brain_snapshots
-            WHERE user_name = %(user_name)s
-              AND agent_id = %(agent_id)s
-              AND revision = %(revision)s
-            """,
-            {
-                "user_name": self.user_name,
-                "agent_id": target_agent,
-                "revision": revision,
-            },
+        row = await AgentReader(self.postgres).get_brain_snapshot(
+            user_name=self.user_name, agent_id=target_agent, revision=revision
         )
-        if not rows:
+        if row is None:
             raise ToolExecutionError(
                 "read_agent_brain_snapshot", "Brain snapshot was not found"
             )
-        row = rows[0]
         row["content"] = normalize_agent_brain_for_read(row.get("content") or "")
         return row
 
@@ -169,20 +128,14 @@ class MemoryTools:
             )
 
         try:
-            rows = await self.postgres.fetch_all(
-                """
-                SELECT brain, persona, brain_revision
-                FROM public.agents
-                WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-                """,
-                {"user_name": self.user_name, "agent_id": target_agent},
+            current = await AgentReader(self.postgres).brain_state(
+                user_name=self.user_name, agent_id=target_agent
             )
-            if not rows:
+            if current is None:
                 raise ToolExecutionError(
                     "edit_agent_brain", "Active agent identity was not found"
                 )
 
-            current = rows[0]
             current_revision = int(current.get("brain_revision", 1))
             if expected_revision != current_revision:
                 raise AgentBrainConflictError(
@@ -198,66 +151,24 @@ class MemoryTools:
                 replace_brain_section(current_content, section, content)
             )
             new_revision = current_revision + 1
-            params = {
-                "user_name": self.user_name,
-                "agent_id": target_agent,
-                "expected_revision": expected_revision,
-                "content": updated_content,
-            }
+            snapshot = None
             if should_snapshot_brain_revision(new_revision):
-                params.update(
-                    {
-                        "changed_section": section,
-                        "change_summary": build_brain_snapshot_summary(
-                            "section_edit",
-                            section=section,
-                            change_note=change_note,
-                        ),
-                    }
-                )
-                query = """
-                    WITH changed AS (
-                        UPDATE public.agents
-                        SET brain = %(content)s,
-                            brain_revision = brain_revision + 1,
-                            updated_at = now()
-                        WHERE user_name = %(user_name)s
-                          AND agent_id = %(agent_id)s
-                          AND brain_revision = %(expected_revision)s
-                        RETURNING agent_id, user_name, brain_revision, brain
-                    )
-                    INSERT INTO public.agent_brain_snapshots (
-                        agent_id,
-                        revision,
-                        user_name,
-                        content,
-                        edited_by,
-                        change_type,
-                        changed_section,
-                        change_summary
-                    )
-                    SELECT
-                        agent_id,
-                        brain_revision,
-                        user_name,
-                        brain,
-                        'agent',
-                        'section_edit',
-                        %(changed_section)s,
-                        %(change_summary)s
-                    FROM changed
-                """
-            else:
-                query = """
-                    UPDATE public.agents
-                    SET brain = %(content)s,
-                        brain_revision = brain_revision + 1,
-                        updated_at = now()
-                    WHERE user_name = %(user_name)s
-                      AND agent_id = %(agent_id)s
-                      AND brain_revision = %(expected_revision)s
-                """
-            updated = await self.postgres.execute(query, params)
+                snapshot = {
+                    "change_type": "section_edit",
+                    "changed_section": section,
+                    "change_summary": build_brain_snapshot_summary(
+                        "section_edit",
+                        section=section,
+                        change_note=change_note,
+                    ),
+                }
+            updated = await AgentWriter(self.postgres).write_brain(
+                user_name=self.user_name,
+                agent_id=target_agent,
+                expected_revision=expected_revision,
+                content=updated_content,
+                snapshot=snapshot,
+            )
             if updated != 1:
                 latest = await self.read_agent_brain()
                 raise AgentBrainConflictError(
@@ -293,21 +204,16 @@ class MemoryTools:
             )
 
         try:
-            current_rows = await self.postgres.fetch_all(
-                """
-                SELECT brain, persona, brain_revision
-                FROM public.agents
-                WHERE user_name = %(user_name)s AND agent_id = %(agent_id)s
-                """,
-                {"user_name": self.user_name, "agent_id": target_agent},
+            reader = AgentReader(self.postgres)
+            current = await reader.brain_state(
+                user_name=self.user_name, agent_id=target_agent
             )
-            if not current_rows:
+            if current is None:
                 raise ToolExecutionError(
                     "restore_agent_brain_section",
                     "Active agent identity was not found",
                 )
 
-            current = current_rows[0]
             current_revision = int(current.get("brain_revision", 1))
             if expected_current_revision != current_revision:
                 raise AgentBrainConflictError(
@@ -315,21 +221,12 @@ class MemoryTools:
                     current_revision=current_revision,
                 )
 
-            snapshot_rows = await self.postgres.fetch_all(
-                """
-                SELECT content
-                FROM public.agent_brain_snapshots
-                WHERE user_name = %(user_name)s
-                  AND agent_id = %(agent_id)s
-                  AND revision = %(revision)s
-                """,
-                {
-                    "user_name": self.user_name,
-                    "agent_id": target_agent,
-                    "revision": from_snapshot_revision,
-                },
+            stored_content = await reader.brain_snapshot_content(
+                user_name=self.user_name,
+                agent_id=target_agent,
+                revision=from_snapshot_revision,
             )
-            if not snapshot_rows:
+            if stored_content is None:
                 raise ToolExecutionError(
                     "restore_agent_brain_section", "Brain snapshot was not found"
                 )
@@ -339,7 +236,7 @@ class MemoryTools:
                 current.get("persona") or "",
             )
             snapshot_content = normalize_agent_brain_for_read(
-                snapshot_rows[0].get("content") or "",
+                stored_content,
                 current.get("persona") or "",
             )
             restored_section = extract_brain_section(snapshot_content, section)
@@ -347,46 +244,13 @@ class MemoryTools:
                 replace_brain_section(current_content, section, restored_section)
             )
             new_revision = current_revision + 1
-            updated = await self.postgres.execute(
-                """
-                WITH changed AS (
-                    UPDATE public.agents
-                    SET brain = %(content)s,
-                        brain_revision = brain_revision + 1,
-                        updated_at = now()
-                    WHERE user_name = %(user_name)s
-                      AND agent_id = %(agent_id)s
-                      AND brain_revision = %(expected_revision)s
-                    RETURNING agent_id, user_name, brain_revision, brain
-                )
-                INSERT INTO public.agent_brain_snapshots (
-                    agent_id,
-                    revision,
-                    user_name,
-                    content,
-                    edited_by,
-                    change_type,
-                    changed_section,
-                    change_summary,
-                    restored_from_revision
-                )
-                SELECT
-                    agent_id,
-                    brain_revision,
-                    user_name,
-                    brain,
-                    'agent',
-                    'section_restore',
-                    %(changed_section)s,
-                    %(change_summary)s,
-                    %(restored_from_revision)s
-                FROM changed
-                """,
-                {
-                    "user_name": self.user_name,
-                    "agent_id": target_agent,
-                    "expected_revision": expected_current_revision,
-                    "content": updated_content,
+            updated = await AgentWriter(self.postgres).write_brain(
+                user_name=self.user_name,
+                agent_id=target_agent,
+                expected_revision=expected_current_revision,
+                content=updated_content,
+                snapshot={
+                    "change_type": "section_restore",
                     "changed_section": section,
                     "change_summary": build_brain_snapshot_summary(
                         "section_restore",
