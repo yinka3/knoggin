@@ -206,6 +206,70 @@ class ContextProjection:
         )
         return committed
 
+    async def remove_forgotten_blocks(
+        self,
+        *,
+        user_name: str,
+        project_id: str,
+        ingestion_policy: IngestionPolicy,
+        block_ids: frozenset[UUID],
+    ) -> ContextSnapshot | None:
+        """Commit current Context without blocks the user asked to forget.
+
+        Every other block stays as it is. The summary names no forgotten
+        words, since erasure only scrubs summaries that quote a value.
+        Returns None when none of the blocks is still current.
+        """
+        domain = ingestion_policy.domain
+        await self.reconcile(user_name=user_name, project_id=project_id, domain=domain)
+        revision = await self._reader.get_current_revision(
+            user_name=user_name, project_id=project_id
+        )
+        if revision is None:
+            return None
+        snapshot = await self._reader.get_snapshot(
+            revision.revision_id, user_name=user_name, project_id=project_id
+        )
+        if snapshot is None:
+            raise RuntimeError("current Context revision cannot be materialized")
+        kept = [
+            _ParsedBlock(
+                block.section_key, normalize_block_markdown(block.markdown), block.block_id
+            )
+            for block in snapshot.blocks
+            if block.block_id not in block_ids
+        ]
+        removed = len(snapshot.blocks) - len(kept)
+        materialization = _materialize_human_edit(snapshot, kept, domain, project_id)
+        if materialization is None:
+            return None
+        window = SemanticWindowRecord(
+            window_id=uuid4(), user_name=user_name, project_id=project_id,
+            origin=SemanticWindowOrigin.HUMAN_EDIT,
+            stage=SemanticWindowStage.CONTEXT_COMMITTED,
+            domain_version=domain.version,
+            policy_snapshot={
+                "kind": "context_forget",
+                "compiled_domain": domain.to_dict(),
+                "ingestion_policy": ingestion_policy.semantic_window_snapshot(),
+            },
+            source_token_count=0,
+            token_estimator="context-forget",
+            token_estimator_version="1",
+        )
+        committed = await self._writer.commit_revision(
+            user_name=user_name, project_id=project_id,
+            expected_parent_revision_id=revision.revision_id,
+            window_id=window.window_id,
+            origin=ContextRevisionOrigin.HUMAN_EDIT,
+            domain_version=domain.version,
+            edit_summary=f"Removed {removed} forgotten Context entries",
+            materialization=materialization,
+            new_human_edit_window=window,
+        )
+        await self.reconcile(user_name=user_name, project_id=project_id, domain=domain)
+        return committed
+
     async def reconcile(
         self,
         *,

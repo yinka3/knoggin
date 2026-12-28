@@ -712,3 +712,90 @@ async def test_discard_without_committed_context_removes_the_local_file():
 
     assert discarded == edit.decode()
     assert filesystem.content is None
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_forgotten_blocks_leave_context_and_the_file_while_the_rest_stays():
+    kept = _block(section_key="current_state", markdown="Ada ships on Friday")
+    forgotten = _block(section_key="current_state", markdown="Ada was diagnosed with lupus")
+    current = _snapshot(kept, forgotten)
+    domain = _domain()
+    policy = IngestionPolicy.capture(
+        extraction=ExtractionSettings(),
+        entity_resolution=EntityResolutionSettings(),
+        compiled_domain=domain,
+    )
+    initial_file = render_context_markdown(current, domain).encode()
+    state = SimpleNamespace(
+        current_revision_id=current.revision_id,
+        projection_revision_id=current.revision_id,
+        projection_hash=hashlib.sha256(initial_file).hexdigest(),
+        projection_pending_hash=None,
+    )
+    captured = []
+
+    class Reader:
+        async def get_current_revision(self, **_scope):
+            return current
+
+        async def get_snapshot(self, revision_id, **_scope):
+            assert revision_id == current.revision_id
+            return current
+
+        async def get_projection_state(self, **_scope):
+            return state
+
+    class Writer:
+        async def commit_revision(self, **kwargs):
+            nonlocal current
+            captured.append(kwargs)
+            current = ContextSnapshot(
+                revision_id=uuid4(), project_id="project-1",
+                revision_number=current.revision_number + 1,
+                parent_revision_id=kwargs["expected_parent_revision_id"],
+                origin=ContextRevisionOrigin.HUMAN_EDIT, domain_version=1,
+                content_hash=kwargs["materialization"].content_hash,
+                blocks=list(kwargs["materialization"].blocks),
+            )
+            state.current_revision_id = current.revision_id
+            return current
+
+        async def record_projection(self, *, revision_id, projection_hash, **_scope):
+            state.projection_revision_id = revision_id
+            state.projection_hash = projection_hash
+            return True
+
+    class Filesystem:
+        content = initial_file
+
+        def read_bytes(self, _path):
+            return self.content
+
+        def write_bytes(self, _path, content, *, expected_content_hash, **_kwargs):
+            assert expected_content_hash == hashlib.sha256(self.content).hexdigest()
+            self.content = content
+
+    filesystem = Filesystem()
+    projection = ContextProjection(reader=Reader(), writer=Writer(), filesystem=filesystem)
+    original = current.revision_id
+
+    committed = await projection.remove_forgotten_blocks(
+        user_name="ada", project_id="project-1", ingestion_policy=policy,
+        block_ids=frozenset({forgotten.block_id}),
+    )
+
+    assert [block.block_id for block in committed.blocks] == [kept.block_id]
+    assert captured[0]["expected_parent_revision_id"] == original
+    window = captured[0]["new_human_edit_window"]
+    assert window.policy_snapshot["kind"] == "context_forget"
+    # The summary names no forgotten words.
+    assert captured[0]["edit_summary"] == "Removed 1 forgotten Context entries"
+    assert b"lupus" not in filesystem.content and b"Ada ships on Friday" in filesystem.content
+
+    # A block that is no longer current changes nothing.
+    assert await projection.remove_forgotten_blocks(
+        user_name="ada", project_id="project-1", ingestion_policy=policy,
+        block_ids=frozenset({forgotten.block_id}),
+    ) is None
+    assert len(captured) == 1

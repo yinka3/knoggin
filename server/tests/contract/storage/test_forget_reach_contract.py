@@ -544,3 +544,146 @@ async def test_erasure_removes_every_run_capture_that_could_have_read_the_messag
         "SELECT run_id FROM public.agent_run_captures ORDER BY run_id"
     )
     assert [row["run_id"] for row in rows] == ["after", "unrelated"]
+
+
+async def _context(client):
+    """Current Context: a block from the secret exchange, one from the normal
+    exchange, and a note the user wrote, which no message supports."""
+
+    revision, secret, normal, note = uuid4(), uuid4(), uuid4(), uuid4()
+    await client.execute(
+        "INSERT INTO public.project_context_revisions (revision_id, project_id, "
+        "revision_number, origin, domain_version, content_hash) "
+        "VALUES (%s, 'project-1', 1, 'conversation', 1, %s)",
+        (revision, "a" * 64),
+    )
+    for ordinal, (block, markdown, kind, support) in enumerate((
+        (secret, "Ada was diagnosed with lupus.", "user_asserted", (1, "chat-1")),
+        (normal, "Ada has a dentist visit.", "user_asserted", (3, "chat-1")),
+        (note, "Ada asked to keep the lupus results private.", "human_asserted", None),
+    )):
+        await client.execute(
+            "INSERT INTO public.project_context_blocks (block_id, project_id, section_key, "
+            "markdown, content_hash, assertion_kind) VALUES (%s, 'project-1', 'notes', %s, %s, %s)",
+            (block, markdown, "b" * 64, kind),
+        )
+        await client.execute(
+            "INSERT INTO public.project_context_revision_blocks "
+            "(revision_id, project_id, block_id, ordinal) VALUES (%s, 'project-1', %s, %s)",
+            (revision, block, ordinal),
+        )
+        if support:
+            await client.execute(
+                "INSERT INTO public.project_context_block_supports "
+                "(block_id, project_id, message_id, session_id, support_kind) "
+                "VALUES (%s, 'project-1', %s, %s, 'user_message')",
+                (block, *support),
+            )
+    await client.execute(
+        "INSERT INTO public.project_contexts (project_id, user_name, current_revision_id) "
+        "VALUES ('project-1', 'ada', %s)",
+        (revision,),
+    )
+    return secret, normal, note
+
+
+def _on_request(client, **chosen):
+    return MessageLifecycleWriter(client, None).forget_on_request(
+        user_name="ada", project_id="project-1", **chosen
+    )
+
+
+async def _cleanup_work(client):
+    from core.knowledge.db.readers.forget_reader import ForgetReader
+
+    return await ForgetReader(client).get_forget_cleanup_work(
+        user_name="ada", project_id="project-1"
+    )
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_a_user_forgets_words_without_a_chat_or_a_model(real_postgres_client):
+    client = real_postgres_client
+    await _seed(client)
+    secret, normal, note = await _context(client)
+    assert await _cleanup_work(client) == {"block_ids": [], "pending": False}
+
+    outcome = await _on_request(client, values=("lupus",))
+
+    # Every message with the word goes with its exchange, at once.
+    assert {1, 2, 5} <= set(outcome.message_ids)
+    assert 3 not in outcome.message_ids and 4 not in outcome.message_ids
+    # Current blocks holding the word are named for the semantic job.
+    assert set(outcome.block_ids) == {secret, note}
+    record = await client.fetch_one(
+        "SELECT origin, request_message_ids, values FROM public.project_forget_records"
+    )
+    assert record == {"origin": "user", "request_message_ids": [], "values": ["lupus"]}
+    work = await _cleanup_work(client)
+    assert set(work["block_ids"]) == {secret, note} and work["pending"] is True
+
+    # Asking again finds nothing new and records nothing.
+    assert await _on_request(client, values=("lupus",)) is None
+    assert len(await client.fetch_all("SELECT 1 FROM public.project_forget_records")) == 1
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_forgetting_a_context_block_forgets_the_messages_behind_it(real_postgres_client):
+    client = real_postgres_client
+    await _seed(client)
+    _secret, normal, note = await _context(client)
+
+    outcome = await _on_request(client, block_ids=(normal,))
+    assert set(outcome.message_ids) == {3, 4} and outcome.block_ids == (normal,)
+
+    # A note the user wrote has no messages; it is still named for removal.
+    outcome = await _on_request(client, block_ids=(note,))
+    assert outcome.message_ids == () and outcome.block_ids == (note,)
+    assert set((await _cleanup_work(client))["block_ids"]) == {normal, note}
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_a_request_that_matches_nothing_or_an_old_block_records_nothing(
+    real_postgres_client,
+):
+    client = real_postgres_client
+    await _seed(client)
+    await _context(client)
+
+    assert await _on_request(client, values=("nowhere to be found",)) is None
+    with pytest.raises(LookupError):
+        await _on_request(client, values=("lupus",), block_ids=(uuid4(),))
+    with pytest.raises(ValueError):
+        await _on_request(client, values=("ab",))
+    with pytest.raises(ValueError):
+        await _on_request(client)
+    assert await client.fetch_all("SELECT 1 FROM public.project_forget_records") == []
+    assert await client.fetch_all(
+        "SELECT 1 FROM public.messages WHERE lifecycle_state = 'forgotten'"
+    ) == []
+
+
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
+async def test_a_block_a_chat_forget_left_in_context_is_still_cleanup_work(
+    real_postgres_client,
+):
+    client = real_postgres_client
+    await _seed(client)
+    secret, _normal, _note = await _context(client)
+
+    # The Context model forgot message 1 but kept the block it supports.
+    assert set(await _forget(client, 1)) >= {1, 2}
+    record = await client.fetch_one("SELECT origin FROM public.project_forget_records")
+    assert record == {"origin": "conversation"}
+    assert (await _cleanup_work(client))["block_ids"] == [secret]
+    # The same request again is one record.
+    assert await _forget(client, 1) == []
+    assert len(await client.fetch_all("SELECT 1 FROM public.project_forget_records")) == 1

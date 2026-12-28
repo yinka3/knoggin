@@ -48,6 +48,40 @@ async def list_forget_records(request):
     return JSONResponse(rows)
 
 
+async def forget(request):
+    """Forget words, messages or Context blocks now, without asking a model."""
+    from contracts.projects import ForgetRequest
+
+    runtime = request.app.state.runtime
+    project_id = request.path_params["project_id"]
+    if error := await _project_error(runtime, project_id, write=True):
+        return error
+    try:
+        body = ForgetRequest.model_validate(await _json(request))
+    except ValidationError:
+        return _error("invalid_forget", "Invalid forget request", 422)
+    if not (body.values or body.message_ids or body.block_ids):
+        return _error("invalid_forget", "Say what to forget", 422)
+    try:
+        outcome = await runtime.projects.maintenance_service.forget(
+            project_id,
+            values=tuple(body.values),
+            message_ids=tuple(body.message_ids),
+            block_ids=tuple(body.block_ids),
+        )
+    except LookupError:
+        return _error("context_block_not_found", "Context block not found", 404)
+    except ValueError:
+        return _error("invalid_forget", "Invalid forget request", 422)
+    if outcome is None:
+        return JSONResponse({"forget_id": None, "message_ids": [], "block_ids": []})
+    return JSONResponse({
+        "forget_id": str(outcome.forget_id),
+        "message_ids": list(outcome.message_ids),
+        "block_ids": [str(block_id) for block_id in outcome.block_ids],
+    })
+
+
 async def get_project(request):
     row = await request.app.state.runtime.projects.get_project(
         request.path_params["project_id"]
@@ -241,6 +275,7 @@ async def remove_workspace(request):
 
 routes = [
     Route("/v1/projects/{project_id}/forget-records", list_forget_records, methods=["GET"]),
+    Route("/v1/projects/{project_id}/forget", forget, methods=["POST"]),
     Route("/v1/projects", list_projects, methods=["GET"]),
     Route("/v1/projects", create_project, methods=["POST"]),
     Route("/v1/projects/{project_id}", get_project, methods=["GET"]),

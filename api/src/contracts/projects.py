@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -94,3 +95,23 @@ class UpdateWorkspace(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     read_only: bool | None = None
+
+
+class ForgetRequest(BaseModel):
+    """What to forget: words wherever they appear, chosen messages, or Context
+    blocks. Each message goes with its whole exchange."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    values: list[str] = Field(default_factory=list, max_length=50)
+    message_ids: list[int] = Field(default_factory=list, max_length=500)
+    block_ids: list[UUID] = Field(default_factory=list, max_length=200)
+
+    @field_validator("values")
+    @classmethod
+    def long_enough(cls, values: list[str]) -> list[str]:
+        values = [" ".join(value.split()) for value in values]
+        # A tiny value would match nearly every message.
+        if any(len(value) < 3 or len(value) > 500 for value in values):
+            raise ValueError("each value needs 3 to 500 characters")
+        return list(dict.fromkeys(values))

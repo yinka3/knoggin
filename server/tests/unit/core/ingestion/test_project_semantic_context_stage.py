@@ -1112,3 +1112,129 @@ async def test_a_failed_maintainer_is_skipped_and_the_update_still_commits():
     assert len(maintainer.builds) == 1
     assert store.commit_calls[0]["maintained"] is False
     assert len(store.commit_calls[0]["materialization"].blocks) == 2
+
+
+class _ForgetStore:
+    """No window is open; a forget made outside a chat left work behind."""
+
+    def __init__(self, work):
+        self.work = work
+        self.work_reads = 0
+        self.completed = 0
+        self.active = None
+
+    async def get_active_project_semantic_window(self, **_kwargs):
+        return self.active
+
+    async def get_forget_cleanup_work(self, **_kwargs):
+        self.work_reads += 1
+        return self.work
+
+    async def get_episodes_with_forgotten_sources(self, **_kwargs):
+        return []
+
+    async def get_notes_with_forgotten_support(self, **_kwargs):
+        return []
+
+    async def forget_graph(self, **_kwargs):
+        return []
+
+    async def complete_forget_cleanup(self, **_kwargs):
+        self.completed += 1
+
+
+class _ForgettingProjection(_NoopProjection):
+    def __init__(self, *, fail=False):
+        self.removed = []
+        self.fail = fail
+
+    async def remove_forgotten_blocks(self, **kwargs):
+        if self.fail:
+            raise RuntimeError("Context is busy")
+        self.removed.append(kwargs["block_ids"])
+
+
+class _CountingAdmission(_IdleAdmission):
+    def __init__(self):
+        self.claims = 0
+
+    async def claim_next(self, **_kwargs):
+        self.claims += 1
+        return None
+
+
+def _forget_job(store, projection, admission, clock):
+    async def capture_semantic_policy():
+        return _policy()
+
+    return ProjectSemanticProcessor(
+        admission,
+        store,
+        object(),
+        settings=IngestionSettings(semantic_window_tokens=1),
+        capture_semantic_policy=capture_semantic_policy,
+        context_updater=_NoopUpdater(),
+        context_projection=projection,
+        entity_builder=_UnexpectedBuilder(),
+        relationship_extractor=_UnexpectedRelationships(),
+        publish_committed_entity_ids=_publish_nothing,
+        now_ms=lambda: clock[0],
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_a_forget_outside_a_chat_is_finished_before_new_conversation():
+    block = uuid4()
+    store = _ForgetStore({"block_ids": [block], "pending": True})
+    projection = _ForgettingProjection()
+    admission = _CountingAdmission()
+    job = _forget_job(store, projection, admission, [1_000])
+
+    result = await job.execute(JobContext(user_name="ada", project_id="project-1"))
+
+    assert projection.removed == [frozenset({block})]
+    assert store.completed == 1
+    # Conversation is still saved in the same run.
+    assert admission.claims == 1 and result.success
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_with_nothing_left_to_forget_the_run_only_claims_conversation():
+    store = _ForgetStore({"block_ids": [], "pending": False})
+    projection = _ForgettingProjection()
+    admission = _CountingAdmission()
+    job = _forget_job(store, projection, admission, [1_000])
+
+    await job.execute(JobContext(user_name="ada", project_id="project-1"))
+
+    assert projection.removed == [] and store.completed == 0
+    assert admission.claims == 1
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_a_failed_forget_cleanup_backs_off_without_holding_back_conversation():
+    store = _ForgetStore({"block_ids": [uuid4()], "pending": True})
+    projection = _ForgettingProjection(fail=True)
+    admission = _CountingAdmission()
+    clock = [1_000]
+    job = _forget_job(store, projection, admission, clock)
+    context = JobContext(user_name="ada", project_id="project-1")
+
+    await job.execute(context)
+    assert store.work_reads == 1 and store.completed == 0
+    assert admission.claims == 1
+
+    # Within the 30-second backoff the cleanup is not tried again.
+    clock[0] += 29_000
+    await job.execute(context)
+    assert store.work_reads == 1 and admission.claims == 2
+
+    # After it, the cleanup runs, and a success resets the backoff.
+    clock[0] += 2_000
+    projection.fail = False
+    await job.execute(context)
+    assert store.work_reads == 2 and store.completed == 1
+    assert job._forget_failures == 0

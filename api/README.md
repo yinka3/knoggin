@@ -146,6 +146,18 @@ asked for it (shown in `/follow-ups`):
   `POST /v1/maintenance/merges`. Or dismiss the pair for good.
 - **JEV corrections:** flag through `.../jev-context-corrections` or
   `.../jev-identity-corrections`, inspect the review and preview, then apply.
+- **Forgetting:** `POST /v1/projects/{id}/forget` with `values` (words to
+  forget wherever they appear, 3 to 500 characters each), `message_ids`, or
+  `block_ids` (current Context blocks). No model decides what goes. Each
+  message goes with its whole exchange and leaves search, the Brain, and open
+  loops at once; the response lists them. The project's memory job then
+  removes the Context blocks that depend on them and rewrites the Episodes
+  and relationship notes drawn from them, before it saves new conversation
+  (a window already in progress finishes first). Erasure
+  follows after `ingestion.forget.erase_after_days`. A block not in current
+  Context returns `context_block_not_found` (404); when nothing matched,
+  `forget_id` is null. `GET .../forget-records` lists every request with its
+  `origin` (`conversation` or `user`) and whether its cleanup has finished.
 
 ## Database upgrades
 

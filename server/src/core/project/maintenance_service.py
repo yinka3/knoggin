@@ -194,6 +194,33 @@ class ProjectMaintenanceService:
         runtime = self._active_projects.get(project_id)
         return runtime is not None and runtime.flush_semantic_work()
 
+    async def forget(
+        self,
+        project_id: str,
+        *,
+        values: tuple[str, ...] = (),
+        message_ids: tuple[int, ...] = (),
+        block_ids: tuple[UUID, ...] = (),
+    ):
+        """Forget what the user chose, without asking a model or waiting for
+        a chat. Messages leave every reader now; the project's semantic job
+        then drops the Context blocks and rewrites the Episodes and notes,
+        and erasure follows on its usual schedule. Returns the request, or
+        None when nothing matched."""
+
+        await self._require_domain_project(project_id, allow_archived=False)
+        outcome = await self._require_knowledge_store().forget_on_request(
+            user_name=self.user_name,
+            project_id=project_id,
+            values=values,
+            message_ids=message_ids,
+            block_ids=block_ids,
+        )
+        runtime = self._active_projects.get(project_id)
+        if outcome is not None and runtime is not None:
+            runtime.signal_semantic_work()
+        return outcome
+
     async def inspect_semantic_window_blockages(
         self, project_id: str, *, limit: int = 100
     ) -> tuple[SemanticWindowBlockage, ...]:

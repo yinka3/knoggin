@@ -18,11 +18,53 @@ class ForgetReader:
             (user_name, project_id, cutoff),
         )
 
+    async def get_forget_cleanup_work(self, *, user_name: str, project_id: str) -> dict:
+        """What forgetting still has to do in this project.
+
+        ``block_ids`` are current Context blocks a forget named or that a
+        forgotten message supports; erasure waits until Context drops them.
+        ``pending`` says some request still has Episodes or notes to rewrite.
+        """
+        user_name = require_scope_value(user_name, 'user_name', 'get_forget_cleanup_work')
+        project_id = require_scope_value(project_id, 'project_id', 'get_forget_cleanup_work')
+        rows = await self.client.fetch_all(
+            """SELECT membership.block_id
+               FROM projects project
+               JOIN project_contexts root ON root.project_id = project.project_id
+               JOIN project_context_revision_blocks membership
+                 ON membership.project_id = root.project_id
+                AND membership.revision_id = root.current_revision_id
+               WHERE project.project_id = %(project_id)s AND project.user_name = %(user_name)s
+                 AND (EXISTS (
+                         SELECT 1 FROM project_forget_records record
+                         WHERE record.project_id = project.project_id
+                           AND membership.block_id = ANY(record.block_ids))
+                      OR EXISTS (
+                         SELECT 1 FROM project_context_block_supports support
+                         JOIN messages message
+                           ON message.project_id = support.project_id
+                          AND message.message_id = support.message_id
+                         WHERE support.project_id = project.project_id
+                           AND support.block_id = membership.block_id
+                           AND message.lifecycle_state = 'forgotten'))
+               ORDER BY membership.block_id""",
+            {'project_id': project_id, 'user_name': user_name},
+        )
+        pending = await self.client.fetch_one(
+            """SELECT EXISTS (SELECT 1 FROM project_forget_records
+                   WHERE project_id = %s AND user_name = %s
+                     AND cleanup_completed_at IS NULL) AS pending""",
+            (project_id, user_name),
+        )
+        return {'block_ids': [row['block_id'] for row in rows],
+                'pending': bool(pending and pending['pending'])}
+
     async def list_forget_records(self, *, user_name: str, project_id: str) -> list[dict]:
         user_name = require_scope_value(user_name, 'user_name', 'list_forget_records')
         project_id = require_scope_value(project_id, 'project_id', 'list_forget_records')
         rows = await self.client.fetch_all(
-            """SELECT forget_id, values, requested_at, cardinality(message_ids) AS message_count,
+            """SELECT forget_id, origin, values, requested_at, cardinality(message_ids) AS message_count,
+                      cleanup_completed_at IS NOT NULL AS cleanup_completed,
                       COALESCE((SELECT jsonb_agg(jsonb_build_object(
                           'episode_id', episode.episode_id, 'date', episode.first_message_at)
                           ORDER BY episode.first_message_at, episode.episode_id)

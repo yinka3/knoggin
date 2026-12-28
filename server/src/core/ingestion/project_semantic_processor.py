@@ -137,6 +137,10 @@ class SemanticEpisodeStore(Protocol):
         self, *, user_name: str, project_id: str
     ) -> list[dict]: ...
 
+    async def get_forget_cleanup_work(
+        self, *, user_name: str, project_id: str
+    ) -> dict: ...
+
     async def forget_in_episode(self, **kwargs) -> bool: ...
 
     async def forget_graph(self, **kwargs) -> list[int]: ...
@@ -277,6 +281,9 @@ class ProjectSemanticProcessor(BaseJob):
         self._now_ms = now_ms or get_now_ms
         self._timeout_stage: tuple[SemanticWindowRecord, str] | None = None
         self._flush_requested = False
+        # Forget cleanup outside a window backs off after a failure.
+        self._forget_retry_at_ms = 0
+        self._forget_failures = 0
         self.update_settings(settings)
 
     @property
@@ -348,6 +355,10 @@ class ProjectSemanticProcessor(BaseJob):
                 user_name=ctx.user_name,
                 project_id=ctx.project_id,
             )
+            if window is None:
+                finished = await self._finish_forgetting(ctx, policy)
+                if finished is not None:
+                    return finished
         elif window.stage is not SemanticWindowStage.CLAIMED:
             await self.synchronize_context_file(ctx, allow_user_edit=False)
         if window is None:
@@ -845,6 +856,60 @@ class ProjectSemanticProcessor(BaseJob):
                 failure_stage="context_update",
             )
             return JobResult(success=False, summary="Semantic Context stage failed")
+
+    async def _finish_forgetting(
+        self, ctx: JobContext, policy: IngestionPolicy
+    ) -> JobResult | None:
+        """Finish every forget between windows, before new conversation.
+
+        A forget made in the app or the API has no window of its own, and a
+        Context model may keep a block a forgotten message supports; erasure
+        waits on both. This drops those blocks from current Context, then
+        rewrites what was drawn from the forgotten messages. A failure backs
+        off and never holds back new conversation: this returns None, so the
+        run goes on to claim a window, unless it drained the window it made.
+        """
+
+        if self._now_ms() < self._forget_retry_at_ms:
+            return None
+        try:
+            work = await self.knowledge_store.get_forget_cleanup_work(
+                user_name=ctx.user_name, project_id=ctx.project_id
+            )
+            if not work["block_ids"] and not work["pending"]:
+                return None
+            if work["block_ids"]:
+                await self._context_projection.remove_forgotten_blocks(
+                    user_name=ctx.user_name,
+                    project_id=ctx.project_id,
+                    ingestion_policy=policy,
+                    block_ids=frozenset(work["block_ids"]),
+                )
+            await self._forget_in_episodes(ctx)
+        except Exception as exc:
+            retry = self._settings.semantic_window_retry
+            delay = min(
+                retry.max_backoff_seconds,
+                retry.initial_backoff_seconds * 2 ** min(self._forget_failures, 16),
+            )
+            self._forget_failures += 1
+            self._forget_retry_at_ms = self._now_ms() + delay * 1000
+            logger.warning(
+                "Forget cleanup deferred {}s for project {}: {}",
+                delay, ctx.project_id, exc,
+            )
+        else:
+            self._forget_failures = 0
+        # Removing blocks committed a Context revision in its own window,
+        # which finishes before any new conversation is claimed.
+        window = await self.knowledge_store.get_active_project_semantic_window(
+            user_name=ctx.user_name, project_id=ctx.project_id
+        )
+        if window is not None:
+            return await self._drain_window(window, ctx)
+        # Go on to claim a window: a request whose cleanup cannot complete
+        # yet must not hold back new conversation.
+        return None
 
     async def _forget_in_episodes(self, ctx: JobContext) -> None:
         """Rewrite every Episode linked to a message forgotten since its last

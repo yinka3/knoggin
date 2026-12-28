@@ -26,6 +26,15 @@ _ASSISTANT_EXCHANGE_OUTCOMES = frozenset({"assistant_final", "clarification"})
 
 
 @dataclass(frozen=True, slots=True)
+class ForgetOutcome:
+    """One recorded forget request: what it forgot and the Context blocks it named."""
+
+    forget_id: UUID
+    message_ids: tuple[int, ...]
+    block_ids: tuple[UUID, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class MessageAcceptance:
     """The canonical result of accepting a user-message request."""
 
@@ -69,31 +78,83 @@ class MessageLifecycleWriter:
         ``block_ids`` or a version it replaced, forgotten with their whole
         exchanges; return what was newly forgotten.
 
-        A reply can repeat what its question said, so forgetting either half
-        forgets both. Repeating a request changes nothing.
+        ``message_ids`` are the user messages that asked, found by the Context
+        model in conversation. A reply can repeat what its question said, so
+        forgetting either half forgets both. Repeating a request changes nothing.
         """
 
         if not values and not message_ids and not block_ids:
             return []
+        if not message_ids:
+            raise ValueError("Forgetting requires a request message")
+        outcome = await self._forget(
+            user_name=user_name, project_id=project_id, origin="conversation",
+            values=values, request_ids=tuple(sorted(set(message_ids))),
+            message_ids=message_ids, block_ids=block_ids,
+        )
+        return [] if outcome is None else list(outcome.message_ids)
+
+    async def forget_on_request(
+        self,
+        *,
+        user_name: str,
+        project_id: str,
+        values: tuple[str, ...] = (),
+        message_ids: tuple[int, ...] = (),
+        block_ids: tuple[UUID, ...] = (),
+    ) -> ForgetOutcome | None:
+        """Forget what the user chose in the app or the API, with no model.
+
+        The same reach as a request made in conversation: messages holding a
+        value, the given messages, and the messages behind the given Context
+        blocks, each with its whole exchange. Current Context blocks holding a
+        value are named too, so the semantic job removes them from Context.
+        Returns None when nothing matched; a given block that is not in
+        current Context is refused.
+        """
+
+        if not values and not message_ids and not block_ids:
+            raise ValueError("Say what to forget: values, messages, or Context blocks")
+        return await self._forget(
+            user_name=user_name, project_id=project_id, origin="user",
+            values=values, request_ids=(), message_ids=message_ids,
+            block_ids=block_ids,
+        )
+
+    async def _forget(
+        self,
+        *,
+        user_name: str,
+        project_id: str,
+        origin: str,
+        values: tuple[str, ...],
+        request_ids: tuple[int, ...],
+        message_ids: tuple[int, ...],
+        block_ids: tuple[UUID, ...],
+    ) -> ForgetOutcome | None:
         # An empty or tiny value would match nearly every message.
         if any(len(value.strip()) < 3 for value in values):
             raise ValueError("Forget values must be at least 3 characters")
-        if not message_ids:
-            raise ValueError("Forgetting requires a request message")
         async with self.client.transaction() as cur:
+            if origin == "user":
+                block_ids = await self._current_blocks_to_forget(
+                    cur, project_id=project_id, values=values, block_ids=block_ids
+                )
             await cur.execute(
                 """INSERT INTO project_forget_records (
-                       forget_id, project_id, user_name, request_message_ids, values, block_ids
-                   ) SELECT %s, %s, %s, %s, %s, %s
+                       forget_id, project_id, user_name, request_message_ids, values,
+                       block_ids, origin
+                   ) SELECT %s, %s, %s, %s, %s, %s, %s
                    WHERE EXISTS (SELECT 1 FROM projects WHERE project_id = %s AND user_name = %s)
-                   ON CONFLICT (project_id, request_message_ids) DO NOTHING
+                   ON CONFLICT (project_id, request_message_ids)
+                       WHERE origin = 'conversation' DO NOTHING
                    RETURNING forget_id""",
-                (uuid4(), project_id, user_name, sorted(set(message_ids)), list(values),
-                 list(block_ids), project_id, user_name),
+                (uuid4(), project_id, user_name, list(request_ids), list(values),
+                 list(block_ids), origin, project_id, user_name),
             )
             record = await cur.fetchone()
             if record is None:
-                return []
+                return None
             await cur.execute(
                 """
                 WITH RECURSIVE versions AS (
@@ -152,6 +213,17 @@ class MessageLifecycleWriter:
                 },
             )
             forgotten = [int(row["message_id"]) for row in await cur.fetchall()]
+            if origin == "user" and not forgotten:
+                if not await self._names_new_blocks(
+                    cur, project_id=project_id, forget_id=record["forget_id"],
+                    block_ids=block_ids,
+                ):
+                    # Nothing new matched: keep no record of a request that did nothing.
+                    await cur.execute(
+                        "DELETE FROM project_forget_records WHERE forget_id = %s",
+                        (record["forget_id"],),
+                    )
+                    return None
             if forgotten:
                 await cur.execute(
                     """
@@ -219,7 +291,68 @@ class MessageLifecycleWriter:
                    WHERE forget_id = %s""",
                 (forgotten, project_id, forgotten, record["forget_id"]),
             )
-        return forgotten
+        return ForgetOutcome(
+            forget_id=record["forget_id"],
+            message_ids=tuple(forgotten),
+            block_ids=tuple(block_ids),
+        )
+
+    @staticmethod
+    async def _names_new_blocks(
+        cur, *, project_id: str, forget_id: UUID, block_ids: tuple[UUID, ...]
+    ) -> bool:
+        """True when some block is named by no earlier request."""
+
+        if not block_ids:
+            return False
+        await cur.execute(
+            """SELECT EXISTS (
+                   SELECT 1 FROM unnest(%s::uuid[]) AS named(block_id)
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM project_forget_records AS earlier
+                       WHERE earlier.project_id = %s AND earlier.forget_id <> %s
+                         AND named.block_id = ANY(earlier.block_ids))
+               ) AS new""",
+            (list(block_ids), project_id, forget_id),
+        )
+        row = await cur.fetchone()
+        return bool(row and row["new"])
+
+    @staticmethod
+    async def _current_blocks_to_forget(
+        cur, *, project_id: str, values: tuple[str, ...], block_ids: tuple[UUID, ...]
+    ) -> tuple[UUID, ...]:
+        """The given blocks, which must be in current Context, and every
+        current block whose text holds one of ``values``."""
+
+        await cur.execute(
+            """
+            SELECT membership.block_id,
+                   membership.block_id = ANY(%(block_ids)s::uuid[]) AS named
+            FROM public.project_contexts AS root
+            JOIN public.project_context_revision_blocks AS membership
+              ON membership.project_id = root.project_id
+             AND membership.revision_id = root.current_revision_id
+            JOIN public.project_context_blocks AS block
+              ON block.project_id = membership.project_id
+             AND block.block_id = membership.block_id
+            WHERE root.project_id = %(project_id)s
+              AND (
+                  membership.block_id = ANY(%(block_ids)s::uuid[])
+                  OR EXISTS (
+                      SELECT 1 FROM unnest(%(values)s::text[]) AS value
+                      WHERE strpos(lower(block.markdown), lower(value)) > 0
+                  )
+              )
+            ORDER BY membership.block_id
+            """,
+            {"project_id": project_id, "block_ids": list(block_ids), "values": list(values)},
+        )
+        rows = await cur.fetchall()
+        named = {row["block_id"] for row in rows if row["named"]}
+        if named != set(block_ids):
+            raise LookupError("Context block not found in current Context")
+        return tuple(row["block_id"] for row in rows)
 
     async def complete_forget_cleanup(self, *, user_name: str, project_id: str) -> None:
         await self.client.execute(

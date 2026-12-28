@@ -193,6 +193,12 @@ class KnowledgeStore:
     async def forget_messages(self, **kwargs) -> list[int]:
         return await self._message_lifecycle_writer.forget_messages(**kwargs)
 
+    async def forget_on_request(self, **kwargs):
+        return await self._message_lifecycle_writer.forget_on_request(**kwargs)
+
+    async def get_forget_cleanup_work(self, **kwargs) -> dict:
+        return await self._forget_reader.get_forget_cleanup_work(**kwargs)
+
     async def get_episodes_with_forgotten_sources(self, **kwargs) -> list[dict]:
         return await self._episode_reader.get_episodes_with_forgotten_sources(**kwargs)
 
