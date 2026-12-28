@@ -18,7 +18,7 @@ from core.knowledge.db.writers.global_entity_merge_writer import (
 )
 from core.knowledge.db.writers.maintenance_review_writer import MaintenanceReviewWriter
 from core.knowledge.entity.merge_advisor import EntityMergeAdvisor
-from core.knowledge.entity.name_words import name_words, words_cover
+from core.knowledge.entity.name_words import generic_only, name_words, words_cover
 from core.knowledge.maintenance.maintenance_reviews import (
     EntityContextMergeChoice,
     EntityMergePlan,
@@ -39,7 +39,12 @@ def name_form_pairs(names: dict[int, str]) -> list[tuple[int, int]]:
     """Pairs of entities, lower id first, one of whose names is a shorter form
     of the other's ("P. Raman" and "Priya Raman"), or that have the same
     words. Only names sharing a word are compared, and not on a word so
-    common that most names would pair on it."""
+    common that most names would pair on it.
+
+    A generic name ("the team", "the clinic") is paired only when the names
+    it is a form of are one thing: "the clinic" pairs with the user's one
+    clinic, but "the team" is left alone when there are several teams.
+    """
 
     words = {
         entity_id: {word for word in name_words(name) if len(word) > 1}
@@ -67,7 +72,37 @@ def name_form_pairs(names: dict[int, str]) -> list[tuple[int, int]]:
                 or words_cover(second, first)
             ):
                 pairs.add((entity_id, other))
-    return sorted(pairs)
+    return sorted(pairs - _generic_pairs_that_fit_several(names, pairs))
+
+
+def _generic_pairs_that_fit_several(
+    names: dict[int, str], pairs: set[tuple[int, int]]
+) -> set[tuple[int, int]]:
+    """The pairs in which a generic name is a form of names that are not one
+    thing, where the names it fits do not all pair with one another."""
+
+    fits: dict[int, set[int]] = {}
+    for a, b in pairs:
+        if name_words(names[a]) == name_words(names[b]):
+            continue
+        for short, other in ((a, b), (b, a)):
+            if generic_only(names[short]) and words_cover(names[short], names[other]):
+                fits.setdefault(short, set()).add(other)
+    dropped: set[tuple[int, int]] = set()
+    for short, others in fits.items():
+        group = {other: other for other in others}
+
+        def root(entity_id: int) -> int:
+            while group[entity_id] != entity_id:
+                entity_id = group[entity_id]
+            return entity_id
+
+        for a, b in pairs:
+            if a in group and b in group:
+                group[root(a)] = root(b)
+        if len({root(other) for other in others}) > 1:
+            dropped.update((min(short, other), max(short, other)) for other in others)
+    return dropped
 
 
 class EntityMaintenanceService:

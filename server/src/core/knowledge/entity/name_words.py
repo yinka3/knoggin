@@ -22,12 +22,34 @@ NAME_FILLERS = frozenset({
 })
 # A word this close to one of the other name's words counts as it (a typo).
 _SAME_WORD_RATIO = 85
+# Words that say what kind of thing a name is, not which one: "the team" fits
+# every team. A rough list; checked on sample names it caught every pair a
+# generic name wrongly made.
+GENERIC_WORDS = frozenset("""
+team group squad crew staff department dept unit ward office branch
+project plan initiative program programme roadmap
+meeting call sync standup review retro session workshop catchup check-in
+event party trip visit shift class course lecture lesson exam
+company client customer vendor supplier partner firm org organization organisation agency
+manager boss lead board committee council
+app site website server database system service tool platform repo
+doc document report spec draft notes sheet spreadsheet deck file
+deadline launch release milestone budget contract invoice order
+market stall shop store kitchen clinic hospital school house home
+""".split())
 
 
 def name_words(name: str) -> List[str]:
     """A name's words, casefolded, without filler words."""
 
     return [word for word in re.findall(r"\w+", name.casefold()) if word not in NAME_FILLERS]
+
+
+def generic_only(name: str) -> bool:
+    """Whether a name has no word that tells one thing of its kind from
+    another ("the team", "our project", "the review")."""
+
+    return not any(len(word) > 1 and word not in GENERIC_WORDS for word in name_words(name))
 
 
 def words_cover(mention: str, name: str) -> bool:
@@ -69,4 +91,4 @@ def words_cover(mention: str, name: str) -> bool:
     return True
 
 
-__all__ = ["NAME_FILLERS", "name_words", "words_cover"]
+__all__ = ["GENERIC_WORDS", "NAME_FILLERS", "generic_only", "name_words", "words_cover"]
