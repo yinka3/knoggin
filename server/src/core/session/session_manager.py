@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
-from psycopg import sql
 
 from common.schema.agent.tool_names import get_configurable_tool_names, tool_groups
 from common.schema.document import (
@@ -16,7 +15,9 @@ from common.schema.document import (
 from common.schema.session_input import SessionMetadataInput
 from common.utils.json_utils import safe_json_loads
 from common.utils.time_utils import get_now_iso
+from core.knowledge.db.readers.session_reader import SessionReader
 from core.knowledge.db.writers.session_deletion_writer import SessionDeletionWriter
+from core.knowledge.db.writers.session_writer import SessionWriter
 from core.project.project_manager import ProjectManager
 from core.session.background_tasks import BackgroundTasks
 from core.session.document_batch_notices import DocumentBatchNotices
@@ -63,6 +64,15 @@ class SessionManager:
         self.background_tasks = BackgroundTasks(self, config_manager)
         self.document_notices = DocumentBatchNotices(self, config_manager)
         self.tool_handoffs = ToolHandoffs(self, config_manager)
+
+    # Built on use, from whichever client the manager holds now.
+    @property
+    def _session_reader(self) -> SessionReader:
+        return SessionReader(self.pg)
+
+    @property
+    def _session_writer(self) -> SessionWriter:
+        return SessionWriter(self.pg)
 
     async def resume_background_work(self) -> None:
         """Recover interrupted work before exposing resumed sessions."""
@@ -114,14 +124,7 @@ class SessionManager:
 
     async def list_sessions(self) -> Dict[str, dict]:
         try:
-            query = """
-                SELECT session_id, project_id, model, agent_id, enabled_tools,
-                       document_focus, status, created_at, last_active_at
-                FROM public.sessions
-                WHERE user_name = %(user_name)s
-                  AND status = 'open'
-            """
-            rows = await self.pg.fetch_all(query, {"user_name": self.user_name})
+            rows = await self._session_reader.list_open_sessions(user_name=self.user_name)
 
             result = {}
             for row in rows:
@@ -161,10 +164,8 @@ class SessionManager:
     async def _hard_delete_failed_session(self, session_id: str) -> None:
         """Remove a partially created session instead of preserving a tombstone."""
 
-        await self.pg.execute(
-            "DELETE FROM public.sessions "
-            "WHERE user_name = %(user_name)s AND session_id = %(session_id)s",
-            {"user_name": self.user_name, "session_id": session_id},
+        await self._session_writer.delete_unfinished_session(
+            user_name=self.user_name, session_id=session_id
         )
 
     async def _retry_bootstrap_cleanup(self, session_id: str) -> None:
@@ -248,23 +249,13 @@ class SessionManager:
                 json.dumps(enabled_tools) if enabled_tools is not None else None
             )
 
-            query = """
-                INSERT INTO public.sessions (
-                    session_id, user_name, project_id, model, agent_id, enabled_tools, status
-                ) VALUES (
-                    %(session_id)s, %(user_name)s, %(project_id)s, %(model)s, %(agent_id)s, %(enabled_tools)s, 'open'
-                )
-            """
-            await self.pg.execute(
-                query,
-                {
-                    "session_id": session_id,
-                    "user_name": self.user_name,
-                    "project_id": project_id,
-                    "model": model,
-                    "agent_id": agent_id,
-                    "enabled_tools": tools_json,
-                },
+            await self._session_writer.insert_session(
+                session_id=session_id,
+                user_name=self.user_name,
+                project_id=project_id,
+                model=model,
+                agent_id=agent_id,
+                enabled_tools=tools_json,
             )
             persisted = True
 
@@ -324,20 +315,11 @@ class SessionManager:
         if active_session is not None:
             return active_session
 
-        query = """
-            SELECT project_id, model, agent_id, enabled_tools, document_focus
-            FROM public.sessions
-            WHERE user_name = %(user_name)s
-              AND session_id = %(session_id)s
-              AND status = 'open'
-        """
-        rows = await self.pg.fetch_all(
-            query,
-            {"user_name": self.user_name, "session_id": session_id},
+        metadata = await self._session_reader.open_session_settings(
+            user_name=self.user_name, session_id=session_id
         )
-        if not rows:
+        if metadata is None:
             return None
-        metadata = rows[0]
 
         project_id = metadata.get("project_id")
         if not project_id:
@@ -387,16 +369,8 @@ class SessionManager:
             )
             if recovered_steers:
                 project_state.signal_semantic_work()
-            update_query = """
-                UPDATE public.sessions
-                SET last_active_at = now()
-                WHERE user_name = %(user_name)s
-                  AND session_id = %(session_id)s
-                  AND status = 'open'
-            """
-            updated = await self.pg.execute(
-                update_query,
-                {"user_name": self.user_name, "session_id": session_id},
+            updated = await self._session_writer.touch(
+                user_name=self.user_name, session_id=session_id
             )
             if updated != 1:
                 raise RuntimeError("Session disappeared while resuming")
@@ -537,19 +511,11 @@ class SessionManager:
         if not cols:
             return {}
 
-        stmt = sql.SQL(
-            "UPDATE public.sessions SET {fields} WHERE user_name = %s AND session_id = %s AND status = 'open'"
-        ).format(
-            fields=sql.SQL(", ").join(
-                sql.SQL("{} = %s").format(sql.Identifier(k)) for k in cols
-            )
-        )
         async with self._lifecycle_lock:
             if self._closed or self._closing:
                 raise RuntimeError("SessionManager is shutting down")
-            updated = await self.pg.execute(
-                stmt,
-                [*cols.values(), self.user_name, session_id],
+            updated = await self._session_writer.update_columns(
+                user_name=self.user_name, session_id=session_id, values=cols
             )
             if updated != 1:
                 raise FileNotFoundError("Session not found")
@@ -582,22 +548,14 @@ class SessionManager:
         session_id: str,
     ) -> Optional[dict]:
         """Return validated persisted document focus without resuming a session."""
-        query = """
-            SELECT document_focus
-            FROM public.sessions
-            WHERE user_name = %(user_name)s
-              AND session_id = %(session_id)s
-              AND status = 'open'
-        """
-        rows = await self.pg.fetch_all(
-            query, {"user_name": self.user_name, "session_id": session_id}
+        row = await self._session_reader.document_focus(
+            user_name=self.user_name, session_id=session_id
         )
-
-        if not rows:
+        if row is None:
             raise FileNotFoundError("Session not found")
-        if not rows[0].get("document_focus"):
+        if not row.get("document_focus"):
             return None
-        focus = rows[0]["document_focus"]
+        focus = row["document_focus"]
 
         if isinstance(focus, str):
             focus = safe_json_loads(focus)
@@ -641,14 +599,10 @@ class SessionManager:
                 )
             )
 
-            query = "UPDATE public.sessions SET document_focus = %(focus)s WHERE user_name = %(user_name)s AND session_id = %(session_id)s AND status = 'open'"
-            updated = await self.pg.execute(
-                query,
-                {
-                    "focus": json.dumps(focus),
-                    "user_name": self.user_name,
-                    "session_id": session_id,
-                },
+            updated = await self._session_writer.set_document_focus(
+                user_name=self.user_name,
+                session_id=session_id,
+                focus=json.dumps(focus),
             )
             if updated != 1:
                 raise FileNotFoundError("Session not found")
@@ -657,21 +611,11 @@ class SessionManager:
 
     async def clear_document_focus(self, session_id: str) -> bool:
         """Remove persisted focus while preserving all other session metadata."""
-        query = """
-            UPDATE public.sessions
-            SET document_focus = NULL
-            WHERE user_name = %(user_name)s
-              AND session_id = %(session_id)s
-              AND status = 'open'
-            RETURNING session_id
-        """
-        # We simulate returning by checking row count, but psycopg returns rowcount
         async with self._lifecycle_lock:
             if self._closed or self._closing:
                 raise RuntimeError("SessionManager is shutting down")
-            rowcount = await self.pg.execute(
-                query,
-                {"user_name": self.user_name, "session_id": session_id},
+            rowcount = await self._session_writer.clear_document_focus(
+                user_name=self.user_name, session_id=session_id
             )
             if rowcount == 0:
                 raise FileNotFoundError("Session not found")
