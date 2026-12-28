@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 
 from common.exceptions import ToolExecutionError
+from common.host_run_paths import host_run_part
 from core.knowledge.documents.constants import SENSITIVE_FILE_PATTERNS
 from core.knowledge.documents.scanning import matches_pattern, normalize_relative_path
 from core.project.project_files import (
@@ -48,6 +49,13 @@ def _editable_path(path: str) -> str:
     if is_controlled_context_file(normalized):
         raise PermissionError(
             f"{CONTEXT_FILE_PATH} is managed through the controlled Context importer"
+        )
+    if (part := host_run_part(normalized)) is not None:
+        # Hooks, editor tasks and the like run on the user's machine, outside
+        # the sandbox, so a write there could run code the user never saw.
+        raise PermissionError(
+            f"Agents cannot change {part}: what it holds can run on the user's "
+            "machine. The user can change it themselves."
         )
     return normalized
 

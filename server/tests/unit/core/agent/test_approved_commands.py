@@ -96,6 +96,8 @@ def test_arguments_fill_whole_argv_elements_only():
 
     assert argv[-1] == "colorama==0.4.6" and argv[:2] == ["sh", "-c"]
     assert "colorama" not in argv[2]  # the script reads it as "$1"
+    # Building a source package would run its setup code with network.
+    assert "--only-binary :all:" in argv[2]
     assert template.describe(checked) == "pip install colorama==0.4.6"
     with pytest.raises(ValueError, match="Choose one of: pip_install"):
         get_approved_command("delete_path")

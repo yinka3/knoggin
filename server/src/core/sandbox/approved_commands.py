@@ -164,10 +164,11 @@ cp -a --remove-destination /tmp/knoggin-npm-install/node_modules/. /home/sandbox
 # half-copied package. The copy hard-links unchanged files (no extra disk), and
 # --remove-destination replaces files instead of writing through those links.
 # SandboxManager finishes or undoes a swap cut off between the renames.
+# Wheels only: building a source package runs its setup code, here with network.
 _PIP_SCRIPT = r"""set -e
 home=/home/sandbox
 python -I -m pip --isolated install --no-input --disable-pip-version-check \
-    --no-cache-dir --index-url https://pypi.org/simple \
+    --no-cache-dir --index-url https://pypi.org/simple --only-binary :all: \
     --target /tmp/knoggin-python-install "$1"
 rm -rf "$home/.python-next" "$home/.python-old"
 mkdir -p "$home/python"
@@ -223,7 +224,8 @@ NETWORK_COMMANDS: tuple[CommandTemplate, ...] = (
     CommandTemplate(
         "pip_install",
         "Install one exact-version Python package into /home/sandbox/python, "
-        "which every later command can import.",
+        "which every later command can import. Only prebuilt wheels install, "
+        "so no package code runs during the install.",
         "pip install {package}", ("sh", "-c", _PIP_SCRIPT, "install", "{package}"),
         {"package": _PIP_PACKAGE},
     ),

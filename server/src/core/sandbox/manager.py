@@ -16,6 +16,7 @@ from uuid import uuid4
 from loguru import logger
 
 from common import credential_store
+from common.host_run_paths import host_run_part
 from common.schema.settings import ContainerRuntimeSettings, WorkspaceCommandSettings
 from core.sandbox import services
 from core.sandbox.profiles import profile_image
@@ -94,6 +95,69 @@ def _require_plain_path(project_root: Path, path: str) -> None:
             raise ValueError(f"The focused path {path} goes through a link")
     if not current.exists():
         raise ValueError(f"The focused path {path} does not exist")
+
+
+def _host_run_binds(project_root: Path, host_root: Path, project_id: str, path: str) -> list[str]:
+    """Read-only mounts over the hooks, editor folders and the like in the
+    top level of one writable mount (``path``, project-relative), so a
+    command cannot plant code that runs later on the user's machine.
+
+    A path that is itself such a folder, or inside one, is mounted read-only
+    whole by the caller. Links are left alone: one is a file inside the
+    writable mount, and its target is not under the project.
+    """
+
+    folder = project_root / path
+    binds = []
+    for entry in sorted(folder.iterdir()) if folder.is_dir() else ():
+        if host_run_part(entry.name) is None or entry.is_symlink():
+            continue
+        relative = f"{path}/{entry.name}"
+        binds.append(f"{host_root / project_id / relative}:/workspaces/{relative}:ro")
+    return binds
+
+
+def _writable_mounts(
+    workspaces: dict, visible_paths: list[str] | None
+) -> list[str]:
+    """The project-relative folders a command container mounts writable."""
+
+    writable = [name for name, settings in sorted(workspaces.items()) if not settings["read_only"]]
+    if visible_paths is None:
+        return writable
+    return [
+        path for path in visible_paths
+        if path.split("/", 1)[0] in writable and host_run_part(path) is None
+    ]
+
+
+def _host_run_entries(project_root: Path, mounts: list[str]) -> set[str]:
+    found = set()
+    for path in mounts:
+        folder = project_root / path
+        for entry in folder.iterdir() if folder.is_dir() and not folder.is_symlink() else ():
+            if host_run_part(entry.name) is not None:
+                found.add(f"{path}/{entry.name}")
+    return found
+
+
+def _set_aside_new_host_run_entries(
+    project_root: Path, mounts: list[str], before: set[str]
+) -> list[str]:
+    """Move hooks, editor folders and the like that a command created out of
+    the workspace, into the project's .sandbox/blocked, where nothing runs
+    them. Moved, not deleted, in case the user made one meanwhile."""
+
+    created = sorted(_host_run_entries(project_root, mounts) - before)
+    if not created:
+        return []
+    blocked = project_root / ".sandbox" / "blocked" / uuid4().hex
+    for relative in created:
+        target = blocked / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(project_root / relative, target)
+    logger.warning("Set aside {} created by a sandbox command: {}", created, blocked)
+    return created
 
 
 def _recover_sandbox_homes(library_root: Path) -> None:
@@ -559,6 +623,9 @@ class SandboxManager:
             config = await self._workspace_config(
                 project_id, project, "command", visible_paths=visible_paths,
             )
+            project_root = self.library_root / project_id
+            writable = _writable_mounts(project["workspaces"], visible_paths)
+            host_run_before = _host_run_entries(project_root, writable)
             container_cwd = self._container_cwd(project_id, workspace, relative_cwd)
             runtime = self._runtime
             container_id = await runtime.create_container(
@@ -578,7 +645,21 @@ class SandboxManager:
                     await runtime.remove(container_id, force=True)
                 finally:
                     await self._clear_temporary_storage(project_id)
+            # A mount cannot cover a folder that did not exist when the
+            # container started, so one made by this command is moved out.
+            set_aside = _set_aside_new_host_run_entries(project_root, writable, host_run_before)
             self._last_used[project_id] = self._clock()
+            if set_aside:
+                result = {
+                    **result,
+                    "set_aside": set_aside,
+                    "stderr": (result.get("stderr") or "") + (
+                        "\n[Knoggin] Moved out of the workspace: "
+                        + ", ".join(set_aside)
+                        + ". Agents cannot create these, since what they hold runs "
+                        "on the user's machine. The user can create them."
+                    ),
+                }
             return {
                 **result,
                 "workspace": workspace,
@@ -969,6 +1050,8 @@ class SandboxManager:
             mode = "ro" if settings["read_only"] else "rw"
             if visible_paths is None:
                 binds.append(f"{host_root / project_id / name}:/workspaces/{name}:{mode}")
+                if mode == "rw":
+                    binds.extend(_host_run_binds(project_root, host_root, project_id, name))
                 continue
             # A restrictive focus: mount only the focused paths of this
             # workspace, keeping its mode, so commands cannot read the rest.
@@ -976,7 +1059,10 @@ class SandboxManager:
                 if path.split("/", 1)[0] != name:
                     continue
                 _require_plain_path(project_root, path)
-                binds.append(f"{host_root / project_id / path}:/workspaces/{path}:{mode}")
+                path_mode = "ro" if host_run_part(path) is not None else mode
+                binds.append(f"{host_root / project_id / path}:/workspaces/{path}:{path_mode}")
+                if path_mode == "rw":
+                    binds.extend(_host_run_binds(project_root, host_root, project_id, path))
 
         binds.extend([
             f"{host_root / project_id / '.sandbox' / 'home'}:/home/sandbox:rw",

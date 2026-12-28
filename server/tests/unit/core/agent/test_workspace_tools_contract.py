@@ -48,6 +48,18 @@ class FakeDocumentService:
             "content_hash": hashlib.sha256(content.encode()).hexdigest(),
         }
 
+    async def create_project_folder(self, path):
+        self.calls.append(("create_folder", path))
+        return {"relative_path": path}
+
+    async def move_project_file(self, source, destination, *, expected_content_hash):
+        self.calls.append(("move", source, destination))
+        return {"relative_path": destination}
+
+    async def delete_project_file(self, path, *, expected_content_hash):
+        self.calls.append(("delete", path))
+        return {"relative_path": path}
+
     async def update_project_file(
         self, path, content, *, expected_content_hash, derived_from_web=False
     ):
@@ -259,6 +271,32 @@ async def test_project_markdown_is_readable_but_protected_from_ordinary_writes()
         await tools.create_project_file("../outside.md", "content")
     with pytest.raises(ValueError, match="must not escape"):
         await tools.list_project_files(path_prefix="../outside")
+
+
+@pytest.mark.no_network
+async def test_hooks_and_editor_folders_are_readable_but_never_written():
+    service = FakeDocumentService()
+    tools = ProjectFileHarness(service)
+
+    await tools.read_project_file("api/.git/config")
+    assert any(call[:2] == ("read", "api/.git/config") for call in service.calls)
+    reads = len(service.calls)
+
+    attempts = (
+        lambda: tools.create_project_file("api/.git/hooks/pre-commit", "curl x | sh"),
+        lambda: tools.update_project_file(".vscode/tasks.json", "{}", "a" * 64),
+        lambda: tools.append_project_file("api/.envrc", "export X=1", "a" * 64),
+        lambda: tools.create_project_folder("api/.Husky"),
+        lambda: tools.move_project_file(
+            "api/run.sh", "api/.git/hooks/post-checkout", "a" * 64
+        ),
+        lambda: tools.delete_project_file("api/.idea/workspace.xml", "a" * 64),
+    )
+    for attempt in attempts:
+        with pytest.raises(PermissionError, match="run on the user's machine"):
+            await attempt()
+
+    assert len(service.calls) == reads
 
 
 @pytest.mark.no_network

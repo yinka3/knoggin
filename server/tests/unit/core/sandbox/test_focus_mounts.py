@@ -6,7 +6,12 @@ import pytest
 from common.schema.settings import ContainerRuntimeSettings, WorkspaceCommandSettings
 from core.agent.tools.commands import WorkspaceCommandTools
 from core.agent.tools.search import DocumentSearchTools
-from core.sandbox.manager import SandboxManager, _checked_visible_paths
+from core.sandbox.manager import (
+    SandboxManager,
+    _checked_visible_paths,
+    _set_aside_new_host_run_entries,
+    _writable_mounts,
+)
 
 WORKSPACES = {"api": {"read_only": False}, "docs": {"read_only": True}}
 
@@ -97,3 +102,67 @@ def test_only_a_restrictive_focus_limits_what_commands_see(focus, expected):
 @pytest.mark.no_network
 def test_focus_paths_inside_the_workspace_are_kept_normalized():
     assert _checked_visible_paths(["api/src/", "api/main.py"], "api") == ["api/src", "api/main.py"]
+
+
+@pytest.mark.no_network
+def test_hooks_and_editor_folders_in_a_writable_mount_are_read_only(tmp_path):
+    api = tmp_path / "p1" / "api"
+    (api / ".git" / "hooks").mkdir(parents=True)
+    (api / ".VSCode").mkdir()
+    (api / ".envrc").write_text("export X=1")
+    (api / "src").mkdir()
+    (tmp_path / "p1" / "docs" / ".git").mkdir(parents=True)  # already read-only
+
+    targets = [":".join(bind.rsplit(":", 2)[-2:]) for bind in _binds(_manager(tmp_path), None)]
+
+    assert targets == [
+        "/workspaces/api:rw",
+        "/workspaces/api/.VSCode:ro",
+        "/workspaces/api/.envrc:ro",
+        "/workspaces/api/.git:ro",
+        "/workspaces/docs:ro",
+    ]
+
+    # A focus on a folder covers its own hooks; a focus inside one is read-only whole.
+    (api / "src" / ".git").mkdir()
+    targets = [
+        ":".join(bind.rsplit(":", 2)[-2:])
+        for bind in _binds(_manager(tmp_path), ["api/src", "api/.git/hooks"])
+    ]
+    assert targets == [
+        "/workspaces/api/src:rw",
+        "/workspaces/api/src/.git:ro",
+        "/workspaces/api/.git/hooks:ro",
+    ]
+
+
+@pytest.mark.no_network
+@pytest.mark.skipif(os.name != "posix", reason="symlinks need privileges on Windows")
+def test_a_linked_hook_folder_is_not_mounted_from_its_target(tmp_path):
+    (tmp_path / "outside").mkdir()
+    api = tmp_path / "p1" / "api"
+    api.mkdir(parents=True)
+    (api / ".git").symlink_to(tmp_path / "outside", target_is_directory=True)
+
+    targets = [":".join(bind.rsplit(":", 2)[-2:]) for bind in _binds(_manager(tmp_path), None)]
+
+    assert targets == ["/workspaces/api:rw", "/workspaces/docs:ro"]
+
+
+@pytest.mark.no_network
+def test_only_writable_focused_folders_are_checked_for_new_hook_folders(tmp_path):
+    project = tmp_path / "p1"
+    (project / "api" / "src").mkdir(parents=True)
+    (project / "docs").mkdir()
+    mounts = _writable_mounts(WORKSPACES, ["api/src", "api/.git/hooks", "docs/guide.md"])
+    assert mounts == ["api/src"]
+    assert _writable_mounts(WORKSPACES, None) == ["api"]
+
+    before = set()
+    (project / "api" / "src" / ".git").mkdir()
+    (project / "docs" / ".git").mkdir()  # read-only, so a command cannot have made it
+
+    assert _set_aside_new_host_run_entries(project, mounts, before) == ["api/src/.git"]
+    assert not (project / "api" / "src" / ".git").exists()
+    assert (project / "docs" / ".git").is_dir()
+    assert _set_aside_new_host_run_entries(project, mounts, before) == []
