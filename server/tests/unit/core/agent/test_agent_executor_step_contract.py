@@ -107,6 +107,7 @@ async def test_fallback_summary_bounds_accumulated_evidence(monkeypatch):
     executor.ctx.memory_budget = PromptMemoryBudget(input_tokens=4_000)
     executor.ctx.user_query = "Explain the finding"
     monkeypatch.setattr("core.agent.executor.build_evidence_context", lambda _ctx: "evidence " * 8_000)
+    monkeypatch.setattr("core.agent.executor_context.build_evidence_context", lambda _ctx: "evidence " * 8_000)
 
     assert await executor._generate_fallback_summary() == "summary"
     call = llm.calls[0]
@@ -263,7 +264,7 @@ async def test_step_forwards_standard_stream_events(monkeypatch):
         return ("SYSTEM PROMPT", "", "")
 
     monkeypatch.setattr(
-        "core.agent.executor.get_agent_prompt_parts",
+        "core.agent.executor_context.get_agent_prompt_parts",
         fake_agent_prompt,
     )
     executor = make_executor(llm)
@@ -356,7 +357,7 @@ async def test_step_forwards_selected_research_profile_to_prompt(monkeypatch):
         return ("SYSTEM PROMPT", "", "")
 
     monkeypatch.setattr(
-        "core.agent.executor.get_agent_prompt_parts",
+        "core.agent.executor_context.get_agent_prompt_parts",
         fake_agent_prompt,
     )
     executor = make_executor(
@@ -723,7 +724,8 @@ async def test_community_run_does_not_write_the_personal_brain(monkeypatch):
         def __init__(self, *_args, **_kwargs):
             stores.append(True)
 
-    monkeypatch.setattr("core.agent.executor.BrainStore", Store)
+    monkeypatch.setattr("core.agent.executor_capture.BrainStore", Store)
+    monkeypatch.setattr("core.agent.executor_context.BrainStore", Store)
     executor = AgentExecutor.__new__(AgentExecutor)
     executor.tools = SimpleNamespace(postgres=object())
     executor.ctx = SimpleNamespace(
@@ -748,7 +750,7 @@ async def test_tool_stream_is_closed_when_the_run_stops_mid_tool(monkeypatch):
         finally:
             closed.append(True)
 
-    monkeypatch.setattr("core.agent.executor.stream_tool_calls", fake_stream)
+    monkeypatch.setattr("core.agent.executor_tools.stream_tool_calls", fake_stream)
     executor = make_executor(StreamingLLM())
     stream = executor._execute_tools_sequential(
         [_ToolCall("search_knowledge_messages", {"query": "q"}, call_id="c1")], []

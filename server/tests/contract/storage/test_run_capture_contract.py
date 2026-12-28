@@ -183,7 +183,7 @@ async def test_a_captured_run_read_back_from_postgres_replays_to_the_same_prompt
     async def evidence_result(*_args):
         return {"data": [{"id": "message-1", "message": "Profile changed", "score": 0.9}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", evidence_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", evidence_result)
     executor = AgentExecutor(run, llm, SimpleNamespace(document_service=None), capture=capture)
     [event async for event in executor.execute()]
     monkeypatch.undo()

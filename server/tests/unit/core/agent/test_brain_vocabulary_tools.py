@@ -93,8 +93,9 @@ async def test_the_executor_records_a_runs_lessons_without_ever_failing_it(monke
                 raise RuntimeError("database down")
 
     outcome = BrainOutcome(tool_uses=[ToolUse("web", "search_web", 1, 1)])
-    monkeypatch.setattr("core.agent.executor.BrainStore", Store)
-    monkeypatch.setattr("core.agent.executor.derive_outcome", lambda run: outcome)
+    monkeypatch.setattr("core.agent.executor_capture.BrainStore", Store)
+    monkeypatch.setattr("core.agent.executor_context.BrainStore", Store)
+    monkeypatch.setattr("core.agent.executor_capture.derive_outcome", lambda run: outcome)
     executor = AgentExecutor.__new__(AgentExecutor)
     executor.tools = SimpleNamespace(postgres=object())
     executor.ctx = SimpleNamespace(

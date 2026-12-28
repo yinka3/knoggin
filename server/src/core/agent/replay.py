@@ -405,13 +405,14 @@ async def replay(
     divergence = None
     terminal = None
     with ExitStack() as stack:
-        stack.enter_context(patch("core.agent.executor.execute_tool", served))
+        stack.enter_context(patch("core.agent.executor_tools.execute_tool", served))
         stack.enter_context(patch(
             "core.agent.executor.format_document_focus_context",
             lambda *_args, **_kwargs: inputs.get("document_focus_context") or "",
         ))
         now = _recorded_now(inputs)
         stack.enter_context(patch("core.agent.executor.get_now", lambda: now))
+        stack.enter_context(patch("core.agent.executor_context.get_now", lambda: now))
         stream = executor.execute(user_timezone=inputs.get("timezone"))
         try:
             async for event in stream:

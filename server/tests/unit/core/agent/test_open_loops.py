@@ -173,8 +173,9 @@ async def test_the_executor_fires_loops_at_run_start_and_never_fails_on_them(mon
                 raise RuntimeError("database down")
             return fired
 
-    monkeypatch.setattr("core.agent.executor.OpenLoopStore", Store)
+    monkeypatch.setattr("core.agent.executor_context.OpenLoopStore", Store)
     monkeypatch.setattr("core.agent.executor.get_now", lambda: NOW)
+    monkeypatch.setattr("core.agent.executor_context.get_now", lambda: NOW)
 
     def executor(query="hi", community=False):
         instance = AgentExecutor.__new__(AgentExecutor)

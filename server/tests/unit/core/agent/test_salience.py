@@ -96,7 +96,7 @@ async def test_the_executor_shows_the_focus_and_records_citations_without_failin
                 raise RuntimeError("database down")
             calls.append(("cited", kwargs))
 
-    monkeypatch.setattr("core.agent.executor.SalienceStore", Store)
+    monkeypatch.setattr("core.agent.executor_context.SalienceStore", Store)
 
     def executor(community=False, message_id=41, cited=("message:p1:c:12", "entity:3")):
         instance = AgentExecutor.__new__(AgentExecutor)

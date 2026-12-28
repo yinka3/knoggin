@@ -351,7 +351,7 @@ async def test_a_run_with_visibility_renders_levels_and_records_each_decision(mo
     async def tool_result(*_args):
         return next(results)
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", tool_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", tool_result)
 
     events = [event async for event in executor.execute()]
 

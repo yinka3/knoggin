@@ -114,7 +114,8 @@ async def test_the_executor_loads_working_memory_and_never_fails_on_it(monkeypat
         async def project_labels(self, project_ids):
             return PROJECTS
 
-    monkeypatch.setattr("core.agent.executor.BrainStore", Store)
+    monkeypatch.setattr("core.agent.executor_capture.BrainStore", Store)
+    monkeypatch.setattr("core.agent.executor_context.BrainStore", Store)
 
     def executor(*, postgres=True, agent_id="agent-1"):
         instance = AgentExecutor.__new__(AgentExecutor)

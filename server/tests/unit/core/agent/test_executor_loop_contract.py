@@ -250,7 +250,7 @@ async def test_research_mode_loads_briefing_before_the_first_step(monkeypatch):
     async def searched_evidence(*_args):
         return {"data": [{"id": "message-1", "message": "SOURCE_FACT"}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", searched_evidence)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", searched_evidence)
 
     events = [event async for event in executor._execute_run()]
 
@@ -472,7 +472,7 @@ async def test_adaptive_tool_followup_loads_cached_briefing_once(monkeypatch):
     async def searched_evidence(*_args):
         return {"data": [{"id": "message-1", "message": "SCOPE_FACT"}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", searched_evidence)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", searched_evidence)
 
     events = [event async for event in executor._execute_run()]
 
@@ -505,6 +505,7 @@ async def test_llm_call_telemetry_records_briefing_cost_and_transition(monkeypat
         emitted.append((args, kwargs))
 
     monkeypatch.setattr("core.agent.executor.emit", capture_emit)
+    monkeypatch.setattr("core.agent.executor_tools.emit", capture_emit)
 
     await executor._emit_llm_call("architect", "high")
 
@@ -592,7 +593,7 @@ async def test_executor_loop_accumulates_context_across_reasoning_attempts(
             ]
         }
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fake_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fake_execute)
 
     events = [event async for event in executor._execute_run()]
 
@@ -759,7 +760,7 @@ async def test_final_synthesis_receives_each_admitted_evidence_kind(monkeypatch)
             }
         raise AssertionError(f"unexpected tool: {name}")
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fake_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fake_execute)
 
     events = [event async for event in executor._execute_run()]
 
@@ -847,7 +848,7 @@ async def test_final_synthesis_receives_episode_reversal_chronology(monkeypatch)
             }
         }
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", episode_reversal)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", episode_reversal)
 
     events = [event async for event in executor._execute_run()]
 
@@ -980,7 +981,7 @@ async def test_capacity_rejection_records_no_sources_and_allows_a_narrow_retry(
             ]
         }
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fake_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fake_execute)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1054,7 +1055,7 @@ async def test_accepted_unchanged_result_still_records_the_source_consultation(
     async def same_source(*_args):
         return result
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", same_source)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", same_source)
     for call in (
         ToolCall(
             "read_web_page",
@@ -1110,7 +1111,7 @@ async def test_executor_automatically_replans_after_empty_evidence(monkeypatch):
     async def empty_result(*_args):
         return {"data": []}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", empty_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", empty_result)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1140,7 +1141,7 @@ async def test_searching_an_empty_memory_ends_in_an_answer_not_the_attempt_limit
     async def empty_result(*_args):
         return {"data": []}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", empty_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", empty_result)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1274,7 +1275,7 @@ async def test_research_requires_read_content_after_document_listing(monkeypatch
             }
         raise AssertionError(f"unexpected tool: {name}")
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", document_results)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", document_results)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1356,7 +1357,7 @@ async def test_research_fallback_summarizes_grounded_evidence(monkeypatch):
             ]
         }
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", grounded_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", grounded_result)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1640,7 +1641,7 @@ async def test_deep_research_performs_one_gap_review_before_synthesis(monkeypatc
             ]
         }
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", primary_source)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", primary_source)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1703,7 +1704,7 @@ async def test_executor_reserves_one_synthesis_attempt_after_normal_budget(
             "data": [{"id": "message-1", "message": "Profile changed", "score": 0.9}]
         }
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", evidence_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", evidence_result)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1753,7 +1754,7 @@ async def test_synthesis_out_of_budget_keeps_the_submitted_answer(monkeypatch, c
     async def evidence_result(*_args):
         return {"data": [{"id": "message-1", "message": "Profile changed", "score": 0.9}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", evidence_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", evidence_result)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1803,7 +1804,7 @@ async def test_executor_replans_after_mixed_terminal_batch_without_dispatch(
         dispatched.append((name, args))
         return {"data": []}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fake_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fake_execute)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1906,7 +1907,7 @@ async def test_executor_rejects_hidden_synthesis_write_without_dispatch(monkeypa
             }
         return {"data": {"success": True}}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fake_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fake_execute)
 
     events = [event async for event in executor._execute_run()]
 
@@ -1975,7 +1976,7 @@ async def test_topic_context_evidence_triggers_final_synthesis(monkeypatch):
             }
         }
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", topic_context_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", topic_context_result)
 
     events = [event async for event in executor._execute_run()]
 
@@ -2004,7 +2005,7 @@ async def test_executor_loop_enforces_duplicate_tool_and_global_limits(
     async def fake_execute(_tools, _name, args):
         return {"data": [{"id": args["query"], "message": args["query"]}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fake_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fake_execute)
 
     results = []
     events = [
@@ -2050,7 +2051,7 @@ async def test_retryable_tool_failure_can_be_retried_with_the_same_arguments(
             )
         return {"data": [{"id": args["query"], "message": args["query"]}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", flaky_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", flaky_execute)
 
     def call(call_id):
         return ToolCall("search_knowledge_messages", {"query": "one"}, call_id=call_id)
@@ -2160,7 +2161,7 @@ async def test_executor_loop_normalizes_tool_exceptions(
             raise RuntimeError("backend exploded")
         return {"data": [{"id": "ok", "message": "usable"}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fake_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fake_execute)
 
     results = []
     events = [
@@ -2203,7 +2204,7 @@ async def test_executor_loop_timeout_keeps_run_scoped_tool_references(
         await asyncio.sleep(1)
         return {"data": []}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", slow_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", slow_execute)
 
     events = [
         event
@@ -2241,7 +2242,7 @@ async def test_executor_cancellation_keeps_run_scoped_tool_references(monkeypatc
             )
         ]
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", blocking_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", blocking_execute)
     task = asyncio.create_task(consume())
     await started.wait()
     task.cancel()
@@ -2379,7 +2380,7 @@ async def test_parallel_safe_reads_overlap_and_preserve_request_order(monkeypatc
         await release.wait()
         return {"data": [{"id": args["query"], "message": name}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", controlled_read)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", controlled_read)
     results = []
     events = []
 
@@ -2420,7 +2421,7 @@ async def test_one_parallel_read_failure_keeps_sibling_success(monkeypatch):
             raise ToolExecutionError("search_knowledge_messages", "one read failed")
         return {"data": [{"id": "kept", "message": "usable"}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", mixed_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", mixed_result)
     results = []
     events = [
         event
@@ -2470,7 +2471,7 @@ async def test_parallel_read_normalizes_timeout_and_internal_failures(
             raise failure
         return {"data": [{"id": "kept", "message": "usable"}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", mixed_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", mixed_result)
     results = []
     events = [
         event
@@ -2515,7 +2516,7 @@ async def test_brain_conflict_tells_the_model_how_to_recover(monkeypatch, calls)
             )
         return {"data": [{"id": "kept", "message": "usable"}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", conflicting)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", conflicting)
     results = []
     events = [event async for event in executor._execute_tools(calls, results)]
 
@@ -2543,7 +2544,7 @@ async def test_brain_conflict_without_a_revision_keeps_its_message(monkeypatch):
     async def conflicting(_tools, _name, _args):
         raise AgentBrainConflictError("Brain changed.", current_revision=None)
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", conflicting)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", conflicting)
     results = []
     _ = [
         event
@@ -2567,7 +2568,7 @@ async def test_file_conflict_keeps_the_generic_model_error(monkeypatch):
             "private path details", details={"current_revision": 7}
         )
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", conflicting)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", conflicting)
     results = []
     _ = [
         event
@@ -2601,8 +2602,9 @@ async def test_parallel_local_reference_failure_emits_the_same_diagnostic(monkey
     async def capture_emit(*args, **kwargs):
         diagnostics.append((args, kwargs))
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", mixed_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", mixed_result)
     monkeypatch.setattr("core.agent.executor.emit", capture_emit)
+    monkeypatch.setattr("core.agent.executor_tools.emit", capture_emit)
     events = [
         event
         async for event in executor._execute_tools(
@@ -2637,7 +2639,7 @@ async def test_parallel_read_reports_notebook_capacity_rejection(monkeypatch):
             ]
         }
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", result_for_query)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", result_for_query)
     results = []
     events = [
         event
@@ -2682,7 +2684,7 @@ async def test_parallel_batch_cancellation_awaits_every_child(monkeypatch):
         finally:
             finished += 1
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", blocked_read)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", blocked_read)
 
     async def consume():
         async for _ in executor._execute_tools(
@@ -2728,7 +2730,7 @@ async def test_parallel_batch_propagates_process_level_failures_and_cleans_up(
         finally:
             sibling_finished = True
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fatal_and_blocked)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fatal_and_blocked)
 
     async def consume():
         async for _ in executor._execute_tools(
@@ -2757,7 +2759,7 @@ async def test_feedback_errors_reach_the_model_without_ending_the_run(monkeypatc
     async def reject(_tools, name, _args):
         raise ToolExecutionError(name, "The quote for WR1 is not in what was read from it", {"nonfatal": True})
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", reject)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", reject)
     results = []
     events = [
         event
@@ -2784,7 +2786,7 @@ async def test_events_a_tool_sends_while_running_reach_the_run_stream(monkeypatc
         emit_tool_event("command_output", {"text": "building..."})
         return {"data": [{"id": "ok", "message": "done"}]}
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fake_execute)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fake_execute)
 
     events = [
         event
@@ -2884,7 +2886,7 @@ async def test_a_captured_run_keeps_its_inputs_steps_and_exact_tool_results(monk
     async def evidence_result(*_args):
         return raw
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", evidence_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", evidence_result)
 
     events = [event async for event in executor.execute()]
 

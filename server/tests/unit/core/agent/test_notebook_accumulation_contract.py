@@ -61,8 +61,8 @@ async def test_executor_accumulates_raw_result_before_model_localization(monkeyp
             }
         }
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", fake_execute)
-    monkeypatch.setattr("core.agent.executor.localize_agent_tool_result", fake_localize)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", fake_execute)
+    monkeypatch.setattr("core.agent.executor_tools.localize_agent_tool_result", fake_localize)
 
     results = []
     events = [

@@ -93,7 +93,7 @@ async def capture_a_run(monkeypatch, *, visibility=None, script=None, results=No
     async def evidence_result(*_args):
         return next(results) if results is not None else RAW
 
-    monkeypatch.setattr("core.agent.executor.execute_tool", evidence_result)
+    monkeypatch.setattr("core.agent.executor_tools.execute_tool", evidence_result)
     [event async for event in executor.execute()]
     monkeypatch.undo()
     return capture.recorded()
@@ -128,6 +128,10 @@ async def test_a_prompt_change_shows_as_a_per_step_token_delta(monkeypatch):
     original = prompt_context.build_evidence_context
     monkeypatch.setattr(
         "core.agent.executor.build_evidence_context",
+        lambda ctx, *args: original(ctx, *args) + " EXTRA" * 50,
+    )
+    monkeypatch.setattr(
+        "core.agent.executor_context.build_evidence_context",
         lambda ctx, *args: original(ctx, *args) + " EXTRA" * 50,
     )
 
