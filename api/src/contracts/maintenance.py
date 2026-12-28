@@ -14,6 +14,7 @@ from pydantic import (
 
 from common.schema.evidence import EvidencePointer
 from common.scoping import IDENTITY_ENTITY_ID
+from core.knowledge.conflict.conflicts import ConflictResolutionKind
 
 
 class Decision(BaseModel):
@@ -171,3 +172,18 @@ class RelationshipNormalization(BaseModel):
     expected_domain_version: StrictInt = Field(ge=0)
     batch_size: StrictInt = Field(default=100, ge=1, le=1000)
     max_relationships: StrictInt | None = Field(default=None, ge=1)
+
+
+class ConflictResolution(BaseModel):
+    """The user's classification of a possible conflict."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    resolution_kind: ConflictResolutionKind
+    resolution_note: str | None = Field(default=None, min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def custom_needs_a_note(self):
+        if self.resolution_kind == "custom" and self.resolution_note is None:
+            raise ValueError("A custom resolution needs a note")
+        return self

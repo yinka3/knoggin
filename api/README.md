@@ -163,6 +163,18 @@ asked for it (shown in `/follow-ups`):
   Context returns `context_block_not_found` (404); when nothing matched,
   `forget_id` is null. `GET .../forget-records` lists every request with its
   `origin` (`conversation` or `user`) and whether its cleanup has finished.
+- **Conflicts:** `GET /v1/projects/{id}/maintenance/conflicts` lists possible
+  conflicts found in the project's relationship evidence (`status`: `open`,
+  the default, `closed` or `all`); `GET .../conflicts/{conflict_id}` shows one
+  with its evidence snapshot and, once resolved, the classification.
+  `POST .../conflicts/{conflict_id}/resolution` with `resolution_kind`
+  (`confirmed_conflict`, `normal_temporal_change`, `not_a_conflict`,
+  `insufficient_evidence`, or `custom` with a `resolution_note`) records your
+  judgment; the evidence and relationships are not rewritten. Sending the same
+  resolution again returns it; a different one returns
+  `conflict_already_resolved`, and a dismissed or stale conflict
+  `conflict_closed` (409). Dismissing without a classification still goes
+  through `.../reviews/{review_id}/decision`.
 - **Entity cleanup:** `GET /v1/projects/{id}/maintenance/entity-cleanup` lists
   the project's entities, least recently mentioned first, with how many of
   this project's messages, relationships and Episodes use each (`limit` up to

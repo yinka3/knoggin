@@ -10,6 +10,7 @@ from starlette.routing import Route
 from contracts.maintenance import (
     AdvisoryDecision,
     ApplyJevIdentityDecision,
+    ConflictResolution,
     Decision,
     EntityCleanup,
     FlagJevContextDecision,
@@ -457,6 +458,126 @@ async def relationship_normalization(request):
     return JSONResponse(_wire(result))
 
 
+CONFLICT_KIND = "relationship_conflict"
+CONFLICT_STATUSES = {"open": {"open"}, "closed": {"applied", "dismissed", "stale"}}
+
+
+def _conflict_not_found() -> JSONResponse:
+    return _error("conflict_not_found", "Conflict not found", 404)
+
+
+async def _conflict(service, project_id: str, conflict_id: str) -> dict | None:
+    try:
+        return await service.get_conflict_group(project_id, conflict_id)
+    except FileNotFoundError:
+        return None
+
+
+async def conflicts(request):
+    """Possible conflicts found in this project's relationship evidence.
+    status is open (default), closed or all; a closed one was resolved
+    (applied), dismissed, or went stale when its evidence changed."""
+
+    if error := await _scope(request):
+        return error
+    status = request.query_params.get("status", "open")
+    if status not in {"open", "closed", "all"}:
+        return _error("invalid_status", "status must be open, closed or all", 422)
+    reviews = await request.app.state.runtime.projects.maintenance_service.list_maintenance_reviews(
+        request.path_params["project_id"]
+    )
+    wanted = CONFLICT_STATUSES.get(status)
+    return JSONResponse({"conflicts": [
+        _review(review) for review in reviews
+        if review.kind == CONFLICT_KIND and (wanted is None or review.status in wanted)
+    ]})
+
+
+async def conflict(request):
+    """One conflict with its evidence snapshot and, once resolved, the
+    user's classification."""
+
+    if error := await _scope(request):
+        return error
+    detail = await _conflict(
+        request.app.state.runtime.projects.maintenance_service,
+        request.path_params["project_id"], request.path_params["conflict_id"],
+    )
+    if detail is None:
+        return _conflict_not_found()
+    return JSONResponse(_wire(detail))
+
+
+async def resolve_conflict(request):
+    """Classify a conflict. This records the user's judgment; the evidence
+    and relationships are not rewritten. Resolving again with the same kind
+    and note returns the stored resolution."""
+
+    if error := await _scope(request, write=True):
+        return error
+    try:
+        body = ConflictResolution.model_validate(await _json(request))
+    except ValidationError:
+        return _error("invalid_resolution", "Invalid conflict resolution", 422)
+    runtime = request.app.state.runtime
+    service = runtime.projects.maintenance_service
+    project_id = request.path_params["project_id"]
+    conflict_id = request.path_params["conflict_id"]
+    detail = await _conflict(service, project_id, conflict_id)
+    if detail is None:
+        return _conflict_not_found()
+    if closed := _closed_conflict(detail, body):
+        return closed
+    try:
+        group = await service.resolve_conflict_group(
+            project_id, conflict_id,
+            resolution_kind=body.resolution_kind,
+            resolution_note=body.resolution_note,
+            resolved_by=runtime.sessions.user_name,
+        )
+    except ValueError:
+        # Closed or removed between the check and the write.
+        if error := await _scope(request, write=True):
+            return error
+        detail = await _conflict(service, project_id, conflict_id)
+        if detail is None:
+            return _conflict_not_found()
+        return _closed_conflict(detail, body) or _error(
+            "invalid_resolution", "Invalid conflict resolution", 422
+        )
+    return JSONResponse({
+        "conflict_id": group.conflict_id,
+        "status": group.status,
+        "kind": group.kind,
+        "origin": group.origin,
+        "resolution_kind": group.resolution_kind,
+        "resolution_note": group.resolution_note,
+    })
+
+
+def _closed_conflict(detail: dict, body: ConflictResolution) -> JSONResponse | None:
+    """Refuse a conflict that cannot take this resolution, or None."""
+
+    resolution = detail.get("resolution")
+    if resolution is not None:
+        if (resolution["resolution_kind"], resolution["resolution_note"]) == (
+            body.resolution_kind, body.resolution_note
+        ):
+            return None
+        return _error(
+            "conflict_already_resolved", "Conflict was already resolved", 409,
+            resolution=_wire(resolution),
+        )
+    if detail["status"] != "open":
+        return _error(
+            "conflict_closed",
+            "Conflict was dismissed or its evidence changed",
+            409,
+            conflict_status=detail["status"],
+        )
+    return None
+
+
 async def rollback_preview(request):
     result = await request.app.state.runtime.projects.preview_global_entity_merge_rollback(
         request.path_params["merge_id"]
@@ -498,6 +619,9 @@ routes = [
     Route("/v1/projects/{project_id}/maintenance/reviews/{review_id}/preview", project_preview, methods=["GET"]),
     Route("/v1/projects/{project_id}/maintenance/reviews/{review_id}/decision", project_decision, methods=["POST"]),
     Route("/v1/projects/{project_id}/maintenance/reviews/{review_id}/advisory", advisory_decision, methods=["POST"]),
+    Route("/v1/projects/{project_id}/maintenance/conflicts", conflicts, methods=["GET"]),
+    Route("/v1/projects/{project_id}/maintenance/conflicts/{conflict_id}", conflict, methods=["GET"]),
+    Route("/v1/projects/{project_id}/maintenance/conflicts/{conflict_id}/resolution", resolve_conflict, methods=["POST"]),
     Route("/v1/projects/{project_id}/maintenance/entity-cleanup", entity_cleanup_preview, methods=["GET"]),
     Route("/v1/projects/{project_id}/maintenance/entity-cleanup", entity_cleanup, methods=["POST"]),
     Route("/v1/projects/{project_id}/maintenance/reclassification", reclassification_preview, methods=["GET"]),
