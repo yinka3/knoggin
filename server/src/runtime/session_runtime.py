@@ -535,9 +535,13 @@ class SessionRuntime:
         selected_notebook: dict | None = None,
         run_id: str | None = None,
         extra_web_reads: int = 0,
+        replaces_message_id: int | None = None,
         _from_follow_up: bool = False,
     ) -> AsyncGenerator[AgentExecutionEvent, None]:
         """Admit and persist a run before returning its event stream.
+
+        With ``replaces_message_id`` the message is an edit: it replaces that
+        earlier user message, whose exchange is forgotten as it is saved.
 
         Adapters can await this preflight operation and report a conflict
         before starting an HTTP/SSE response. A rejected overlapping run does
@@ -568,6 +572,7 @@ class SessionRuntime:
                 pasted_text_spans=pasted_text_spans,
                 research_mode=research_mode,
                 selected_notebook=selected_notebook,
+                replaces_message_id=replaces_message_id,
             )
             if normalized_idempotency_key is not None
             else None
@@ -659,6 +664,7 @@ class SessionRuntime:
                 message,
                 request_fingerprint=request_fingerprint,
                 edit_window_seconds=run_settings.config.developer_settings.ingestion.message_edit_window_seconds,
+                replaces_message_id=replaces_message_id,
             )
         )
         try:
@@ -1057,6 +1063,7 @@ class SessionRuntime:
         *,
         request_fingerprint: str | None = None,
         edit_window_seconds: int | None = None,
+        replaces_message_id: int | None = None,
     ) -> tuple[Message, bool]:
         """Persist one user message and report whether it was newly created."""
 
@@ -1094,6 +1101,8 @@ class SessionRuntime:
             persistence_kwargs["edit_window_seconds"] = edit_window_seconds
         if request_fingerprint is not None:
             persistence_kwargs["request_fingerprint"] = request_fingerprint
+        if replaces_message_id is not None:
+            persistence_kwargs["replaces_message_id"] = replaces_message_id
         acceptance = await self._persist_user_turn(msg, **persistence_kwargs)
         msg.id = acceptance.message_id
         if acceptance.created:
@@ -1133,6 +1142,7 @@ class SessionRuntime:
         pasted_text_spans: list[dict] | None,
         research_mode: ResearchMode | None,
         selected_notebook: dict | None = None,
+        replaces_message_id: int | None = None,
     ) -> str:
         """Hash the caller-controlled inputs for one logical submission."""
 
@@ -1173,6 +1183,11 @@ class SessionRuntime:
                  "revision": selected_notebook["revision"]}
                 if selected_notebook is not None else None
             ),
+            # Only an edit carries it, so other requests keep their hash.
+            **(
+                {"replaces_message_id": replaces_message_id}
+                if replaces_message_id is not None else {}
+            ),
         }
         encoded = json.dumps(
             payload,
@@ -1205,6 +1220,7 @@ class SessionRuntime:
         acceptance_key: str,
         request_fingerprint: str | None = None,
         edit_window_seconds: int | None = None,
+        replaces_message_id: int | None = None,
     ):
         """Durably create an editable canonical user message and revision one."""
         payload = {
@@ -1221,6 +1237,8 @@ class SessionRuntime:
         }
         if request_fingerprint is not None:
             payload["request_fingerprint"] = request_fingerprint
+        if replaces_message_id is not None:
+            payload["replaces_message_id"] = replaces_message_id
         return await self.knowledge_store.create_editable_user_message(
             payload,
             edit_window_seconds=(

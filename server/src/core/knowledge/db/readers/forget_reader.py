@@ -12,9 +12,11 @@ class ForgetReader:
         user_name = require_scope_value(user_name, 'user_name', 'get_due_forget_records')
         project_id = require_scope_value(project_id, 'project_id', 'get_due_forget_records')
         return await self.client.fetch_all(
+            # An edit keeps the words it replaced; only its cleanup runs.
             """SELECT forget_id FROM project_forget_records
                WHERE user_name = %s AND project_id = %s AND requested_at <= %s
-                 AND cleanup_completed_at IS NOT NULL ORDER BY requested_at, forget_id""",
+                 AND cleanup_completed_at IS NOT NULL AND origin <> 'edit'
+               ORDER BY requested_at, forget_id""",
             (user_name, project_id, cutoff),
         )
 
@@ -71,7 +73,7 @@ class ForgetReader:
                           FROM episodes episode WHERE episode.project_id = record.project_id
                             AND episode.episode_id = ANY(record.rewritten_episode_ids)), '[]'::jsonb) AS episodes
                FROM project_forget_records record
-               WHERE project_id = %s AND user_name = %s
+               WHERE project_id = %s AND user_name = %s AND origin <> 'edit'
                ORDER BY requested_at DESC, forget_id DESC""", (project_id, user_name),
         )
         return [{**row, 'forget_id': str(row['forget_id']),

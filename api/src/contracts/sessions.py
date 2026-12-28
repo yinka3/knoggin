@@ -3,7 +3,7 @@
 from typing import Annotated, Literal, Union
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, field_validator
 
 from common.schema.session_input import normalise_enabled_tools
 from common.schema.document import DocumentSelection
@@ -49,6 +49,8 @@ class StartRun(SessionPreferences):
     research_mode: Literal["normal", "research", "deep_research"] | None = None
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
     notebook_id: UUID | None = None
+    # An edit: this user message of the session is replaced and re-answered.
+    replaces_message_id: StrictInt | None = Field(default=None, gt=0)
     document_focus: Annotated[
         Union["RunDocumentFocus", "RunSubtreeFocus"], Field(discriminator="target_type")
     ] | None = None

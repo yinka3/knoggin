@@ -682,3 +682,69 @@ def test_selected_evidence_board_deleted_between_reads_is_not_found():
 
     runtime = SimpleNamespace(projects=SimpleNamespace(notebooks=Store()))
     assert asyncio.run(_selected_notebook(runtime, "project-1", "board-1")) is None
+
+
+def test_an_edit_replaces_a_message_and_reports_one_it_cannot_replace():
+    from common.exceptions import MessageNotReplaceableError
+
+    calls = []
+
+    class Session:
+        async def open_agent_run_stream(self, message, **kwargs):
+            calls.append((message, kwargs))
+            if kwargs["replaces_message_id"] == 7:
+                raise MessageNotReplaceableError("not_finished")
+            if kwargs["replaces_message_id"] == 8:
+                raise MessageNotReplaceableError("not_found")
+
+            async def events():
+                yield {"event": "response", "data": {"content": "Denver, then."}}
+
+            return events()
+
+    class Projects:
+        async def get_project(self, project_id):
+            return {"status": "active"}
+
+    class Sessions:
+        user_name = "ada"
+
+        async def list_sessions(self):
+            return {"session-1": {"project_id": "project-1"}}
+
+        async def get_or_resume_session(self, session_id):
+            return Session()
+
+    class Request:
+        payload: dict = {}
+        path_params = {"session_id": "session-1"}
+        app = SimpleNamespace(state=SimpleNamespace(runtime=SimpleNamespace(
+            projects=Projects(), sessions=Sessions(), resources=SimpleNamespace(),
+        ), run_events=RunEvents(lambda: RunEventSettings(
+            max_buffered_events=10, max_buffered_bytes=4096, max_retained_runs=2,
+        ))))
+
+        async def json(self):
+            return self.payload
+
+    async def exercise():
+        Request.payload = {"query": "I live in Denver.", "replaces_message_id": 5}
+        assert (await start_run(Request())).media_type == "text/event-stream"
+        assert calls[-1][1]["replaces_message_id"] == 5
+        Request.payload = {"query": "Edit", "replaces_message_id": 7}
+        running = await start_run(Request())
+        assert running.status_code == 409
+        assert json.loads(running.body)["error"]["code"] == "message_not_finished"
+        Request.payload = {"query": "Edit", "replaces_message_id": 8}
+        missing = await start_run(Request())
+        assert missing.status_code == 404
+        assert json.loads(missing.body)["error"]["code"] == "message_not_found"
+        for bad in (0, "5", True):
+            Request.payload = {"query": "Edit", "replaces_message_id": bad}
+            assert (await start_run(Request())).status_code == 422
+        Request.payload = {"query": "A new question"}
+        await start_run(Request())
+        assert calls[-1][1]["replaces_message_id"] is None
+        await Request.app.state.run_events.close()
+
+    asyncio.run(exercise())

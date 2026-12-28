@@ -82,7 +82,8 @@ def _public_history_message(row):
     return {
         key: value.isoformat() if hasattr(value, "isoformat") else value
         for key, value in row.items()
-        if key in {"message_id", "role", "content", "timestamp", "user_msg_id"}
+        if key in {"message_id", "role", "content", "timestamp", "user_msg_id",
+                   "replaces_message_id"}
     } | {"metadata": public_metadata}
 
 

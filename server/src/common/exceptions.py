@@ -158,6 +158,22 @@ class MaintenanceConflictError(EngineError, ValueError):
         )
 
 
+class MessageNotReplaceableError(EngineError, ValueError):
+    """An edit names a message it cannot replace.
+
+    ``reason`` is ``not_found`` (no such user message in this session, or it
+    was forgotten or already replaced) or ``not_finished`` (its answer is
+    still running).
+    """
+
+    def __init__(self, reason: str):
+        EngineError.__init__(
+            self, "Message cannot be replaced", code="message_not_replaceable",
+            details={"reason": reason},
+        )
+        self.reason = reason
+
+
 class EpisodeEditConflictError(EngineError, ValueError):
     """An optimistic episode edit no longer matches the owned revision."""
 

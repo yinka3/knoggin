@@ -45,6 +45,7 @@ class MessageReader:
         query = """
             SELECT message.message_id, message.role, message.content,
                    message.timestamp_ms AS timestamp, message.user_msg_id, message.metadata,
+                   message.replaces_message_id,
                    -- Messages this one quotes (its own excerpts or its steer's)
                    -- that the user has since forgotten.
                    ARRAY(

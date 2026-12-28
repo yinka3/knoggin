@@ -95,6 +95,17 @@ This README covers the rules the route list cannot show.
   runs and their events do not survive an API restart.
 - **During a run:** `POST .../steers` sends one instruction the next step
   applies, and `POST .../follow-ups` queues up to five later turns.
+- **Editing a message:** start a run with `replaces_message_id`, a user
+  message of the same session whose answer has finished. The old message and
+  its answer leave the chat at once, and the new one gets a fresh answer.
+  History shows the replacement at the end of the chat, with
+  `replaces_message_id`; later exchanges stay. Memory drops what it learned
+  from the old exchange the way a forget does, then learns the new wording.
+  The old wording is kept, not erased, unless a later forget reaches it.
+  Edits are not listed in `.../forget-records`. A message that was
+  forgotten, already replaced, or is not in the session returns
+  `message_not_found` (404); one still being answered,
+  `message_not_finished` (409).
 - **Annotations:** a run, steer, or follow-up may quote up to five spans of
   earlier answers: `{"message_id", "start", "end", "quote"}`. Offsets are
   Unicode code points (JavaScript must convert from UTF-16), and the quote must

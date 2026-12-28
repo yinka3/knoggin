@@ -12,6 +12,7 @@ from starlette.routing import Route
 from common.exceptions import (
     DependencyError,
     IdempotencyConflictError,
+    MessageNotReplaceableError,
     RequestInProgressError,
     SessionBusyError,
 )
@@ -213,7 +214,14 @@ async def start_run(request):
             research_mode=body.research_mode,
             selected_notebook=selected_notebook,
             run_id=run_id,
+            replaces_message_id=body.replaces_message_id,
         )
+    except MessageNotReplaceableError as exc:
+        if exc.reason == "not_finished":
+            return _error(
+                "message_not_finished", "This message's answer is still running", 409
+            )
+        return _error("message_not_found", "Message not found", 404)
     except SessionBusyError:
         return _error("session_busy", "This session already has an active run", 409)
     except IdempotencyConflictError:

@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from loguru import logger
 
-from common.exceptions import IdempotencyConflictError
+from common.exceptions import IdempotencyConflictError, MessageNotReplaceableError
 from common.scoping import require_scope_value
 from common.utils.time_utils import get_now_ms
 from core.agent.brain_store import (
@@ -136,166 +136,246 @@ class MessageLifecycleWriter:
         if any(len(value.strip()) < 3 for value in values):
             raise ValueError("Forget values must be at least 3 characters")
         async with self.client.transaction() as cur:
-            if origin == "user":
-                block_ids = await self._current_blocks_to_forget(
-                    cur, project_id=project_id, values=values, block_ids=block_ids
-                )
-            await cur.execute(
-                """INSERT INTO project_forget_records (
-                       forget_id, project_id, user_name, request_message_ids, values,
-                       block_ids, origin
-                   ) SELECT %s, %s, %s, %s, %s, %s, %s
-                   WHERE EXISTS (SELECT 1 FROM projects WHERE project_id = %s AND user_name = %s)
-                   ON CONFLICT (project_id, request_message_ids)
-                       WHERE origin = 'conversation' DO NOTHING
-                   RETURNING forget_id""",
-                (uuid4(), project_id, user_name, list(request_ids), list(values),
-                 list(block_ids), origin, project_id, user_name),
+            return await self._forget_with(
+                cur, user_name=user_name, project_id=project_id, origin=origin,
+                values=values, request_ids=request_ids, message_ids=message_ids,
+                block_ids=block_ids,
             )
-            record = await cur.fetchone()
-            if record is None:
-                return None
-            await cur.execute(
-                """
-                WITH RECURSIVE versions AS (
-                    SELECT block.block_id, block.supersedes_block_id
-                    FROM public.project_context_blocks AS block
-                    WHERE block.project_id = %(project_id)s
-                      AND block.block_id = ANY(%(block_ids)s::uuid[])
-                    UNION
-                    SELECT older.block_id, older.supersedes_block_id
-                    FROM public.project_context_blocks AS older
-                    JOIN versions ON older.block_id = versions.supersedes_block_id
-                    WHERE older.project_id = %(project_id)s
-                ),
-                named AS (
-                    SELECT message.message_id
-                    FROM public.messages AS message
-                    WHERE message.project_id = %(project_id)s
-                      AND message.user_name = %(user_name)s
-                      AND message.lifecycle_state = 'sealed'
-                      AND EXISTS (
-                          SELECT 1 FROM unnest(%(values)s::text[]) AS value
-                          WHERE strpos(lower(message.content), lower(value)) > 0
-                      )
-                    UNION
-                    SELECT unnest(%(message_ids)s::bigint[])
-                    UNION
-                    SELECT support.message_id
-                    FROM public.project_context_block_supports AS support
-                    JOIN versions USING (block_id)
-                    WHERE support.project_id = %(project_id)s
-                ),
-                exchange AS (
-                    SELECT COALESCE(message.user_msg_id, message.message_id) AS user_id
-                    FROM public.messages AS message
-                    JOIN named USING (message_id)
-                    WHERE message.project_id = %(project_id)s
-                )
-                UPDATE public.messages AS message
-                SET lifecycle_state = 'forgotten', forgotten_at = NOW()
+
+    async def _forget_with(
+        self,
+        cur,
+        *,
+        user_name: str,
+        project_id: str,
+        origin: str,
+        values: tuple[str, ...],
+        request_ids: tuple[int, ...],
+        message_ids: tuple[int, ...],
+        block_ids: tuple[UUID, ...],
+    ) -> ForgetOutcome | None:
+        if origin == "user":
+            block_ids = await self._current_blocks_to_forget(
+                cur, project_id=project_id, values=values, block_ids=block_ids
+            )
+        await cur.execute(
+            """INSERT INTO project_forget_records (
+                   forget_id, project_id, user_name, request_message_ids, values,
+                   block_ids, origin
+               ) SELECT %s, %s, %s, %s, %s, %s, %s
+               WHERE EXISTS (SELECT 1 FROM projects WHERE project_id = %s AND user_name = %s)
+               ON CONFLICT (project_id, request_message_ids)
+                   WHERE origin = 'conversation' DO NOTHING
+               RETURNING forget_id""",
+            (uuid4(), project_id, user_name, list(request_ids), list(values),
+             list(block_ids), origin, project_id, user_name),
+        )
+        record = await cur.fetchone()
+        if record is None:
+            return None
+        await cur.execute(
+            """
+            WITH RECURSIVE versions AS (
+                SELECT block.block_id, block.supersedes_block_id
+                FROM public.project_context_blocks AS block
+                WHERE block.project_id = %(project_id)s
+                  AND block.block_id = ANY(%(block_ids)s::uuid[])
+                UNION
+                SELECT older.block_id, older.supersedes_block_id
+                FROM public.project_context_blocks AS older
+                JOIN versions ON older.block_id = versions.supersedes_block_id
+                WHERE older.project_id = %(project_id)s
+            ),
+            named AS (
+                SELECT message.message_id
+                FROM public.messages AS message
                 WHERE message.project_id = %(project_id)s
                   AND message.user_name = %(user_name)s
                   AND message.lifecycle_state = 'sealed'
-                  AND (
-                      message.message_id IN (SELECT message_id FROM named)
-                      OR message.message_id IN (SELECT user_id FROM exchange)
-                      OR message.user_msg_id IN (SELECT user_id FROM exchange)
+                  AND EXISTS (
+                      SELECT 1 FROM unnest(%(values)s::text[]) AS value
+                      WHERE strpos(lower(message.content), lower(value)) > 0
                   )
-                RETURNING message.message_id
-                """,
-                {
-                    "project_id": project_id,
-                    "user_name": user_name,
-                    "values": list(values),
-                    "message_ids": list(message_ids),
-                    "block_ids": list(block_ids),
-                },
+                UNION
+                SELECT unnest(%(message_ids)s::bigint[])
+                UNION
+                SELECT support.message_id
+                FROM public.project_context_block_supports AS support
+                JOIN versions USING (block_id)
+                WHERE support.project_id = %(project_id)s
+            ),
+            exchange AS (
+                SELECT COALESCE(message.user_msg_id, message.message_id) AS user_id
+                FROM public.messages AS message
+                JOIN named USING (message_id)
+                WHERE message.project_id = %(project_id)s
             )
-            forgotten = [int(row["message_id"]) for row in await cur.fetchall()]
-            if origin == "user" and not forgotten:
-                if not await self._names_new_blocks(
-                    cur, project_id=project_id, forget_id=record["forget_id"],
-                    block_ids=block_ids,
-                ):
-                    # Nothing new matched: keep no record of a request that did nothing.
-                    await cur.execute(
-                        "DELETE FROM project_forget_records WHERE forget_id = %s",
-                        (record["forget_id"],),
-                    )
-                    return None
-            if forgotten:
+            UPDATE public.messages AS message
+            SET lifecycle_state = 'forgotten', forgotten_at = NOW()
+            WHERE message.project_id = %(project_id)s
+              AND message.user_name = %(user_name)s
+              AND message.lifecycle_state = 'sealed'
+              AND (
+                  message.message_id IN (SELECT message_id FROM named)
+                  OR message.message_id IN (SELECT user_id FROM exchange)
+                  OR message.user_msg_id IN (SELECT user_id FROM exchange)
+              )
+            RETURNING message.message_id
+            """,
+            {
+                "project_id": project_id,
+                "user_name": user_name,
+                "values": list(values),
+                "message_ids": list(message_ids),
+                "block_ids": list(block_ids),
+            },
+        )
+        forgotten = [int(row["message_id"]) for row in await cur.fetchall()]
+        # An edit forgot the exchange it replaced but keeps its words, so
+        # erasure skips it. A later forget that reaches those words takes
+        # them into its own record, which erasure does not skip.
+        edited_away = (
+            await self._edited_away(
+                cur, user_name=user_name, project_id=project_id,
+                values=values, message_ids=message_ids,
+            )
+            if origin != "edit" else []
+        )
+        if origin == "user" and not forgotten and not edited_away:
+            if not await self._names_new_blocks(
+                cur, project_id=project_id, forget_id=record["forget_id"],
+                block_ids=block_ids,
+            ):
+                # Nothing new matched: keep no record of a request that did nothing.
                 await cur.execute(
-                    """
-                    DELETE FROM public.exchange_embeddings
-                    WHERE project_id = %s AND user_message_id = ANY(%s)
+                    "DELETE FROM project_forget_records WHERE forget_id = %s",
+                    (record["forget_id"],),
+                )
+                return None
+        if forgotten:
+            await cur.execute(
+                """
+                DELETE FROM public.exchange_embeddings
+                WHERE project_id = %s AND user_message_id = ANY(%s)
+                """,
+                (project_id, forgotten),
+            )
+            # What the agent learned only from these messages goes too,
+            # and so do loops it opened while answering them.
+            await forget_messages_in_brain(
+                cur, project_id=project_id, message_ids=forgotten
+            )
+            await forget_messages_in_open_loops(
+                cur, project_id=project_id, message_ids=forgotten
+            )
+            await forget_messages_in_salience(cur, message_ids=forgotten)
+            # A JEV decision stores the mention it judged and the model's
+            # free-text reasons, both taken from its evidence messages.
+            for table in (
+                "project_jev_identity_decisions",
+                "project_jev_classification_decisions",
+            ):
+                await cur.execute(
+                    f"""
+                    DELETE FROM public.{table} AS item
+                    WHERE item.project_id = %s
+                      AND EXISTS (
+                          SELECT 1
+                          FROM jsonb_array_elements_text(
+                              item.decision -> 'record' -> 'evidence_message_ids'
+                          ) AS cited(message_id)
+                          WHERE cited.message_id::bigint = ANY(%s)
+                      )
                     """,
                     (project_id, forgotten),
                 )
-                # What the agent learned only from these messages goes too,
-                # and so do loops it opened while answering them.
-                await forget_messages_in_brain(
-                    cur, project_id=project_id, message_ids=forgotten
-                )
-                await forget_messages_in_open_loops(
-                    cur, project_id=project_id, message_ids=forgotten
-                )
-                await forget_messages_in_salience(cur, message_ids=forgotten)
-                # A JEV decision stores the mention it judged and the model's
-                # free-text reasons, both taken from its evidence messages.
-                for table in (
-                    "project_jev_identity_decisions",
-                    "project_jev_classification_decisions",
-                ):
-                    await cur.execute(
-                        f"""
-                        DELETE FROM public.{table} AS item
-                        WHERE item.project_id = %s
-                          AND EXISTS (
-                              SELECT 1
-                              FROM jsonb_array_elements_text(
-                                  item.decision -> 'record' -> 'evidence_message_ids'
-                              ) AS cited(message_id)
-                              WHERE cited.message_id::bigint = ANY(%s)
-                          )
-                        """,
-                        (project_id, forgotten),
-                    )
-                # An applied steer is also copied onto the user turn it changed,
-                # which history and the API show. Forgetting the steer removes
-                # its words from every copy.
-                await cur.execute(
-                    """
-                    UPDATE public.messages AS message
-                    SET metadata = jsonb_set(
-                        message.metadata, '{run_steer}',
-                        (message.metadata -> 'run_steer')
-                            - 'instruction' - 'response_annotations'
-                    )
-                    WHERE message.project_id = %s
-                      AND message.metadata -> 'run_steer' ->> 'steer_id' IN (
-                          SELECT steer.metadata -> 'run_steer' ->> 'steer_id'
-                          FROM public.messages AS steer
-                          WHERE steer.project_id = %s
-                            AND steer.message_id = ANY(%s)
-                            AND steer.metadata ? 'run_steer'
-                      )
-                    """,
-                    (project_id, project_id, forgotten),
-                )
+            # An applied steer is also copied onto the user turn it changed,
+            # which history and the API show. Forgetting the steer removes
+            # its words from every copy.
             await cur.execute(
-                """UPDATE project_forget_records
-                   SET message_ids = %s,
-                       episode_ids = ARRAY(SELECT DISTINCT episode_id FROM episode_messages
-                           WHERE project_id = %s AND message_id = ANY(%s) ORDER BY episode_id)
-                   WHERE forget_id = %s""",
-                (forgotten, project_id, forgotten, record["forget_id"]),
+                """
+                UPDATE public.messages AS message
+                SET metadata = jsonb_set(
+                    message.metadata, '{run_steer}',
+                    (message.metadata -> 'run_steer')
+                        - 'instruction' - 'response_annotations'
+                )
+                WHERE message.project_id = %s
+                  AND message.metadata -> 'run_steer' ->> 'steer_id' IN (
+                      SELECT steer.metadata -> 'run_steer' ->> 'steer_id'
+                      FROM public.messages AS steer
+                      WHERE steer.project_id = %s
+                        AND steer.message_id = ANY(%s)
+                        AND steer.metadata ? 'run_steer'
+                  )
+                """,
+                (project_id, project_id, forgotten),
             )
+        await cur.execute(
+            """UPDATE project_forget_records
+               SET message_ids = %s,
+                   episode_ids = ARRAY(SELECT DISTINCT episode_id FROM episode_messages
+                       WHERE project_id = %s AND message_id = ANY(%s) ORDER BY episode_id)
+               WHERE forget_id = %s""",
+            (forgotten + edited_away, project_id, forgotten, record["forget_id"]),
+        )
         return ForgetOutcome(
             forget_id=record["forget_id"],
             message_ids=tuple(forgotten),
             block_ids=tuple(block_ids),
         )
+
+    @staticmethod
+    async def _edited_away(
+        cur, *, user_name: str, project_id: str,
+        values: tuple[str, ...], message_ids: tuple[int, ...],
+    ) -> list[int]:
+        """Messages an edit replaced that hold a value or were named, each
+        with its whole exchange, that no forget erases yet."""
+
+        await cur.execute(
+            """
+            WITH matched AS (
+                SELECT COALESCE(message.user_msg_id, message.message_id) AS user_id
+                FROM public.messages AS message
+                WHERE message.project_id = %(project_id)s
+                  AND message.user_name = %(user_name)s
+                  AND message.lifecycle_state = 'forgotten'
+                  AND (
+                      message.message_id = ANY(%(message_ids)s::bigint[])
+                      OR EXISTS (
+                          SELECT 1 FROM unnest(%(values)s::text[]) AS value
+                          WHERE strpos(lower(message.content), lower(value)) > 0
+                      )
+                  )
+            )
+            SELECT message.message_id
+            FROM public.messages AS message
+            WHERE message.project_id = %(project_id)s
+              AND message.user_name = %(user_name)s
+              AND message.lifecycle_state = 'forgotten'
+              AND COALESCE(message.user_msg_id, message.message_id)
+                  IN (SELECT user_id FROM matched)
+              AND EXISTS (
+                  SELECT 1 FROM public.project_forget_records AS edit
+                  WHERE edit.project_id = message.project_id
+                    AND edit.origin = 'edit'
+                    AND message.message_id = ANY(edit.message_ids)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.project_forget_records AS earlier
+                  WHERE earlier.project_id = message.project_id
+                    AND earlier.origin <> 'edit'
+                    AND message.message_id = ANY(earlier.message_ids)
+              )
+            ORDER BY message.message_id
+            """,
+            {
+                "project_id": project_id, "user_name": user_name,
+                "values": list(values), "message_ids": list(message_ids),
+            },
+        )
+        return [int(row["message_id"]) for row in await cur.fetchall()]
 
     @staticmethod
     async def _names_new_blocks(
@@ -507,6 +587,7 @@ class MessageLifecycleWriter:
             "sealed_at_ms": None,
             "selected_revision": 1,
         }
+        replaces = row.get("replaces_message_id")
         async with self.client.transaction() as cur:
             await cur.execute(
                 """
@@ -522,6 +603,10 @@ class MessageLifecycleWriter:
             )
             if await cur.fetchone() is None:
                 raise ValueError("Cannot create a message in a deleted session")
+            if replaces is not None and not await self._replaced_by_this_request(
+                cur, row
+            ):
+                await self._require_replaceable(cur, row, replaces)
             inserted_id = await self.message_writer.accept_editable_user_message(
                 row, cur=cur
             )
@@ -580,7 +665,54 @@ class MessageLifecycleWriter:
                 """,
                 (row["user_name"], row["project_id"], row["session_id"]),
             )
+            if replaces is not None:
+                # The replaced exchange leaves the chat and memory now, and the
+                # semantic job cleans up what was learned from it, as for any
+                # forget. Its words are kept as the earlier version.
+                await self._forget_with(
+                    cur, user_name=row["user_name"], project_id=row["project_id"],
+                    origin="edit", values=(), request_ids=(),
+                    message_ids=(int(replaces),), block_ids=(),
+                )
         return MessageAcceptance(message_id=inserted_id, created=True)
+
+    @staticmethod
+    async def _replaced_by_this_request(cur, row: Dict[str, Any]) -> bool:
+        """A retry of the request that already made the replacement."""
+
+        await cur.execute(
+            """SELECT 1 FROM public.messages
+               WHERE user_name = %s AND project_id = %s AND session_id = %s
+                 AND acceptance_key = %s AND replaces_message_id = %s""",
+            (row["user_name"], row["project_id"], row["session_id"],
+             row["acceptance_key"], row["replaces_message_id"]),
+        )
+        return await cur.fetchone() is not None
+
+    @staticmethod
+    async def _require_replaceable(cur, row: Dict[str, Any], message_id) -> None:
+        """The message is a finished user turn of this session, not replaced yet.
+
+        The row lock makes two edits of one message take turns, so the second
+        finds it already replaced.
+        """
+
+        if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+            raise MessageNotReplaceableError("not_found")
+        await cur.execute(
+            """SELECT role, lifecycle_state, exchange_state FROM public.messages
+               WHERE user_name = %s AND project_id = %s AND session_id = %s
+                 AND message_id = %s
+               FOR UPDATE""",
+            (row["user_name"], row["project_id"], row["session_id"], message_id),
+        )
+        target = await cur.fetchone()
+        if target is None or target["role"] != "user" or target["lifecycle_state"] in {
+            "forgotten", "superseded",
+        }:
+            raise MessageNotReplaceableError("not_found")
+        if target["lifecycle_state"] != "sealed" or target["exchange_state"] != "closed":
+            raise MessageNotReplaceableError("not_finished")
 
     async def prepare_assistant_exchange_finalization(
         self,
