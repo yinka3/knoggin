@@ -28,12 +28,17 @@ from core.agent.notebook_visibility import NotebookVisibility
 from core.agent.prompt_budget import fit_to_context
 from core.agent.run import AgentIdentity, AgentRun, AgentRunLimits
 from core.agent.run_capture import RunCapture
-from core.agent.run_settings_choice import SettingsChoice, choose_run_settings
+from core.agent.run_settings_choice import (
+    DEPTH_MODES,
+    SettingsChoice,
+    choose_run_settings,
+)
 from core.agent.sources.document_selection import build_document_selection_candidate
 from core.agent.sources.pasted_text import build_pasted_text_candidates
 from core.agent.tool_preload import ToolPreload, choose_tool_preload
 from core.agent.tools.registry import Tools
 from core.knowledge.entity.maintenance_service import EntityMaintenanceService
+from core.project.run_defaults import read_default_depth
 
 if TYPE_CHECKING:
     from runtime.session_runtime import SessionRuntime
@@ -89,8 +94,24 @@ class AgentOrchestrator:
             budget = fit_to_context(budget, await llm.context_window(selected_model))
         return identity, selected_model, budget
 
+    @staticmethod
+    async def _saved_depth(context) -> str | None:
+        """The project's saved run depth. Never fails a run: unreadable, the
+        run is the usual one."""
+
+        postgres = getattr(getattr(context, "resources", None), "postgres", None)
+        if postgres is None or not context.project_id:
+            return None
+        try:
+            return await read_default_depth(postgres, context.user_name, context.project_id)
+        except Exception:
+            logger.opt(exception=True).warning(
+                "Run settings: the project's saved depth could not be read."
+            )
+            return None
+
     async def _choose_run_settings(
-        self, config, message: str, pasted_text_spans,
+        self, config, message: str, pasted_text_spans, *, saved_depth: str | None = None,
     ) -> SettingsChoice | None:
         """JEV's depth for a run the user set no mode for, when that is on.
         Never fails a run: without JEV the run is the usual one."""
@@ -106,7 +127,7 @@ class AgentOrchestrator:
         try:
             return await choose_run_settings(
                 self._jev_client, jev.capture_policy(), message,
-                pasted_text_spans=pasted_text_spans,
+                pasted_text_spans=pasted_text_spans, saved_depth=saved_depth,
             )
         except Exception:
             logger.opt(exception=True).warning(
@@ -226,16 +247,26 @@ class AgentOrchestrator:
             )
             defaults = run_settings if run_settings is not None else context
             limits = config.developer_settings.limits
+            # An explicit mode wins, then what the message's words ask for,
+            # then the project's saved depth, then the usual run.
+            saved_depth = (
+                await self._saved_depth(context) if research_mode is None else None
+            )
             settings_choice = (
-                await self._choose_run_settings(config, incoming_user_query, pasted_text_spans)
+                await self._choose_run_settings(
+                    config, incoming_user_query, pasted_text_spans, saved_depth=saved_depth,
+                )
                 if research_mode is None else None
             )
-            research_profile = resolve_research_profile(
-                research_mode if research_mode is not None
-                else settings_choice.research_mode if settings_choice is not None
-                else "normal"
-            )
-            quick = settings_choice is not None and settings_choice.quick
+            if research_mode is not None:
+                mode, quick = research_mode, False
+            elif settings_choice is not None and settings_choice.applied:
+                mode, quick = settings_choice.research_mode, settings_choice.quick
+            elif saved_depth is not None:
+                mode, quick = DEPTH_MODES[saved_depth], saved_depth == "quick"
+            else:
+                mode, quick = "normal", False
+            research_profile = resolve_research_profile(mode)
 
             # Identity & Persona
             if run_settings is not None and getattr(run_settings, "resolved_identity", None) is not None:
@@ -328,6 +359,8 @@ class AgentOrchestrator:
             )
             if settings_choice is not None:
                 run.settings_choice = settings_choice.record
+            if saved_depth is not None:
+                run.settings_choice = {**(run.settings_choice or {}), "saved_depth": saved_depth}
             preload = await self._choose_tool_preload(
                 config, run, incoming_user_query, pasted_text_spans
             )

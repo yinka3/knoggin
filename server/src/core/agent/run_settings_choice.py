@@ -22,7 +22,8 @@ What applies depends on what is at stake:
 - a heavier one needs high confidence and stops at a ceiling
   (settings_max_auto_mode); the spending cap still bounds what it costs, and
   the client is told, so the user can undo it;
-- "from now on" is only proposed, never saved;
+- "from now on" is only proposed, never saved: the user confirms it, and the
+  project keeps it as its saved depth (core.project.run_defaults);
 - anything less certain, or JEV unavailable, leaves the usual run.
 
 Every decision is logged with the words that led to it, for replay.
@@ -59,7 +60,7 @@ LASTING = {
     "from_now_on": "It asks to work this way from now on, for later questions too.",
 }
 _RANK = {"quick": 0, "standard": 1, "research": 2, "deep_research": 3}
-_MODE = {
+DEPTH_MODES: dict[str, ResearchMode] = {
     "quick": "normal", "standard": "normal",
     "research": "research", "deep_research": "deep_research",
 }
@@ -92,7 +93,7 @@ class SettingsChoice:
 
     @property
     def research_mode(self) -> ResearchMode:
-        return _MODE[self.depth] if self.applied else "normal"
+        return DEPTH_MODES[self.depth] if self.applied else "normal"
 
     @property
     def quick(self) -> bool:
@@ -108,10 +109,13 @@ def users_own_words(message: str, pasted_text_spans: list | None = None) -> str:
 
 async def choose_run_settings(
     jev: Any, policy: JevPolicy, message: str, *, pasted_text_spans: list | None = None,
+    saved_depth: str | None = None,
 ) -> SettingsChoice | None:
     """JEV's choice of depth for a run the user set no research mode for.
 
     None when the capability is off; otherwise a choice, applied or not.
+    ``saved_depth`` is the project's saved depth: a "from now on" ask for it
+    is not proposed again.
     """
 
     if policy.settings_mode == "disabled":
@@ -172,6 +176,7 @@ async def choose_run_settings(
         isinstance(lasting, ChoiceAnswer)
         and lasting.choice == "from_now_on"
         and lasting.confidence >= policy.settings_min_increase_confidence
+        and wanted != (saved_depth or "standard")
     ):
         # Proposed only: a lasting change is the user's to confirm.
         record["proposed_default"] = wanted

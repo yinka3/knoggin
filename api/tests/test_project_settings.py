@@ -185,3 +185,51 @@ def test_domain_routes_report_a_busy_project_as_busy(monkeypatch, tmp_path):
                     assert response.json()["error"]["code"] == "project_busy"
 
     asyncio.run(exercise())
+
+
+def test_run_settings_routes_save_and_clear_a_projects_depth(monkeypatch, tmp_path):
+    state = SimpleNamespace(status="active", depth=None)
+
+    class Projects:
+        async def get_project(self, project_id):
+            return {"status": state.status} if project_id == "project-1" else None
+
+        async def get_default_run_depth(self, _project_id):
+            return state.depth
+
+        async def save_default_run_depth(self, _project_id, depth):
+            state.depth = depth
+
+    async def start(**_kwargs):
+        async def shutdown():
+            pass
+
+        return SimpleNamespace(projects=Projects(), shutdown=shutdown)
+
+    monkeypatch.setattr("app.ApplicationRuntime.start", start)
+    app = create_app(user_name="ada", config_dir=tmp_path)
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                url = "/v1/projects/project-1/run-settings"
+                assert (await client.get(url)).json() == {"default_depth": None}
+                saved = await client.put(url, json={"default_depth": "research"})
+                assert saved.status_code == 200 and state.depth == "research"
+                assert (await client.get(url)).json() == {"default_depth": "research"}
+                assert (await client.put(url, json={"default_depth": "maximum"})).status_code == 422
+                assert (await client.put(url, json={})).status_code == 422
+                assert (await client.put(url, json={"default_depth": None})).json() == {
+                    "default_depth": None
+                }
+                assert (await client.get("/v1/projects/other/run-settings")).status_code == 404
+
+                state.status = "archived"
+                assert (await client.get(url)).status_code == 200
+                assert (
+                    await client.put(url, json={"default_depth": "quick"})
+                ).status_code == 409
+
+    asyncio.run(exercise())

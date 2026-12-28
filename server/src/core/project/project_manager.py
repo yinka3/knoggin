@@ -50,6 +50,7 @@ from core.project.project_files import (
     parse_workspaces,
     workspace_name,
 )
+from core.project.run_defaults import RunDepth, read_default_depth, save_default_depth
 from core.sandbox.manager import SandboxManager
 from runtime.project_factory import ProjectRuntimeFactory
 from runtime.project_runtime import ProjectRuntime
@@ -720,6 +721,18 @@ class ProjectManager:
         async with self.maintenance_service.lock:
             service = await self._scan_settings_service(project_id)
             return await service.reset_scan_settings()
+
+    async def get_default_run_depth(self, project_id: str) -> RunDepth | None:
+        """The depth this project's runs use when no mode is set."""
+
+        return await read_default_depth(self.pg, self.user_name, project_id)
+
+    async def save_default_run_depth(self, project_id: str, depth: RunDepth | None) -> None:
+        """Save the project's run depth (None clears it); ValueError when
+        there is no such project."""
+
+        if not await save_default_depth(self.pg, self.user_name, project_id, depth):
+            raise ValueError("Project not found")
 
     async def get_readable_project_ids(
         self,

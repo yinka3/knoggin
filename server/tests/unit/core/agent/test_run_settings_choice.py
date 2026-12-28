@@ -125,6 +125,16 @@ async def test_from_now_on_is_only_proposed():
     assert choice.applied and choice.research_mode == "research"
 
 
+async def test_a_depth_already_saved_is_not_proposed_again():
+    jev = FakeJev(lasting="from_now_on")
+    choice = await choose_run_settings(
+        jev, policy(), "From now on, always research.", saved_depth="research",
+    )
+
+    assert "proposed_default" not in choice.record
+    assert choice.applied and choice.research_mode == "research"
+
+
 async def test_observe_logs_the_choice_without_using_it():
     choice = await choose(FakeJev(depth="research"), mode="observe")
 
@@ -286,3 +296,71 @@ async def test_a_failing_choice_never_fails_the_run(context):
 
     assert events[-1]["event"] == "response"
     assert FakeExecutor.instances[0].ctx.research_profile.mode == "normal"
+
+
+# --- the project's saved depth -----------------------------------------------
+
+
+def saved(monkeypatch, depth):
+    reads = []
+
+    async def read(postgres, user_name, project_id):
+        reads.append(project_id)
+        if isinstance(depth, Exception):
+            raise depth
+        return depth
+
+    monkeypatch.setattr("core.agent.orchestrator.read_default_depth", read)
+    return reads
+
+
+async def test_a_saved_depth_is_used_when_the_words_ask_for_nothing(context, monkeypatch):
+    saved(monkeypatch, "research")
+
+    events = await run_events(jev_orchestrator(context, FakeJev(asks=0.05)), context)
+
+    assert events[0]["event"] == "prompt_budget_selected"
+    run = FakeExecutor.instances[0].ctx
+    assert run.research_profile.mode == "research"
+    assert run.settings_choice["saved_depth"] == "research"
+
+
+async def test_a_saved_quick_depth_makes_a_lighter_run(context, monkeypatch):
+    saved(monkeypatch, "quick")
+
+    await run_events(jev_orchestrator(context, FakeJev(asks=0.05)), context)
+
+    run = FakeExecutor.instances[0].ctx
+    assert run.research_profile.mode == "normal" and run.quick_answer
+    assert run.limits.max_calls == FakeLimits.max_tool_calls // 2
+
+
+async def test_the_words_win_over_the_saved_depth(context, monkeypatch):
+    saved(monkeypatch, "research")
+
+    events = await run_events(
+        jev_orchestrator(context, FakeJev(depth="quick")), context,
+        user_query="Quick answer please.",
+    )
+
+    assert events[0]["data"]["depth"] == "quick"
+    assert FakeExecutor.instances[0].ctx.quick_answer
+
+
+async def test_an_explicit_mode_wins_over_the_saved_depth(context, monkeypatch):
+    reads = saved(monkeypatch, "deep_research")
+
+    await run_events(jev_orchestrator(context, FakeJev()), context, research_mode="normal")
+
+    assert reads == []
+    assert FakeExecutor.instances[0].ctx.research_profile.mode == "normal"
+
+
+async def test_an_unreadable_saved_depth_leaves_the_usual_run(context, monkeypatch):
+    saved(monkeypatch, RuntimeError("database down"))
+
+    events = await run_events(jev_orchestrator(context, FakeJev(asks=0.05)), context)
+
+    assert events[-1]["event"] == "response"
+    run = FakeExecutor.instances[0].ctx
+    assert run.research_profile.mode == "normal" and not run.quick_answer

@@ -1,4 +1,4 @@
-"""Project domain and folder-scan configuration routes."""
+"""Project domain, folder-scan and run-settings routes."""
 
 from pydantic import ValidationError
 from starlette.responses import JSONResponse
@@ -7,6 +7,7 @@ from starlette.routing import Route
 from contracts.project_settings import (
     DomainActivationRequest,
     FolderScanSettingsRequest,
+    RunSettingsRequest,
 )
 from common.conf.domain_config import DomainConfigError
 from common.exceptions import WorkspaceConflictError
@@ -172,6 +173,33 @@ async def reset_scan_settings(request):
     return JSONResponse(defaults.model_dump(mode="json"))
 
 
+async def get_run_settings(request):
+    runtime = request.app.state.runtime
+    project_id = request.path_params["project_id"]
+    if error := await _project_error(runtime, project_id, write=False):
+        return error
+    depth = await runtime.projects.get_default_run_depth(project_id)
+    return JSONResponse({"default_depth": depth})
+
+
+async def put_run_settings(request):
+    runtime = request.app.state.runtime
+    project_id = request.path_params["project_id"]
+    if error := await _project_error(runtime, project_id, write=True):
+        return error
+    try:
+        body = RunSettingsRequest.model_validate(await _json(request))
+    except ValidationError:
+        return _error("invalid_run_settings", "Invalid run settings", 422)
+    try:
+        await runtime.projects.save_default_run_depth(project_id, body.default_depth)
+    except ValueError:
+        return await _project_error(runtime, project_id, write=True) or _error(
+            "project_unavailable", "Project is unavailable", 409
+        )
+    return JSONResponse({"default_depth": body.default_depth})
+
+
 routes = [
     Route("/v1/projects/{project_id}/domain", get_domain, methods=["GET"]),
     Route(
@@ -192,4 +220,6 @@ routes = [
         reset_scan_settings,
         methods=["DELETE"],
     ),
+    Route("/v1/projects/{project_id}/run-settings", get_run_settings, methods=["GET"]),
+    Route("/v1/projects/{project_id}/run-settings", put_run_settings, methods=["PUT"]),
 ]

@@ -82,6 +82,11 @@ This README covers the rules the route list cannot show.
   `confidence`, and, when the user seemed to ask for it from now on, a
   `proposed_default` that is never saved by itself. To undo it, send the run
   again with `research_mode` set.
+- **Saved depth:** `PUT /v1/projects/{project_id}/run-settings` with
+  `{"default_depth": "research"}` saves a project's depth, such as when the
+  user confirms a `proposed_default`; `null` clears it, and `GET` reads it.
+  A run uses `research_mode` when sent, then what the message's words ask for,
+  then the saved depth, then the usual run.
 - **Reconnecting:** a run keeps going for `run_events.unwatched_run_grace_seconds`
   (default 120) after its last viewer disconnects. Resume with
   `GET .../runs/{run_id}/events?after={last_sequence}`. If nobody reconnects in
