@@ -11,14 +11,19 @@ from contracts.maintenance import (
     AdvisoryDecision,
     ApplyJevIdentityDecision,
     Decision,
+    EntityCleanup,
     FlagJevContextDecision,
     FlagJevIdentityDecision,
+    HistoricalReclassification,
     MergeCandidates,
     MergeProposal,
     ReopenJevContextCorrection,
+    RelationshipNormalization,
     ReopenJevIdentityCorrection,
     RollbackSelection,
 )
+from common.exceptions import WorkspaceConflictError
+from core.project.domain_config_store import DomainConfigConflict
 from routes.project_settings import _error, _json, _project_error
 
 
@@ -278,6 +283,180 @@ async def advisory_decision(request):
     return JSONResponse({"decision": decision.to_dict()})
 
 
+def _limit(request, *, default: int, maximum: int) -> int | None:
+    raw = request.query_params.get("limit")
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if 1 <= value <= maximum else None
+
+
+def _projects_busy(exc: WorkspaceConflictError) -> JSONResponse:
+    return _error(
+        "projects_busy",
+        "Close the open chats first; this change needs every project idle",
+        409,
+        active_project_ids=exc.details.get("active_project_ids", []),
+    )
+
+
+def _domain_conflict(exc: DomainConfigConflict) -> JSONResponse:
+    return _error(
+        "domain_version_conflict",
+        "Domain configuration changed",
+        409,
+        expected_version=exc.expected_version,
+        actual_version=exc.actual_version,
+    )
+
+
+async def entity_cleanup_preview(request):
+    """Entities in this project, least recently mentioned first, with how much
+    each one is used, so the user can choose which to delete."""
+
+    if error := await _scope(request):
+        return error
+    limit = _limit(request, default=100, maximum=100)
+    if limit is None:
+        return _error("invalid_limit", "limit must be 1 to 100", 422)
+    service = request.app.state.runtime.projects.maintenance_service
+    try:
+        result = await service.preview_entity_cleanup(
+            request.path_params["project_id"], limit=limit
+        )
+    except ValueError:
+        return await _scope(request) or _error(
+            "project_unavailable", "Project is unavailable", 409
+        )
+    return JSONResponse(_wire(result))
+
+
+async def entity_cleanup(request):
+    """Delete chosen entities from this project. Messages stay; the entities'
+    relationships, mentions and Episode links in this project go. An entity
+    another project uses stays there."""
+
+    if error := await _scope(request, write=True):
+        return error
+    try:
+        body = EntityCleanup.model_validate(await _json(request))
+    except ValidationError:
+        return _error("invalid_cleanup", "Invalid entity cleanup selection", 422)
+    service = request.app.state.runtime.projects.maintenance_service
+    try:
+        result = await service.apply_entity_cleanup(
+            request.path_params["project_id"], entity_ids=list(body.entity_ids)
+        )
+    except ValueError:
+        return await _scope(request, write=True) or _error(
+            "entities_not_in_project",
+            "Every selected entity must belong to this project",
+            422,
+        )
+    return JSONResponse(_wire(result))
+
+
+async def reclassification_preview(request):
+    """What applying the active domain would change in stored entity types
+    and topics. Nothing is changed."""
+
+    if error := await _scope(request):
+        return error
+    limit = _limit(request, default=1000, maximum=1000)
+    if limit is None:
+        return _error("invalid_limit", "limit must be 1 to 1000", 422)
+    service = request.app.state.runtime.projects.maintenance_service
+    try:
+        result = await service.preview_historical_reclassification(
+            request.path_params["project_id"], limit=limit
+        )
+    except ValueError:
+        return await _scope(request) or _error(
+            "project_unavailable", "Project is unavailable", 409
+        )
+    return JSONResponse(_wire(result))
+
+
+async def reclassification(request):
+    """Apply the active domain to stored entity types and topics."""
+
+    if error := await _scope(request, write=True):
+        return error
+    try:
+        body = HistoricalReclassification.model_validate(await _json(request))
+    except ValidationError:
+        return _error("invalid_reclassification", "Invalid reclassification request", 422)
+    service = request.app.state.runtime.projects.maintenance_service
+    try:
+        result = await service.reclassify_historical_entities(
+            request.path_params["project_id"],
+            expected_domain_version=body.expected_domain_version,
+            batch_size=body.batch_size,
+            max_entities=body.max_entities,
+        )
+    except DomainConfigConflict as exc:
+        return _domain_conflict(exc)
+    except WorkspaceConflictError as exc:
+        return _projects_busy(exc)
+    except ValueError:
+        return await _scope(request, write=True) or _error(
+            "invalid_reclassification", "Invalid reclassification request", 422
+        )
+    return JSONResponse(_wire(result))
+
+
+async def relationship_normalization_preview(request):
+    """What applying the active domain would change in stored relationship
+    types. Nothing is changed."""
+
+    if error := await _scope(request):
+        return error
+    limit = _limit(request, default=1000, maximum=1000)
+    if limit is None:
+        return _error("invalid_limit", "limit must be 1 to 1000", 422)
+    service = request.app.state.runtime.projects.maintenance_service
+    try:
+        result = await service.preview_historical_relationship_normalization(
+            request.path_params["project_id"], limit=limit
+        )
+    except ValueError:
+        return await _scope(request) or _error(
+            "project_unavailable", "Project is unavailable", 409
+        )
+    return JSONResponse(_wire(result))
+
+
+async def relationship_normalization(request):
+    """Apply the active domain to stored relationship types."""
+
+    if error := await _scope(request, write=True):
+        return error
+    try:
+        body = RelationshipNormalization.model_validate(await _json(request))
+    except ValidationError:
+        return _error("invalid_normalization", "Invalid relationship normalization request", 422)
+    service = request.app.state.runtime.projects.maintenance_service
+    try:
+        result = await service.normalize_historical_relationships(
+            request.path_params["project_id"],
+            expected_domain_version=body.expected_domain_version,
+            batch_size=body.batch_size,
+            max_relationships=body.max_relationships,
+        )
+    except DomainConfigConflict as exc:
+        return _domain_conflict(exc)
+    except WorkspaceConflictError as exc:
+        return _projects_busy(exc)
+    except ValueError:
+        return await _scope(request, write=True) or _error(
+            "invalid_normalization", "Invalid relationship normalization request", 422
+        )
+    return JSONResponse(_wire(result))
+
+
 async def rollback_preview(request):
     result = await request.app.state.runtime.projects.preview_global_entity_merge_rollback(
         request.path_params["merge_id"]
@@ -319,4 +498,10 @@ routes = [
     Route("/v1/projects/{project_id}/maintenance/reviews/{review_id}/preview", project_preview, methods=["GET"]),
     Route("/v1/projects/{project_id}/maintenance/reviews/{review_id}/decision", project_decision, methods=["POST"]),
     Route("/v1/projects/{project_id}/maintenance/reviews/{review_id}/advisory", advisory_decision, methods=["POST"]),
+    Route("/v1/projects/{project_id}/maintenance/entity-cleanup", entity_cleanup_preview, methods=["GET"]),
+    Route("/v1/projects/{project_id}/maintenance/entity-cleanup", entity_cleanup, methods=["POST"]),
+    Route("/v1/projects/{project_id}/maintenance/reclassification", reclassification_preview, methods=["GET"]),
+    Route("/v1/projects/{project_id}/maintenance/reclassification", reclassification, methods=["POST"]),
+    Route("/v1/projects/{project_id}/maintenance/relationship-normalization", relationship_normalization_preview, methods=["GET"]),
+    Route("/v1/projects/{project_id}/maintenance/relationship-normalization", relationship_normalization, methods=["POST"]),
 ]

@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 
 from common.conf.domain_config import DomainConfig
+from common.exceptions import WorkspaceConflictError
 from common.schema.evidence import (
     EvidenceBundle,
     EvidenceEdge,
@@ -178,6 +179,26 @@ async def test_entity_reclassification_returns_the_writer_summary_without_embedd
     assert store.reclassification_calls[0]["user_name"] == "ada"
     assert store.reclassification_calls[0]["project_id"] == "project-1"
     assert store.embedding_calls == []
+
+
+@pytest.mark.no_network
+async def test_reclassification_with_a_chat_open_anywhere_is_a_busy_project():
+    """Entities are shared, so a chat open in any project blocks the change;
+    the error says which projects, as a conflict and not an engine failure."""
+
+    service, _reviews = _project_service(_relationship_review())
+    store = _ReclassificationStore(None)
+    service.resources.knowledge_store = store
+    service._active_projects["project-2"] = object()
+    service._project_leases["project-2"] = {"session-1"}
+
+    with pytest.raises(WorkspaceConflictError) as raised:
+        await service.reclassify_historical_entities(
+            "project-1", expected_domain_version=1
+        )
+
+    assert raised.value.details == {"active_project_ids": ["project-2"]}
+    assert store.reclassification_calls == []
 
 
 @pytest.mark.no_network

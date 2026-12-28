@@ -3,9 +3,17 @@
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 from common.schema.evidence import EvidencePointer
+from common.scoping import IDENTITY_ENTITY_ID
 
 
 class Decision(BaseModel):
@@ -126,3 +134,40 @@ class MergeProposal(MergeCandidates):
     reasoning: str = Field(min_length=1, max_length=4000)
     evidence_refs: tuple[EvidencePointer, ...] = Field(min_length=1, max_length=100)
     expected_state_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class EntityCleanup(BaseModel):
+    """Entities to delete from one project, chosen from the cleanup preview."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entity_ids: tuple[StrictInt, ...] = Field(min_length=1, max_length=100)
+
+    @field_validator("entity_ids")
+    @classmethod
+    def valid_ids(cls, values: tuple[int, ...]) -> tuple[int, ...]:
+        if any(value <= 0 for value in values) or len(set(values)) != len(values):
+            raise ValueError("Entity IDs must be unique positive integers")
+        if IDENTITY_ENTITY_ID in values:
+            raise ValueError("The user's own entity cannot be deleted")
+        return values
+
+
+class HistoricalReclassification(BaseModel):
+    """Apply the active domain to stored entity types and topics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_domain_version: StrictInt = Field(ge=0)
+    batch_size: StrictInt = Field(default=100, ge=1, le=1000)
+    max_entities: StrictInt | None = Field(default=None, ge=1)
+
+
+class RelationshipNormalization(BaseModel):
+    """Apply the active domain to stored relationship types."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_domain_version: StrictInt = Field(ge=0)
+    batch_size: StrictInt = Field(default=100, ge=1, le=1000)
+    max_relationships: StrictInt | None = Field(default=None, ge=1)

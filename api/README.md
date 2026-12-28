@@ -163,6 +163,22 @@ asked for it (shown in `/follow-ups`):
   Context returns `context_block_not_found` (404); when nothing matched,
   `forget_id` is null. `GET .../forget-records` lists every request with its
   `origin` (`conversation` or `user`) and whether its cleanup has finished.
+- **Entity cleanup:** `GET /v1/projects/{id}/maintenance/entity-cleanup` lists
+  the project's entities, least recently mentioned first, with how many of
+  this project's messages, relationships and Episodes use each (`limit` up to
+  100). `POST` the same path with `entity_ids` (up to 100) to delete them from
+  this project: their relationships, mentions and Episode links here go,
+  messages stay, and an entity another project uses stays there. A merged
+  entity goes with the ones merged into it. Your own entity can't be deleted.
+- **After changing the domain:** `GET .../maintenance/reclassification` shows
+  how the active domain would change stored entity types and topics, and
+  `GET .../maintenance/relationship-normalization` the same for relationship
+  types; nothing changes. `POST` either with the preview's `domain_version` as
+  `expected_domain_version` (optional `batch_size`, and `max_entities` or
+  `max_relationships`) to apply it. A domain changed since returns
+  `domain_version_conflict`; entities are shared, so a chat open in any
+  project returns `projects_busy` with `active_project_ids`. Archived
+  projects can preview but not apply.
 
 ## Database upgrades
 

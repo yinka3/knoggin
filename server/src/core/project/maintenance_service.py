@@ -11,7 +11,7 @@ from uuid import UUID
 from loguru import logger
 
 from common.conf.relationship_config import normalize_relationship
-from common.exceptions import MaintenanceConflictError
+from common.exceptions import MaintenanceConflictError, WorkspaceConflictError
 from common.schema.evidence import (
     EvidenceBundle,
     EvidenceNode,
@@ -1451,4 +1451,9 @@ class ProjectMaintenanceService:
             if self._project_leases.get(active_id)
         ]
         if active_runtime_projects:
-            raise RuntimeError(f"{message}; active projects: {active_runtime_projects}")
+            # A busy project, not a broken engine: the caller can retry once
+            # the chats close.
+            raise WorkspaceConflictError(
+                f"{message}; active projects: {active_runtime_projects}",
+                details={"active_project_ids": active_runtime_projects},
+            )
