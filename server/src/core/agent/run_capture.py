@@ -53,6 +53,7 @@ class RunCapture:
         readable_project_ids: list[str] | tuple[str, ...],
         max_bytes: int,
         max_runs_per_project: int,
+        max_age_days: int | None = None,
     ) -> None:
         self._postgres = postgres
         self.run_id = run_id
@@ -62,6 +63,7 @@ class RunCapture:
         self._readable = sorted({project_id, *readable_project_ids})
         self._max_bytes = max_bytes
         self._max_runs = max_runs_per_project
+        self._max_age_days = max_age_days
         self._events: list[tuple[str, str]] = []
         self._bytes = 0
         self.truncated = False
@@ -94,6 +96,15 @@ class RunCapture:
                            OFFSET %s)""",
                     (self._user_name, self._project_id, self._max_runs),
                 )
+                if self._max_age_days is not None:
+                    # And none older than the age limit, in any of the user's
+                    # projects, so a project no longer used does not keep its own.
+                    await cur.execute(
+                        """DELETE FROM public.agent_run_captures
+                           WHERE user_name = %s
+                             AND started_at < now() - make_interval(days => %s)""",
+                        (self._user_name, self._max_age_days),
+                    )
         except Exception:
             logger.exception("Run capture: could not record the start of run {}", self.run_id)
             return

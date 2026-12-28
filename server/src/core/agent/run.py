@@ -560,6 +560,9 @@ class AgentRun:
     # list the rest one line each.
     tiered_tools: bool = False
     loaded_tools: Set[str] = field(default_factory=set)
+    # How JEV chose the listed tools loaded at the start
+    # (core.agent.tool_preload), for the capture.
+    tool_preload: Optional[Dict[str, Any]] = None
     fresh_references: Set[str] = field(default_factory=set)
     reopened_references: Set[str] = field(default_factory=set)
     usage: StreamUsage = field(default_factory=_empty_usage)

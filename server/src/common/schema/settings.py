@@ -354,6 +354,8 @@ class RunCaptureSettings(ConfigModel):
 
     enabled: bool = True
     max_runs_per_project: int = Field(200, ge=1, le=100_000)
+    # Captures older than this are deleted, in every project of the user.
+    max_age_days: int = Field(90, ge=1, le=3_650)
     # Past this, further tool results are recorded without their bodies.
     max_bytes_per_run: int = Field(8 * 1024 * 1024, ge=64 * 1024, le=256 * 1024 * 1024)
 

@@ -31,6 +31,7 @@ from core.agent.run_capture import RunCapture
 from core.agent.run_settings_choice import SettingsChoice, choose_run_settings
 from core.agent.sources.document_selection import build_document_selection_candidate
 from core.agent.sources.pasted_text import build_pasted_text_candidates
+from core.agent.tool_preload import ToolPreload, choose_tool_preload
 from core.agent.tools.registry import Tools
 from core.knowledge.entity.maintenance_service import EntityMaintenanceService
 
@@ -113,6 +114,33 @@ class AgentOrchestrator:
             )
             return None
 
+    async def _choose_tool_preload(
+        self, config, run: AgentRun, message: str, pasted_text_spans,
+    ) -> ToolPreload | None:
+        """The listed tools JEV loads before a tiered run's first step, when
+        that is on. Never fails a run: without JEV the step loads them."""
+
+        jev = getattr(config, "jev", None)
+        if (
+            not run.tiered_tools
+            or self._jev_client is None
+            or jev is None
+            or getattr(jev, "tool_preload_mode", "disabled") == "disabled"
+            or not jev_api_key(jev.endpoint)
+        ):
+            return None
+        try:
+            return await choose_tool_preload(
+                self._jev_client, jev.capture_policy(), message,
+                [schema["function"]["name"] for schema in run.tool_runtime.schemas],
+                pasted_text_spans=pasted_text_spans,
+            )
+        except Exception:
+            logger.opt(exception=True).warning(
+                "Tool preload: JEV choice failed; the run loads tools itself."
+            )
+            return None
+
     @staticmethod
     def _tiered_tools(config) -> bool:
         """Whether working steps list most tools one line each."""
@@ -157,6 +185,7 @@ class AgentOrchestrator:
             readable_project_ids=list(readable or ()),
             max_bytes=settings.max_bytes_per_run,
             max_runs_per_project=settings.max_runs_per_project,
+            max_age_days=settings.max_age_days,
         )
 
     async def run_stream(
@@ -299,6 +328,12 @@ class AgentOrchestrator:
             )
             if settings_choice is not None:
                 run.settings_choice = settings_choice.record
+            preload = await self._choose_tool_preload(
+                config, run, incoming_user_query, pasted_text_spans
+            )
+            if preload is not None:
+                run.tool_preload = preload.record
+                run.loaded_tools.update(preload.tools)
 
             # Execution via AgentExecutor
             capture = self._run_capture(config, context, tools, run, run_settings)

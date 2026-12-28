@@ -328,6 +328,9 @@ def build_run(recorded: RecordedRun, *, tiered_tools: bool | None = None) -> Age
     run.brain_handles = dict(inputs.get("brain_handles") or {})
     run.question_type_guess = inputs.get("question_type_guess")
     run.project_focus = inputs.get("project_focus") or ""
+    if run.tiered_tools:
+        # The listed tools JEV loaded before the first step.
+        run.loaded_tools.update(inputs.get("preloaded_tools") or ())
     return run
 
 

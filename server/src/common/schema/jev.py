@@ -15,11 +15,11 @@ from pydantic import (
 
 Capability = Literal[
     "identity", "classification", "board", "relationship_support", "visibility",
-    "settings",
+    "settings", "tool_preload",
 ]
 CAPABILITIES = frozenset((
     "identity", "classification", "board", "relationship_support", "visibility",
-    "settings",
+    "settings", "tool_preload",
 ))
 Mode = Literal["disabled", "observe", "active"]
 Probability = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
@@ -66,6 +66,14 @@ class JevPolicy(JevModel):
     settings_max_auto_mode: Literal["normal", "research", "deep_research"] = "research"
     # The most a run's start waits for the choice.
     settings_seconds: float = Field(2, gt=0, le=30, allow_inf_nan=False)
+    # Tiered tools: at a run's start, which groups of listed tools the user's
+    # message will likely need, so a step does not spend a call loading them.
+    # Observe logs the groups without loading them.
+    tool_preload_mode: Mode = "disabled"
+    # How likely a group must be needed before it is loaded.
+    tool_preload_min_noul: Probability = 0.7
+    # The most a run's start waits for the groups.
+    tool_preload_seconds: float = Field(2, gt=0, le=30, allow_inf_nan=False)
     model: str = Field(
         "jev-1.13.0",
         pattern=r"^(?:jev-\d+\.\d+\.\d+|typesafe/jev-\d+\.\d+)$",
@@ -89,7 +97,10 @@ class JevPolicy(JevModel):
     identity_min_probability_margin: Probability = 0.2
     identity_min_evidence_noul: Probability = 0.8
     max_candidates: int = Field(8, ge=1, le=50)
-    identity_match_sample_rate: float = Field(0, ge=0, le=1, allow_inf_nan=False)
+    # In observe, the share of rule-based matches also asked of JEV, to audit
+    # how often a reuse is wrong. A mention whose candidates the rules turned
+    # down is always asked.
+    identity_match_sample_rate: float = Field(0.1, ge=0, le=1, allow_inf_nan=False)
     max_calls_per_window: int = Field(12, ge=1, le=100)
     max_questions_per_request: int = Field(16, ge=1, le=100)
     max_options_per_choice: int = Field(64, ge=2, le=255)

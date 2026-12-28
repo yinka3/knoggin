@@ -220,8 +220,17 @@ class RunNotebook:
         clone._previous_page = deepcopy(self._previous_page, memo)
         return clone
 
-    def _copy_page(self, memo: dict[int, Any] | None = None) -> "RunNotebook":
-        """Copy this page's own state; the previous page is left out."""
+    def _copy_page(
+        self, memo: dict[int, Any] | None = None, *, share_records: bool = False
+    ) -> "RunNotebook":
+        """Copy this page's own state; the previous page is left out.
+
+        With ``share_records`` the copy has its own section maps but shares
+        the record dicts in them. That is safe because a stored record is
+        never changed in place: an update builds a new dict and stores it
+        under the same reference (``_upsert``). It saves copying every
+        message and passage on each applied result.
+        """
 
         memo = {} if memo is None else memo
         clone = type(self)(
@@ -230,7 +239,11 @@ class RunNotebook:
             token_counter=self._token_counter,
         )
         memo[id(self)] = clone
-        clone._records = deepcopy(self._records, memo)
+        clone._records = (
+            {section: dict(records) for section, records in self._records.items()}
+            if share_records
+            else deepcopy(self._records, memo)
+        )
         clone._orders = deepcopy(self._orders, memo)
         clone._entity_pages = deepcopy(self._entity_pages, memo)
         clone._actions = deepcopy(self._actions, memo)
@@ -246,7 +259,7 @@ class RunNotebook:
         previous page: nothing changes a kept page, only rollover replaces
         it, so copying it on every apply was wasted work."""
 
-        clone = self._copy_page()
+        clone = self._copy_page(share_records=True)
         clone._previous_page = self._previous_page
         return clone
 
@@ -1356,7 +1369,7 @@ class RunNotebook:
 
         if recent_contributions < 0:
             raise ValueError("recent_contributions must not be negative")
-        previous_page = self._copy_page()
+        previous_page = self._copy_page(share_records=True)
         previous_page.show_previous_page = False
         retained = self._bounded_retained_references(
             self._retain_references(active_references, recent_contributions)

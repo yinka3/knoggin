@@ -95,6 +95,30 @@ async def test_only_the_newest_runs_of_a_project_are_kept(real_postgres_client):
     assert [row["run_id"] for row in rows] == ["other", "run-2", "run-3"]
 
 
+async def test_captures_past_the_age_limit_go_in_every_project(real_postgres_client):
+    client = real_postgres_client
+    await _sessions(client)
+    await _capture(client, "old-here").start({"question": "q"})
+    await _capture(client, "old-there", project_id="project-2", session_id="chat-2",
+                   readable_project_ids=[]).start({"question": "q"})
+    await _capture(client, "recent").start({"question": "q"})
+    await client.execute(
+        "UPDATE public.agent_run_captures SET started_at = now() - interval '40 days' "
+        "WHERE run_id LIKE 'old-%%'"
+    )
+    await client.execute(
+        "UPDATE public.agent_run_captures SET started_at = now() - interval '20 days' "
+        "WHERE run_id = 'recent'"
+    )
+
+    await _capture(client, "new", max_age_days=30).start({"question": "q"})
+
+    rows = await client.fetch_all(
+        "SELECT run_id FROM public.agent_run_captures ORDER BY run_id"
+    )
+    assert [row["run_id"] for row in rows] == ["new", "recent"]
+
+
 async def test_a_capture_erased_while_its_run_ran_is_not_written_back(real_postgres_client):
     client = real_postgres_client
     await _sessions(client)

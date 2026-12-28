@@ -50,6 +50,28 @@ def test_notebook_deduplicates_entities_and_creates_reference_pages_and_hints():
     assert notebook.as_dict()["knowledge"]["entities"]["entity:25"]["id"] == 25
 
 
+def test_a_working_copy_shares_records_but_never_changes_the_notebook_it_came_from():
+    notebook = RunNotebook(limits=AgentRunLimits())
+    notebook.apply(
+        "search_knowledge_entities",
+        {"data": [{"id": 24, "canonical_name": "Sarah", "details": "designer"}]},
+    )
+    before = notebook.section_items("entities")
+
+    copy = notebook._working_copy()
+    copy.apply(
+        "search_knowledge_entities",
+        {"data": [{"id": 24, "canonical_name": "Sarah", "details": "lead designer"},
+                  {"id": 25, "canonical_name": "Grace"}]},
+    )
+
+    # The copy saw the update and the new entity; the original saw neither.
+    assert [item["details"] for item in copy.section_items("entities")[:1]] == [
+        "lead designer"
+    ]
+    assert notebook.section_items("entities") == before
+
+
 def test_notebook_public_views_cannot_mutate_canonical_state():
     notebook = RunNotebook()
     notebook.apply("search_knowledge_entities", {"data": [{"id": 25, "canonical_name": "Grace"}]})

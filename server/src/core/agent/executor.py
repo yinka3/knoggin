@@ -2158,6 +2158,8 @@ class AgentExecutor:
             "quick_answer": ctx.quick_answer,
             "settings_choice": ctx.settings_choice,
             "tiered_tools": ctx.tiered_tools,
+            "tool_preload": ctx.tool_preload,
+            "preloaded_tools": sorted(ctx.loaded_tools),
             "notebook": ctx.notebook.as_dict() if ctx.has_any() else None,
         })
 
