@@ -70,8 +70,10 @@ class JevPolicy(JevModel):
     # message will likely need, so a step does not spend a call loading them.
     # Observe logs the groups without loading them.
     tool_preload_mode: Mode = "disabled"
-    # How likely a group must be needed before it is loaded.
-    tool_preload_min_noul: Probability = 0.7
+    # How likely a group must be needed before it is loaded. At 0.7 about
+    # half the groups loaded went unused; a group left out is loaded by the
+    # step when needed, so the bar is set high.
+    tool_preload_min_noul: Probability = 0.85
     # The most a run's start waits for the groups.
     tool_preload_seconds: float = Field(2, gt=0, le=30, allow_inf_nan=False)
     model: str = Field(

@@ -68,7 +68,7 @@ async def test_disabled_asks_nothing():
 
 
 async def test_active_loads_the_likely_groups_tools_that_the_run_may_call():
-    jev = FakeJev({"project_files": 0.9, "brain": 0.75, "commands": 0.5})
+    jev = FakeJev({"project_files": 0.9, "brain": 0.88, "commands": 0.8})
     callable_tools = _ALL - {"delete_project_file"}
 
     choice = await choose_tool_preload(
