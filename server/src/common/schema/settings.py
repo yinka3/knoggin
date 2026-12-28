@@ -244,7 +244,7 @@ class LLMSettings(ConfigModel):
     # Short jobs that sit between the agent's answer and the user, such as
     # naming the sources a plain-text answer used. Its calls never think, even
     # with thinking: provider_default. Empty uses extraction_model.
-    small_model: Optional[str] = None
+    utility_model: Optional[str] = None
     # A second model server, for roles that should not run at base_url: say,
     # memory building on your own GPU while the agent stays on OpenRouter. Any
     # OpenAI-compatible server but OpenRouter, which goes in base_url. Its key,
@@ -257,7 +257,7 @@ class LLMSettings(ConfigModel):
     agent_server: Literal["base", "second"] = "base"
     extraction_server: Literal["base", "second"] = "base"
     merge_server: Literal["base", "second"] = "base"
-    small_server: Literal["base", "second"] = "base"
+    utility_server: Literal["base", "second"] = "base"
     # Long windows and local models can take minutes for one completion.
     request_timeout_seconds: float = Field(300.0, gt=0, le=3_600, allow_inf_nan=False)
     # Thinking control. With planning_only (fast default), agent steps think:
@@ -280,10 +280,10 @@ class LLMSettings(ConfigModel):
         default_factory=LLMSpendingBudgetSettings
     )
 
-    @field_validator("small_model", "second_server_url")
+    @field_validator("utility_model", "second_server_url")
     @classmethod
     def _blank_is_unset(cls, value: Optional[str]) -> Optional[str]:
-        # "" clears small_model back to the extraction model, and
+        # "" clears utility_model back to the extraction model, and
         # second_server_url to no second server.
         return (value or "").strip() or None
 
@@ -317,8 +317,8 @@ class LLMSettings(ConfigModel):
             sharing = [role for role, model in roles.items() if model == name]
             if len({servers[role] for role in sharing}) > 1:
                 hint = (
-                    "; set small_model, which otherwise is the extraction model"
-                    if "small" in sharing and not self.small_model else ""
+                    "; set utility_model, which otherwise is the extraction model"
+                    if "utility" in sharing and not self.utility_model else ""
                 )
                 raise ValueError(
                     f"{name} is the model for {', '.join(sharing)}, which run on "
@@ -327,13 +327,13 @@ class LLMSettings(ConfigModel):
         return self
 
     def role_models(self) -> Dict[str, str]:
-        """Each role's model, the small model's empty one filled in."""
+        """Each role's model, the utility model's empty one filled in."""
 
         return {
             "agent": self.agent_model,
             "extraction": self.extraction_model,
             "merge": self.merge_model,
-            "small": self.small_model or self.extraction_model,
+            "utility": self.utility_model or self.extraction_model,
         }
 
     def second_server_models(self) -> frozenset[str]:

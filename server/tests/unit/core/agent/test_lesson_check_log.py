@@ -242,7 +242,7 @@ async def test_a_fallback_answer_is_logged_and_recorded_in_the_brain():
         return SimpleNamespace(cited_references=["M1", "BR1"], question_type="fact")
 
     llm.generate_text = summary
-    llm.generate_small = recovered
+    llm.generate_utility = recovered
     executor = AgentExecutor(run, llm, SimpleNamespace(document_service=None))
     recorded = []
 
@@ -283,7 +283,7 @@ def recovering(llm, *cited_lists):
         calls.append(kwargs)
         return SimpleNamespace(cited_references=replies.pop(0), question_type="fact")
 
-    llm.generate_small = recovered
+    llm.generate_utility = recovered
     return calls
 
 

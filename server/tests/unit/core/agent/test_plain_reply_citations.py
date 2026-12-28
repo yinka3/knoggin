@@ -24,9 +24,9 @@ class CitingLLM(ScriptedLLM):
         self.reply, self.error = reply, error
         self.citation_calls = []
 
-    # Recovery is a small-model job: the service picks the model, its server
+    # Recovery is a utility-model job: the service picks the model, its server
     # and thinking off.
-    async def generate_small(self, **kwargs):
+    async def generate_utility(self, **kwargs):
         self.citation_calls.append(kwargs)
         if self.error is not None:
             raise self.error

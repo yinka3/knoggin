@@ -24,8 +24,8 @@ from common.api_keys import (
 from common.schema.settings import LLMSettings
 from infrastructure.llm_client import base_url_override, effective_base_url
 
-# small_model is checked only when set; empty, it is the extraction model.
-ROLES = ("agent", "extraction", "merge", "small")
+# utility_model is checked only when set; empty, it is the extraction model.
+ROLES = ("agent", "extraction", "merge", "utility")
 # Knoggin's prompts often need more than this; Ollama's default is about 2K.
 SMALL_CONTEXT_TOKENS = 16_384
 # Names that only resolve on the user's own network: a Compose service name

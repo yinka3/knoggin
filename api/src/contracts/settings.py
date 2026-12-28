@@ -32,14 +32,14 @@ class LLMSettingsView(APIModel):
     agent_model: str
     extraction_model: str
     merge_model: str
-    # None means the extraction model does the small model's jobs.
-    small_model: str | None
+    # None means the extraction model does the utility model's jobs.
+    utility_model: str | None
     # The second model server, and where each role runs: "base" or "second".
     second_server_url: str | None
     agent_server: str
     extraction_server: str
     merge_server: str
-    small_server: str
+    utility_server: str
     base_url: str | None
     # KNOGGIN_LLM_BASE_URL, which the server uses instead of base_url when set.
     base_url_override: str | None
@@ -88,12 +88,12 @@ class SettingsView(APIModel):
                 agent_model=config.llm.agent_model,
                 extraction_model=config.llm.extraction_model,
                 merge_model=config.llm.merge_model,
-                small_model=config.llm.small_model,
+                utility_model=config.llm.utility_model,
                 second_server_url=config.llm.second_server_url,
                 agent_server=config.llm.agent_server,
                 extraction_server=config.llm.extraction_server,
                 merge_server=config.llm.merge_server,
-                small_server=config.llm.small_server,
+                utility_server=config.llm.utility_server,
                 base_url=config.llm.base_url,
                 base_url_override=base_url_override(),
                 request_timeout_seconds=config.llm.request_timeout_seconds,

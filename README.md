@@ -138,7 +138,7 @@ Knoggin works with any OpenAI-compatible server, such as Ollama, LM Studio, or v
    - `agent_model` answers your questions and calls tools. It needs tool-calling support (for example Qwen 2.5/3 or Llama 3.1 and later), and a stronger model gives better answers.
    - `extraction_model` builds memory in the background: Episodes, Context updates, and relationships. It runs often, so a smaller, faster model is usually a good trade. After each Context update it also checks every new block against the blocks already in its section. When the new block is a newer state of one ("Moved to Denver" beside "Lives in Boston"), the old block is replaced instead of kept beside it. That costs one small call for each update that adds such a block; set `developer_settings.ingestion.context.check_additions: false` to turn it off, or `check_model` to use another model.
    - `merge_model` gives advice when you review possible duplicate entities. It runs rarely, so a stronger model costs little.
-   - `small_model` does short jobs that happen while you wait, so a fast, cheap model fits. Today that's one job: when the agent answers in plain text instead of through its answer tool, it names the sources the answer used. Its calls never think, whatever `thinking` is set to. Leave it empty to use `extraction_model`.
+   - `utility_model` does short jobs that happen while you wait, so a fast, cheap model fits. Today that's one job: when the agent answers in plain text instead of through its answer tool, it names the sources the answer used. Its calls never think, whatever `thinking` is set to. Leave it empty to use `extraction_model`.
 
    ```yaml
    llm:
@@ -218,12 +218,12 @@ llm:
   merge_model: anthropic/claude-haiku-5.5
   extraction_model: qwen3:8b
   extraction_server: second
-  small_model: gemma4:e4b
-  small_server: second
+  utility_model: gemma4:e4b
+  utility_server: second
 ```
 
-- **Which server:** `agent_server`, `extraction_server`, `merge_server` and `small_server` are each `base` (the default) or `second`. A call goes to the second server when its model is one a role there names, so Context and Brain model overrides follow that role's model.
-- **One server per model:** a model name can't be on both servers. An empty `small_model` is the extraction model, so with `small_server: second`, either move extraction there too or name a small model.
+- **Which server:** `agent_server`, `extraction_server`, `merge_server` and `utility_server` are each `base` (the default) or `second`. A call goes to the second server when its model is one a role there names, so Context and Brain model overrides follow that role's model.
+- **One server per model:** a model name can't be on both servers. An empty `utility_model` is the extraction model, so with `utility_server: second`, either move extraction there too or name a utility model.
 - **The second server:** any OpenAI-compatible server except OpenRouter, which goes in `base_url`: Ollama, vLLM, LM Studio, here or on another machine. To use a local model for everything instead, set `base_url` to it.
 - **Its key:** `SECOND_SERVER_API_KEY`, if it needs one. It never gets `OPENROUTER_API_KEY` or `LLM_SERVER_API_KEY`, which belong to `base_url`.
 - **Compose:** `KNOGGIN_LLM_BASE_URL` doesn't change `second_server_url`, so when the API runs in Compose and the second server is the Ollama service, use `http://ollama:11434/v1`.

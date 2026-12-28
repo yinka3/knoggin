@@ -80,7 +80,7 @@ def test_settings_http_round_trip_redacts_secrets_and_reports_restart(
                 assert initial.status_code == 200
                 assert initial.json()["settings"]["llm"]["base_url"] is None
                 assert initial.json()["settings"]["llm"]["base_url_override"] is None
-                assert initial.json()["settings"]["llm"]["small_model"] is None
+                assert initial.json()["settings"]["llm"]["utility_model"] is None
                 assert (
                     initial.json()["settings"]["jev"]["shutdown_timeout_seconds"] == 5
                 )
@@ -114,26 +114,26 @@ def test_settings_http_round_trip_redacts_secrets_and_reports_restart(
                 assert overridden["thinking_warning"] is None
                 monkeypatch.delenv("KNOGGIN_LLM_BASE_URL")
                 await client.patch("/v1/settings/llm", json={"thinking": "planning_only"})
-                small = await client.patch("/v1/settings/llm", json={"small_model": "gemma4:e4b"})
+                small = await client.patch("/v1/settings/llm", json={"utility_model": "gemma4:e4b"})
                 assert small.status_code == 200
                 assert (await client.get("/v1/settings")).json()["settings"]["llm"][
-                    "small_model"
+                    "utility_model"
                 ] == "gemma4:e4b"
                 second = await client.patch("/v1/settings/llm", json={
-                    "second_server_url": "http://gpu-box:11434/v1", "small_server": "second",
+                    "second_server_url": "http://gpu-box:11434/v1", "utility_server": "second",
                 })
                 assert second.status_code == 200
                 view = (await client.get("/v1/settings")).json()["settings"]["llm"]
                 assert view["second_server_url"] == "http://gpu-box:11434/v1"
-                assert view["small_server"] == "second" and view["agent_server"] == "base"
+                assert view["utility_server"] == "second" and view["agent_server"] == "base"
                 assert view["second_server_api_key_configured"] is False
-                # Empty, the small model is the extraction model, which runs at base_url.
-                both = await client.patch("/v1/settings/llm", json={"small_model": ""})
+                # Empty, the utility model is the extraction model, which runs at base_url.
+                both = await client.patch("/v1/settings/llm", json={"utility_model": ""})
                 assert both.status_code == 422
                 await client.patch("/v1/settings/llm", json={
-                    "small_model": "", "small_server": "base", "second_server_url": "",
+                    "utility_model": "", "utility_server": "base", "second_server_url": "",
                 })
-                assert manager.config.llm.small_model is None
+                assert manager.config.llm.utility_model is None
                 assert manager.config.llm.second_server_url is None
                 jev = await client.patch(
                     "/v1/settings/jev", json={"shutdown_timeout_seconds": 8}
@@ -250,8 +250,8 @@ def test_model_server_check_tests_saved_or_unsaved_settings(settings_app, monkey
                 )
                 assert unsaved.json()["base_url"] == "http://10.0.0.5:11434/v1"
                 assert seen[-1].agent_model == "qwen3:14b"
-                await client.post("/v1/settings/llm/check", json={"small_model": "gemma4:e4b"})
-                assert seen[-1].small_model == "gemma4:e4b"
+                await client.post("/v1/settings/llm/check", json={"utility_model": "gemma4:e4b"})
+                assert seen[-1].utility_model == "gemma4:e4b"
                 assert manager.config.llm.base_url is None  # nothing was saved
 
                 for body in ({"api_key": "x"}, ["base_url"], {"request_timeout_seconds": -1}):

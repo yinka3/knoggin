@@ -4,7 +4,7 @@ An answer normally comes through submit_answer with its cited_references.
 When the model answers in plain text instead, the executor keeps that text as
 the answer (it has already streamed to the user), but nothing is cited: its
 sources, the tool track record and the Brain lines it followed all go
-uncredited. One short call to the small model, with thinking off, recovers
+uncredited. One short call to the utility model, with thinking off, recovers
 the citations for the text as it is.
 """
 
@@ -54,7 +54,7 @@ async def recover_citations(
 ) -> AnswerCitations:
     """Ask once which labels the answer relied on; the caller drops unknown ones."""
 
-    return await llm.generate_small(
+    return await llm.generate_utility(
         response_model=AnswerCitations,
         system=SYSTEM,
         user=citation_prompt(

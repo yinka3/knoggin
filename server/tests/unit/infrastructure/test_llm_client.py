@@ -1404,9 +1404,9 @@ def test_openrouter_sends_no_effort_a_model_cannot_take():
 
 @pytest.mark.unit
 @pytest.mark.no_network
-def test_small_model_calls_never_think_even_when_the_provider_decides():
+def test_utility_model_calls_never_think_even_when_the_provider_decides():
     full = _hosted_service("provider_default")
-    # provider_default leaves other calls alone, but a small-model call is off.
+    # provider_default leaves other calls alone, but a utility-model call is off.
     assert _sent_reasoning(full, "anthropic/claude-haiku-5.5", None) is None
     assert _sent_reasoning(full, "anthropic/claude-haiku-5.5", "off") == {"effort": "none"}
     assert _sent_reasoning(full, "google/gemini-3.1-pro-preview", "off") == {"effort": "low"}
@@ -1426,23 +1426,23 @@ def test_small_model_calls_never_think_even_when_the_provider_decides():
 
 @pytest.mark.unit
 @pytest.mark.no_network
-def test_the_small_model_is_the_extraction_model_until_one_is_chosen(monkeypatch):
+def test_the_utility_model_is_the_extraction_model_until_one_is_chosen(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "key")
     with (
         patch("infrastructure.llm_client.instructor.from_openai"),
         patch("infrastructure.llm_client.AsyncOpenAI"),
     ):
         service = LLMService(api_key="key", extraction_model="extract-v1")
-        assert service.small_model == "extract-v1"
+        assert service.utility_model == "extract-v1"
 
-        service.update_settings(LLMSettings(extraction_model="extract-v2", small_model="small-v1"))
-        assert service.small_model == "small-v1"
+        service.update_settings(LLMSettings(extraction_model="extract-v2", utility_model="small-v1"))
+        assert service.utility_model == "small-v1"
         # Clearing it hands the jobs back to the extraction model in use.
-        service.update_settings(LLMSettings(extraction_model="extract-v2", small_model="  "))
-        assert service.small_model == "extract-v2"
+        service.update_settings(LLMSettings(extraction_model="extract-v2", utility_model="  "))
+        assert service.utility_model == "extract-v2"
 
-    chosen = LLMService(api_key="", small_model="small-v1")
-    assert chosen.small_model == "small-v1"
+    chosen = LLMService(api_key="", utility_model="small-v1")
+    assert chosen.utility_model == "small-v1"
 
 
 
@@ -1491,7 +1491,7 @@ async def test_a_role_on_the_second_server_is_sent_there(monkeypatch):
     with patch_instructor, patch_openai:
         service = LLMService(
             api_key="base-server-key", agent_model="agent-v1", extraction_model="qwen3:8b",
-            small_model="gemma4:e4b", second_server_url=GPU,
+            utility_model="gemma4:e4b", second_server_url=GPU,
             second_server_models=frozenset({"qwen3:8b", "gemma4:e4b"}),
         )
         main, second = instructors
@@ -1499,9 +1499,9 @@ async def test_a_role_on_the_second_server_is_sent_there(monkeypatch):
         assert second.raw.built_with["base_url"] == GPU
         assert second.raw.built_with["api_key"] == "no-key-required"
 
-        # Memory building's default model runs there, and so does the small model.
+        # Memory building's default model runs there, and so does the utility model.
         await service.generate_structured(response_model=DummyModel, system="Extract.", user="u")
-        await service.generate_small(response_model=DummyModel, system="Cite.", user="u")
+        await service.generate_utility(response_model=DummyModel, system="Cite.", user="u")
         await service.generate_structured(
             response_model=DummyModel, system="s", user="u", model="agent-v1"
         )
@@ -1555,7 +1555,7 @@ async def test_settings_changes_start_move_and_stop_the_second_server(monkeypatc
         assert service._route("qwen3:8b") is None
 
         on_gpu = LLMSettings(
-            **base, second_server_url=GPU, extraction_server="second", small_server="second"
+            **base, second_server_url=GPU, extraction_server="second", utility_server="second"
         )
         service.update_settings(on_gpu)
         first = service._second
@@ -1572,7 +1572,7 @@ async def test_settings_changes_start_move_and_stop_the_second_server(monkeypatc
 
         # Moving the role back keeps the server but sends it nothing.
         service.update_settings(on_gpu.model_copy(update={
-            "extraction_server": "base", "small_server": "base",
+            "extraction_server": "base", "utility_server": "base",
         }))
         assert service._second is first and service._route("qwen3:8b") is None
 
@@ -1597,7 +1597,7 @@ def test_settings_put_each_model_on_one_server():
     assert LLMSettings(second_server_url=" ").second_server_url is None
     settings = LLMSettings(
         second_server_url=f"{GPU}/", extraction_model="qwen3:8b",
-        extraction_server="second", small_server="second",
+        extraction_server="second", utility_server="second",
     )
     assert settings.second_server_url == GPU
     assert settings.second_server_models() == {"qwen3:8b"}
@@ -1611,5 +1611,5 @@ def test_settings_put_each_model_on_one_server():
     # Calls find their server by model name, so one name can't be on both.
     with pytest.raises(ValueError, match="run on different servers"):
         LLMSettings(second_server_url=GPU, merge_server="second")
-    with pytest.raises(ValueError, match="set small_model"):
+    with pytest.raises(ValueError, match="set utility_model"):
         LLMSettings(second_server_url=GPU, extraction_model="qwen3:8b", extraction_server="second")

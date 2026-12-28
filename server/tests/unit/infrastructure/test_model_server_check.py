@@ -106,17 +106,17 @@ async def test_a_refused_key_names_the_variable(monkeypatch):
 
 
 
-async def test_a_chosen_small_model_is_checked_and_an_empty_one_is_not():
+async def test_a_chosen_utility_model_is_checked_and_an_empty_one_is_not():
     # Empty, the extraction model does its jobs, so there is nothing else to find.
     assert [m["role"] for m in (await check_model_server(
         LLMSettings(base_url=OLLAMA, **MODELS), transport=server()
     ))["models"]] == ["agent_model", "extraction_model", "merge_model"]
 
     result = await check_model_server(
-        LLMSettings(base_url=OLLAMA, small_model="gemma4:e4b", **MODELS), transport=server()
+        LLMSettings(base_url=OLLAMA, utility_model="gemma4:e4b", **MODELS), transport=server()
     )
     assert result["models"][-1] == {
-        "role": "small_model", "name": "gemma4:e4b", "found": False,
+        "role": "utility_model", "name": "gemma4:e4b", "found": False,
         "context_tokens": None, "note": None,
     }
     assert result["ok"] is False
@@ -134,11 +134,11 @@ async def test_each_server_is_checked_for_the_roles_that_run_on_it(monkeypatch):
     def either(request):
         return (ollama if request.url.host == "gpu-box" else openrouter).handle_request(request)
 
-    async def check(small_model):
+    async def check(utility_model):
         return await check_model_server(
             LLMSettings(
                 second_server_url=gpu, extraction_model="qwen3:8b", extraction_server="second",
-                small_model=small_model, small_server="second",
+                utility_model=utility_model, utility_server="second",
             ),
             transport=httpx.MockTransport(either),
         )
@@ -150,7 +150,7 @@ async def test_each_server_is_checked_for_the_roles_that_run_on_it(monkeypatch):
     assert second["server"] == "ollama" and second["base_url"] == gpu
     assert second["key"] == {"variable": "SECOND_SERVER_API_KEY", "configured": False, "refused": None}
     assert [(m["role"], m["name"]) for m in second["models"]] == [
-        ("extraction_model", "qwen3:8b"), ("small_model", "gemma4:e4b"),
+        ("extraction_model", "qwen3:8b"), ("utility_model", "gemma4:e4b"),
     ]
     assert second["models"][0]["context_tokens"] == 32_768
 
@@ -238,7 +238,7 @@ async def test_a_key_over_plain_http_outside_the_network_is_warned_about(monkeyp
     # The second server is warned about with its own key.
     monkeypatch.setenv("SECOND_SERVER_API_KEY", "second-key")
     assert await warnings(
-        "http://10.0.0.5:8000/v1", small_model="gemma4:e4b", small_server="second",
+        "http://10.0.0.5:8000/v1", utility_model="gemma4:e4b", utility_server="second",
         second_server_url="http://34.120.5.9:8000/v1",
     ) == [
         "SECOND_SERVER_API_KEY would be sent unencrypted to 34.120.5.9; "
