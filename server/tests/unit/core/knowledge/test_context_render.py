@@ -799,3 +799,43 @@ async def test_forgotten_blocks_leave_context_and_the_file_while_the_rest_stays(
         block_ids=frozenset({forgotten.block_id}),
     ) is None
     assert len(captured) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_forgetting_blocks_needs_a_context_that_can_be_read():
+    current = _snapshot(_block(section_key="current_state", markdown="Ada ships on Friday"))
+    policy = IngestionPolicy.capture(
+        extraction=ExtractionSettings(),
+        entity_resolution=EntityResolutionSettings(),
+        compiled_domain=_domain(),
+    )
+
+    class Reader:
+        revision = None
+
+        async def get_current_revision(self, **_scope):
+            return self.revision
+
+        async def get_snapshot(self, _revision_id, **_scope):
+            return None
+
+    reader = Reader()
+    projection = ContextProjection(reader=reader, writer=object(), filesystem=object())
+
+    async def reconcile(**_kwargs):
+        return None
+
+    projection.reconcile = reconcile
+    request = dict(
+        user_name="ada", project_id="project-1", ingestion_policy=policy,
+        block_ids=frozenset({uuid4()}),
+    )
+
+    # A project with no Context yet has nothing to forget there.
+    assert await projection.remove_forgotten_blocks(**request) is None
+
+    # A current revision that cannot be read is an error, not "nothing to do".
+    reader.revision = current
+    with pytest.raises(RuntimeError, match="cannot be materialized"):
+        await projection.remove_forgotten_blocks(**request)

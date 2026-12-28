@@ -36,7 +36,7 @@ from core.knowledge.context.models import (
 from core.knowledge.context.projection import ContextProjectionResult
 from core.knowledge.context.render import apply_context_edits, context_block_hash
 from core.knowledge.context.updater import ContextUpdateResult
-from infrastructure.job.base import JobContext
+from infrastructure.job.base import JobContext, JobResult
 from infrastructure.job.scheduler import Scheduler
 
 
@@ -1238,3 +1238,52 @@ async def test_a_failed_forget_cleanup_backs_off_without_holding_back_conversati
     await job.execute(context)
     assert store.work_reads == 2 and store.completed == 1
     assert job._forget_failures == 0
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_a_chat_forget_with_no_context_left_still_rewrites_episodes():
+    store = _ForgetStore({"block_ids": [], "pending": True})
+    projection = _ForgettingProjection()
+    admission = _CountingAdmission()
+    job = _forget_job(store, projection, admission, [1_000])
+
+    await job.execute(JobContext(user_name="ada", project_id="project-1"))
+
+    assert projection.removed == [] and store.completed == 1
+    assert admission.claims == 1
+
+
+class _WindowOpeningProjection(_ForgettingProjection):
+    """Removing blocks commits a Context revision in its own window."""
+
+    def __init__(self, store):
+        super().__init__()
+        self.store = store
+
+    async def remove_forgotten_blocks(self, **kwargs):
+        await super().remove_forgotten_blocks(**kwargs)
+        self.store.active = object()
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_the_window_removing_forgotten_blocks_finishes_before_any_claim():
+    store = _ForgetStore({"block_ids": [uuid4()], "pending": True})
+    projection = _WindowOpeningProjection(store)
+    admission = _CountingAdmission()
+    job = _forget_job(store, projection, admission, [1_000])
+    drained = []
+    finished = JobResult(success=True, summary="forget revision committed")
+
+    async def drain(window, ctx):
+        drained.append(window)
+        return finished
+
+    job._drain_window = drain
+
+    result = await job.execute(JobContext(user_name="ada", project_id="project-1"))
+
+    assert result is finished
+    assert drained == [store.active]
+    assert admission.claims == 0

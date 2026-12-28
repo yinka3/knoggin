@@ -17,6 +17,7 @@ from core.knowledge.db.readers.semantic_window_reader import SemanticWindowReade
 from core.knowledge.db.writers.forget_writer import ForgetWriter
 from core.knowledge.db.writers.graph_writer import GraphWriter
 from core.knowledge.db.writers.message_lifecycle_writer import MessageLifecycleWriter
+from core.knowledge.store import KnowledgeStore
 
 SECRET = "my diagnosis is lupus"
 STEER = "mention the lupus result"
@@ -588,9 +589,10 @@ async def _context(client):
 
 
 def _on_request(client, **chosen):
-    return MessageLifecycleWriter(client, None).forget_on_request(
-        user_name="ada", project_id="project-1", **chosen
-    )
+    # Through the store, as the maintenance service calls it.
+    store = object.__new__(KnowledgeStore)
+    store._message_lifecycle_writer = MessageLifecycleWriter(client, None)
+    return store.forget_on_request(user_name="ada", project_id="project-1", **chosen)
 
 
 async def _cleanup_work(client):
@@ -687,3 +689,18 @@ async def test_a_block_a_chat_forget_left_in_context_is_still_cleanup_work(
     # The same request again is one record.
     assert await _forget(client, 1) == []
     assert len(await client.fetch_all("SELECT 1 FROM public.project_forget_records")) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_a_forget_must_say_who_asked_and_what_goes():
+    writer = MessageLifecycleWriter(None, None)
+
+    # A forget found in conversation is tied to the message that asked.
+    with pytest.raises(ValueError, match="request message"):
+        await writer.forget_messages(
+            user_name="ada", project_id="project-1", values=("lupus",),
+            message_ids=(), block_ids=(),
+        )
+    with pytest.raises(ValueError, match="Say what to forget"):
+        await writer.forget_on_request(user_name="ada", project_id="project-1")

@@ -1376,3 +1376,28 @@ async def test_generate_structured_records_the_cost_the_provider_billed(llm_serv
     kwargs = service._spending_ledger.record.call_args.kwargs
     assert kwargs["reported_cost_usd"] == pytest.approx(0.0042)
     assert kwargs["approximate_usage"] is False
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_openrouter_sends_no_effort_a_model_cannot_take():
+    service = _hosted_service()
+    no_reasoning = _listed_row("no/reasoning", None)
+    no_reasoning.supported_parameters = ["tools", "max_tokens"]
+    service._store_model_list(SimpleNamespace(data=[
+        _listed_row("mandatory/any-effort", {"mandatory": True, "supported_efforts": None}),
+        _listed_row("empty/efforts", {"mandatory": False, "supported_efforts": []}),
+        no_reasoning,
+    ]))
+
+    # Mandatory thinking with no listed effort has no lowest one to pick.
+    assert _sent_reasoning(service, "mandatory/any-effort", None) is None
+    assert _sent_reasoning(service, "empty/efforts", None) is None
+    # A model that does not take the reasoning parameter is sent none, even
+    # on a thinking step, since the request requires every parameter it sends.
+    assert _sent_reasoning(
+        service, "no/reasoning", "high", max_completion_tokens=8_000
+    ) is None
+
+    with pytest.raises(ValueError, match="Unsupported reasoning level"):
+        _sent_reasoning(service, "anthropic/claude-haiku-5.5", "extreme")

@@ -791,3 +791,38 @@ async def test_merge_and_review_transition_share_one_transaction(monkeypatch):
 
     assert service.writer.cursor is service.review_writer.cursor
     assert client.transaction_enters == 1
+
+
+@pytest.mark.no_network
+async def test_a_user_forget_wakes_the_memory_job_only_when_it_recorded_something():
+    service, _reviews = _project_service(_relationship_review())
+    calls = []
+    outcomes = [SimpleNamespace(forget_id=uuid4()), None]
+
+    class Store:
+        async def forget_on_request(self, **kwargs):
+            calls.append(kwargs)
+            return outcomes.pop(0)
+
+    class Runtime:
+        wakes = 0
+
+        def signal_semantic_work(self):
+            self.wakes += 1
+            return True
+
+    runtime = Runtime()
+    service.resources.knowledge_store = Store()
+    service._active_projects["project-1"] = runtime
+    block = uuid4()
+
+    recorded = await service.forget("project-1", values=("lupus",), block_ids=(block,))
+    assert recorded is not None and runtime.wakes == 1
+    assert calls[0] == {
+        "user_name": "ada", "project_id": "project-1",
+        "values": ("lupus",), "message_ids": (), "block_ids": (block,),
+    }
+
+    # Nothing matched: no request to clean up, so the job is left asleep.
+    assert await service.forget("project-1", message_ids=(7,)) is None
+    assert runtime.wakes == 1
