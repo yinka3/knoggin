@@ -5,7 +5,8 @@ from uuid import uuid4
 import pytest
 
 from common.schema.ingestion.contracts import EntityMention
-from core.knowledge.entity.resolver import EntityResolver, _words_cover
+from core.knowledge.entity.name_words import words_cover
+from core.knowledge.entity.resolver import EntityResolver
 from tests.unit.core.knowledge.test_jev_identity_observe import Store, identity_policy
 
 pytestmark = pytest.mark.no_network
@@ -47,7 +48,7 @@ async def resolved(store, name, text, entity_type="Person"):
     ("P.", "Priya Raman", False),
 ])
 def test_every_word_of_a_mention_must_stand_for_a_word_of_the_name(mention, name, covered):
-    assert _words_cover(mention.casefold(), name.casefold()) is covered
+    assert words_cover(mention, name) is covered
 
 
 async def test_an_initial_and_surname_reuse_the_person_instead_of_making_a_copy():

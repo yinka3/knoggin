@@ -18,6 +18,7 @@ from core.knowledge.db.writers.global_entity_merge_writer import (
 )
 from core.knowledge.db.writers.maintenance_review_writer import MaintenanceReviewWriter
 from core.knowledge.entity.merge_advisor import EntityMergeAdvisor
+from core.knowledge.entity.name_words import name_words, words_cover
 from core.knowledge.maintenance.maintenance_reviews import (
     EntityContextMergeChoice,
     EntityMergePlan,
@@ -27,6 +28,46 @@ from infrastructure.postgres_client import PostgresClient
 
 _CANDIDATE_PAGE_SIZE = 100
 _MAX_CANDIDATE_PAGES = 10
+
+
+
+# A word in more entity names than this is too common to pair names on.
+_PAIRING_WORD_MAX_NAMES = 50
+
+
+def name_form_pairs(names: dict[int, str]) -> list[tuple[int, int]]:
+    """Pairs of entities, lower id first, one of whose names is a shorter form
+    of the other's ("P. Raman" and "Priya Raman"), or that have the same
+    words. Only names sharing a word are compared, and not on a word so
+    common that most names would pair on it."""
+
+    words = {
+        entity_id: {word for word in name_words(name) if len(word) > 1}
+        for entity_id, name in names.items()
+    }
+    by_word: dict[str, set[int]] = {}
+    for entity_id, found in words.items():
+        for word in found:
+            by_word.setdefault(word, set()).add(entity_id)
+    pairs: set[tuple[int, int]] = set()
+    for entity_id, found in words.items():
+        others = set().union(*(
+            by_word[word] for word in found
+            if len(by_word[word]) <= _PAIRING_WORD_MAX_NAMES
+        ))
+        for other in others:
+            if other <= entity_id:
+                continue
+            first, second = names[entity_id], names[other]
+            if (
+                # The same words ("P. Raman", "P Raman"); a pair the exact
+                # match also finds keeps its exact signal.
+                name_words(first) == name_words(second)
+                or words_cover(first, second)
+                or words_cover(second, first)
+            ):
+                pairs.add((entity_id, other))
+    return sorted(pairs)
 
 
 class EntityMaintenanceService:
@@ -103,6 +144,14 @@ class EntityMaintenanceService:
                   AND dismissed.entity_b_id = p.entity_b_id)
             """
             handled_params = (actor.strip(), actor.strip())
+        named = await self.postgres.fetch_all(
+            "SELECT entity_id, canonical_name FROM public.entities "
+            "WHERE user_name = %s AND status = 'active' AND entity_id <> 1",
+            (actor.strip(),),
+        )
+        forms = name_form_pairs(
+            {int(row["entity_id"]): row["canonical_name"] or "" for row in named}
+        )
         rows = await self.postgres.fetch_all(
             f"""
             WITH active AS (
@@ -111,13 +160,15 @@ class EntityMaintenanceService:
                 FROM public.entities e
                 WHERE e.user_name = %s AND e.status = 'active'
                   AND e.entity_id <> 1
-            ), pairs AS (
+            ), found AS (
                 SELECT a.entity_id AS entity_a_id,
                        b.entity_id AS entity_b_id,
                        a.canonical_name AS name_a,
                        b.canonical_name AS name_b,
                        CASE WHEN a.normalized_name = b.normalized_name
-                            THEN 'canonical_name' ELSE 'alias' END AS signal
+                            THEN 'canonical_name' ELSE 'alias' END AS signal,
+                       CASE WHEN a.normalized_name = b.normalized_name
+                            THEN 0 ELSE 1 END AS strength
                 FROM active a
                 JOIN active b ON b.entity_id > a.entity_id
                 WHERE a.normalized_name = b.normalized_name
@@ -133,6 +184,28 @@ class EntityMaintenanceService:
                          AND lower(regexp_replace(btrim(alias.alias), '\\s+', ' ', 'g'))
                              = a.normalized_name
                    )
+                UNION ALL
+                -- One name a shorter form of the other ("P. Raman", "Priya Raman"),
+                -- for entities given the same type somewhere ("Priya" the
+                -- person is not paired with "Priya Labs" the company).
+                SELECT a.entity_id, b.entity_id, a.canonical_name, b.canonical_name,
+                       'name_form', 2
+                FROM unnest(%s::bigint[], %s::bigint[]) AS form(a_id, b_id)
+                JOIN active a ON a.entity_id = form.a_id
+                JOIN active b ON b.entity_id = form.b_id
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM public.project_entity_contexts type_a
+                    JOIN public.project_entity_contexts type_b
+                      ON type_b.entity_type = type_a.entity_type
+                    WHERE type_a.entity_id = a.entity_id AND type_a.user_name = %s
+                      AND type_b.entity_id = b.entity_id AND type_b.user_name = %s
+                )
+            ), pairs AS (
+                SELECT DISTINCT ON (entity_a_id, entity_b_id)
+                       entity_a_id, entity_b_id, name_a, name_b, signal
+                FROM found
+                ORDER BY entity_a_id, entity_b_id, strength
             )
             SELECT p.entity_a_id, p.entity_b_id, p.name_a, p.name_b, p.signal,
                    COALESCE(array_agg(DISTINCT context.project_id)
@@ -147,7 +220,11 @@ class EntityMaintenanceService:
             ORDER BY message_ref_count DESC, p.entity_a_id, p.entity_b_id
             LIMIT %s OFFSET %s
             """,
-            (actor.strip(), *handled_params, limit, offset),
+            (
+                actor.strip(), [a for a, _ in forms], [b for _, b in forms],
+                actor.strip(), actor.strip(),
+                *handled_params, limit, offset,
+            ),
         )
         return [
             {

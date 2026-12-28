@@ -32,6 +32,7 @@ def _quiescence_row(
 async def test_duplicate_candidate_limit_is_applied_after_evidence_ordering():
     client = RecordingPostgresClient(
         fetch_all_results=[
+            [],  # the names compared for shorter forms
             [
                 {
                     "entity_a_id": 4,
@@ -51,7 +52,7 @@ async def test_duplicate_candidate_limit_is_applied_after_evidence_ordering():
     )
 
     assert candidates[0]["message_ref_count"] == 7
-    query = client.calls[0][1]
+    query = client.calls[1][1]
     assert query.index("ORDER BY message_ref_count DESC") < query.index("LIMIT %s")
     assert "p.entity_a_id, p.entity_b_id" in query
 

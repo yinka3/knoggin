@@ -325,3 +325,30 @@ async def test_blocked_inbox_skips_a_row_whose_survivor_is_no_longer_in_the_pair
     )
 
     assert await service.list_blocked_duplicates() == []
+
+
+async def _person(pg, entity_id, name, entity_type="Person"):
+    await pg.execute(
+        "INSERT INTO public.entities (entity_id, user_name, canonical_name) VALUES (%s, 'ada', %s)",
+        (entity_id, name),
+    )
+    await pg.execute(
+        """INSERT INTO public.project_entity_contexts
+               (project_id, entity_id, user_name, entity_type, topic)
+           VALUES ('project-1', %s, 'ada', %s, 'General')""",
+        (entity_id, entity_type),
+    )
+
+
+async def test_a_shorter_form_of_a_name_is_a_duplicate_candidate(real_postgres_client):
+    pg = real_postgres_client
+    await _person(pg, 2, "Priya Raman")
+    await _person(pg, 3, "P. Raman")
+    await _person(pg, 4, "Priya Labs", "Company")
+    await _person(pg, 5, "Priya Raman")
+
+    found = await EntityMaintenanceService(pg, "ada").discover_duplicate_candidates()
+
+    signals = {(row["entity_a_id"], row["entity_b_id"]): row["signal"] for row in found}
+    # The exact copy keeps its exact signal; "Priya Labs" is not a person.
+    assert signals == {(2, 3): "name_form", (2, 5): "canonical_name", (3, 5): "name_form"}
