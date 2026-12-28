@@ -24,6 +24,7 @@ from core.agent.tool_references import (
     resolve_agent_tool_arguments,
 )
 from core.agent.tools.registry import Tools, get_tool_definition
+from core.knowledge.db.writers.tool_audit_writer import ToolAuditWriter
 
 
 def _coerce_arg(value, expected_type: str):
@@ -403,46 +404,19 @@ async def _start_tool_audit(
         )
 
     audit_id = str(uuid.uuid4())
-    await postgres.execute(
-        """
-        INSERT INTO public.agent_tool_audits (
-            audit_id,
-            user_name,
-            agent_id,
-            project_id,
-            session_id,
-            run_id,
-            tool_name,
-            capability,
-            arguments,
-            status
-        ) VALUES (
-            %(audit_id)s,
-            %(user_name)s,
-            %(agent_id)s,
-            %(project_id)s,
-            %(session_id)s,
-            %(run_id)s,
-            %(tool_name)s,
-            %(capability)s,
-            %(arguments)s::jsonb,
-            'started'
-        )
-        """,
-        {
-            "audit_id": audit_id,
-            "user_name": authorization.user_name,
-            "agent_id": authorization.agent_id,
-            "project_id": authorization.audit_project_id,
-            "session_id": authorization.session_id,
-            "run_id": authorization.run_id,
-            "tool_name": tool_name,
-            "capability": capability,
-            "arguments": json.dumps(
-                _redact_audit_value(arguments),
-                default=str,
-            ),
-        },
+    await ToolAuditWriter(postgres).start(
+        audit_id=audit_id,
+        user_name=authorization.user_name,
+        agent_id=authorization.agent_id,
+        project_id=authorization.audit_project_id,
+        session_id=authorization.session_id,
+        run_id=authorization.run_id,
+        tool_name=tool_name,
+        capability=capability,
+        arguments=json.dumps(
+            _redact_audit_value(arguments),
+            default=str,
+        ),
     )
     return audit_id
 
@@ -455,25 +429,15 @@ async def _finish_tool_audit(
     result=None,
     error: Optional[str] = None,
 ) -> None:
-    await tools.postgres.execute(
-        """
-        UPDATE public.agent_tool_audits
-        SET status = %(status)s,
-            result = %(result)s::jsonb,
-            error = %(error)s,
-            completed_at = NOW()
-        WHERE audit_id = %(audit_id)s
-        """,
-        {
-            "audit_id": audit_id,
-            "status": status,
-            "result": (
-                json.dumps(_redact_audit_value(result), default=str)
-                if result is not None
-                else None
-            ),
-            "error": error,
-        },
+    await ToolAuditWriter(tools.postgres).finish(
+        audit_id=audit_id,
+        status=status,
+        result=(
+            json.dumps(_redact_audit_value(result), default=str)
+            if result is not None
+            else None
+        ),
+        error=error,
     )
 
 

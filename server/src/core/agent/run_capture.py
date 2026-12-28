@@ -180,3 +180,20 @@ class RunCapture:
             logger.exception("Run capture: could not record the end of run {}", self.run_id)
         finally:
             self._events.clear()
+
+
+async def load_capture(postgres: Any, run_id: str) -> dict[str, Any] | None:
+    """A captured run's row; None when there is no such run."""
+
+    return await postgres.fetch_one(
+        "SELECT * FROM public.agent_run_captures WHERE run_id = %s", (run_id,),
+    )
+
+
+async def load_capture_events(postgres: Any, run_id: str) -> list[dict[str, Any]]:
+    """A captured run's events, in order."""
+
+    return await postgres.fetch_all(
+        "SELECT kind, payload FROM public.agent_run_capture_events "
+        "WHERE run_id = %s ORDER BY sequence", (run_id,),
+    )

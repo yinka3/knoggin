@@ -6,6 +6,7 @@ from typing import Dict, List, Optional
 
 from common.exceptions import ToolExecutionError
 from common.host_run_paths import host_run_part
+from core.knowledge.db.readers.project_reader import ProjectReader
 from core.knowledge.documents.constants import SENSITIVE_FILE_PATTERNS
 from core.knowledge.documents.scanning import matches_pattern, normalize_relative_path
 from core.project.project_files import (
@@ -254,11 +255,10 @@ class ProjectFileTools:
         workspace = normalized.partition("/")[0] if "/" in normalized else None
         postgres = getattr(self, "postgres", None)
         if workspace is not None and postgres is not None:
-            row = await postgres.fetch_one(
-                "SELECT workspaces FROM public.projects WHERE user_name = %s AND project_id = %s",
-                (self.user_name, self.project_id),
+            stored = await ProjectReader(postgres).workspaces(
+                user_name=self.user_name, project_id=self.project_id
             )
-            settings = parse_workspaces(row["workspaces"] if row else {}).get(workspace)
+            settings = parse_workspaces(stored if stored is not None else {}).get(workspace)
             if settings is not None and settings.read_only:
                 raise PermissionError(
                     f"The {workspace} workspace is read-only for agents. The user can "

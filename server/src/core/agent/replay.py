@@ -42,6 +42,7 @@ from common.schema.agent.identity import AgentConfig
 from common.schema.agent.research import ResearchProfile
 from common.schema.agent.settings import PromptMemoryBudget
 from core.agent.run import AgentIdentity, AgentRun, AgentRunLimits
+from core.agent.run_capture import load_capture, load_capture_events
 
 ModelMode = Literal["recorded", "live"]
 ToolMode = Literal["strict", "lenient"]
@@ -98,17 +99,12 @@ class RecordedRun:
 
 
 async def load_recorded_run(postgres: Any, run_id: str) -> RecordedRun:
-    row = await postgres.fetch_one(
-        "SELECT * FROM public.agent_run_captures WHERE run_id = %s", (run_id,),
-    )
+    row = await load_capture(postgres, run_id)
     if row is None:
         raise LookupError(f"No captured run {run_id!r}")
     if row["status"] == "running":
         raise ValueError(f"Run {run_id!r} has not finished; its events are not written yet")
-    events = await postgres.fetch_all(
-        "SELECT kind, payload FROM public.agent_run_capture_events "
-        "WHERE run_id = %s ORDER BY sequence", (run_id,),
-    )
+    events = await load_capture_events(postgres, run_id)
     return RecordedRun.from_rows(row, events)
 
 

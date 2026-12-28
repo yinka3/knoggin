@@ -45,6 +45,27 @@ class DocumentReader:
             .replace("_", "\\_")
         )
 
+    async def index_statuses(self, document_ids: list[str]) -> List[Dict]:
+        """Each of these documents' path, index status, next retry and error."""
+
+        return await self._client.fetch_all(
+            """SELECT document_id::text AS document_id, relative_path, status,
+                      next_index_retry_at, error_message
+               FROM public.project_documents
+               WHERE project_id = %s AND document_id = ANY(%s::uuid[])""",
+            (self._project_id, document_ids),
+        )
+
+    async def document_id_for_path(self, relative_path: str) -> Optional[str]:
+        """The id of the project document at this path, unless deleted."""
+
+        row = await self._client.fetch_one(
+            """SELECT document_id::text AS document_id FROM public.project_documents
+                   WHERE project_id = %s AND relative_path = %s AND status <> 'deleted'""",
+            (self._project_id, relative_path),
+        )
+        return None if row is None else row["document_id"]
+
     async def fetch_scan_settings(self) -> Optional[Dict]:
         """Return the raw settings row for this project, or None."""
         rows = await self._client.fetch_all(

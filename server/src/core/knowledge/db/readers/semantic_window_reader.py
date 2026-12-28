@@ -115,6 +115,38 @@ class SemanticWindowReader:
     def __init__(self, client: PostgresClient) -> None:
         self.client = client
 
+    async def brain_pass_messages(
+        self, *, window_id: str, project_id: str, user_name: str
+    ) -> list[dict]:
+        """A window's messages that are not forgotten, in order, each with the
+        agent of its chat (the user's default agent when the chat names none)."""
+
+        return await self.client.fetch_all(
+            """
+            SELECT membership.message_id, membership.session_id, membership.role,
+                   membership.exchange_user_message_id, message.content,
+                   COALESCE(session.agent_id, (
+                       SELECT agent.agent_id FROM public.agents AS agent
+                       WHERE agent.user_name = session.user_name AND agent.is_default
+                       ORDER BY agent.agent_id LIMIT 1
+                   )) AS agent_id
+            FROM public.project_semantic_window_messages AS membership
+            JOIN public.messages AS message
+              ON message.message_id = membership.message_id
+             AND message.project_id = membership.project_id
+             AND message.session_id = membership.session_id
+            JOIN public.sessions AS session
+              ON session.session_id = membership.session_id
+             AND session.project_id = membership.project_id
+            WHERE membership.window_id = %(window_id)s
+              AND membership.project_id = %(project_id)s
+              AND session.user_name = %(user_name)s
+              AND message.lifecycle_state <> 'forgotten'
+            ORDER BY membership.ordinal
+            """,
+            {"window_id": window_id, "project_id": project_id, "user_name": user_name},
+        )
+
     async def list_jev_decisions_for_message(
         self, message_id: int, *, user_name: str,
         project_id: str, limit: int = 50,

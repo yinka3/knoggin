@@ -186,6 +186,17 @@ class OpenLoopStore:
         )
         return [dict(row) for row in rows or []]
 
+    async def open_statements(self) -> List[str]:
+        """The statements of the project's 20 newest open loops."""
+
+        rows = await self.client.fetch_all(
+            "SELECT statement FROM public.project_open_loops "
+            "WHERE project_id = %(project_id)s AND status = 'open' "
+            "ORDER BY created_at DESC LIMIT 20",
+            {"project_id": self.project_id},
+        )
+        return [row["statement"] for row in rows]
+
     async def delete(self, loop_id: str) -> bool:
         """Remove a loop entirely, open or closed; False if it is not in this project."""
         deleted = await self.client.execute(

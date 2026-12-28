@@ -8,6 +8,7 @@ from typing import Any, Tuple
 from common.schema.settings import SearchSettings
 from common.scoping import IDENTITY_SCOPE, require_scope_value
 from core.knowledge.db.readers.document_reader import DocumentReader
+from core.knowledge.db.readers.project_reader import ProjectReader
 from core.knowledge.documents import DocumentService
 from core.knowledge.documents.read_service import DocumentReadService
 from core.knowledge.entity.resolver import EntityResolver
@@ -42,20 +43,8 @@ class AACReadContext:
         """
 
         user_name = require_scope_value(user_name, "user_name", "AACReadContext")
-        rows = await postgres.fetch_all(
-            """
-            SELECT project_id
-            FROM public.projects
-            WHERE user_name = %(user_name)s
-              AND status IN ('active', 'archived')
-            ORDER BY project_id
-            """,
-            {"user_name": user_name},
-        )
         project_ids = tuple(
-            str(row["project_id"])
-            for row in rows
-            if row.get("project_id")
+            await ProjectReader(postgres).readable_project_ids_for_user(user_name=user_name)
         )
         readable_project_ids = (IDENTITY_SCOPE, *project_ids)
 

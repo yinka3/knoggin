@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from core.knowledge.db.readers.entity_maintenance_reader import EntityMaintenanceReader
+
 _MAX_REFERENCES_PER_ENTITY = 2
 _MAX_EVIDENCE_TEXT_CHARS = 800
 _MAX_ALIASES_PER_ENTITY = 8
@@ -68,14 +70,8 @@ class EntityMergeAdvisor:
             message_id = int(row["message_id"])
             if message_id in message_ids:
                 owners[message_id].add(int(row["entity_id"]))
-        rows = await self.postgres.fetch_all(
-            """
-            SELECT message_id, project_id, role, content
-            FROM public.messages
-            WHERE user_name = %s AND message_id = ANY(%s)
-            ORDER BY message_id DESC
-            """,
-            (self.user_name, message_ids),
+        rows = await EntityMaintenanceReader(self.postgres).messages(
+            user_name=self.user_name, message_ids=message_ids
         )
         return [
             {
@@ -105,22 +101,10 @@ class EntityMergeAdvisor:
             key = (str(row["project_id"]), str(row["episode_id"]))
             if key in selected_keys:
                 owners[key].add(int(row["entity_id"]))
-        rows = await self.postgres.fetch_all(
-            """
-            SELECT episode.episode_id, episode.project_id, episode.summary
-            FROM public.episodes AS episode
-            JOIN public.projects AS project
-              ON project.project_id = episode.project_id
-            WHERE project.user_name = %s
-              AND episode.episode_id = ANY(%s)
-              AND episode.project_id = ANY(%s)
-            ORDER BY episode.project_id, episode.episode_id
-            """,
-            (
-                self.user_name,
-                sorted({episode_id for _, episode_id in selected_keys}),
-                sorted({project_id for project_id, _ in selected_keys}),
-            ),
+        rows = await EntityMaintenanceReader(self.postgres).episode_summaries(
+            user_name=self.user_name,
+            episode_ids=sorted({episode_id for _, episode_id in selected_keys}),
+            project_ids=sorted({project_id for project_id, _ in selected_keys}),
         )
         return [
             {

@@ -9,6 +9,8 @@ from uuid import uuid4
 from loguru import logger
 
 from common.conf.manager import ConfigManager
+from core.knowledge.db.readers.document_reader import DocumentReader
+from core.knowledge.db.readers.session_reader import SessionReader
 from core.session.background_work_store import BackgroundWorkStore
 
 if TYPE_CHECKING:
@@ -80,13 +82,9 @@ class DocumentBatchNotices:
         """Raise ValueError unless the chat is open and in this project, so a
         notice never lands in another project's chat."""
 
-        row = await self._sessions.pg.fetch_one(
-            """SELECT 1 FROM public.sessions
-               WHERE user_name = %s AND session_id = %s AND project_id = %s
-                 AND status = 'open'""",
-            (self._sessions.user_name, session_id, project_id),
-        )
-        if row is None:
+        if not await SessionReader(self._sessions.pg).is_open_in_project(
+            user_name=self._sessions.user_name, session_id=session_id, project_id=project_id,
+        ):
             raise ValueError("Session is not an open chat in this project")
 
     async def shutdown(self) -> None:
@@ -138,13 +136,7 @@ class DocumentBatchNotices:
             logger.exception("Document batch notice failed for {}", session_id)
 
     async def _statuses(self, project_id: str, document_ids: list[str]) -> list[dict]:
-        return await self._sessions.pg.fetch_all(
-            """SELECT document_id::text AS document_id, relative_path, status,
-                      next_index_retry_at, error_message
-               FROM public.project_documents
-               WHERE project_id = %s AND document_id = ANY(%s::uuid[])""",
-            (project_id, document_ids),
-        )
+        return await DocumentReader(self._sessions.pg, project_id).index_statuses(document_ids)
 
     async def _forget_once_delivered(
         self, work_id: str, session_id: str, session, queue_id: str, poll_seconds: float,

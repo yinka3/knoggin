@@ -42,11 +42,18 @@ from core.knowledge.db.readers.conflict_discovery_reader import (
     ConflictDiscoveryReader,
 )
 from core.knowledge.db.readers.conflict_reader import ConflictReader
+from core.knowledge.db.readers.project_maintenance_reader import (
+    ProjectMaintenanceReader,
+)
 from core.knowledge.db.readers.relationship_observation_reader import (
     RelationshipObservationReader,
 )
 from core.knowledge.db.writers.conflict_writer import ConflictWriter
 from core.knowledge.db.writers.maintenance_review_writer import MaintenanceReviewWriter
+from core.knowledge.db.writers.project_maintenance_writer import (
+    ProjectMaintenanceWriter,
+)
+from core.knowledge.db.writers.project_writer import ProjectWriter
 from core.knowledge.db.writers.relationship_advisory_writer import (
     RelationshipAdvisoryWriter,
 )
@@ -88,6 +95,13 @@ class ProjectMaintenanceService:
     these workflows share the same exclusion lock and cache invalidation rules
     without making the maintenance service responsible for runtime ownership.
     """
+
+    # Built on use, from whichever client the service holds now.
+    @property
+    def _maintenance_reader(self) -> ProjectMaintenanceReader:
+        return ProjectMaintenanceReader(self.pg)
+
+    _maintenance_writer = ProjectMaintenanceWriter()
 
     def __init__(
         self,
@@ -276,32 +290,12 @@ class ProjectMaintenanceService:
         async with self._lock:
             await self._require_domain_project(project_id, allow_archived=True)
             live_sessions = self._project_leases.get(project_id, set())
-            rows = await self.pg.fetch_all(
-                """
-                SELECT message.session_id, message.message_id, message.timestamp_ms,
-                       count(*) OVER () AS total_count
-                FROM public.messages AS message
-                JOIN public.sessions AS session
-                  ON session.user_name = message.user_name
-                 AND session.project_id = message.project_id
-                 AND session.session_id = message.session_id
-                WHERE message.user_name = %s
-                  AND message.project_id = %s
-                  AND message.role = 'user'
-                  AND message.exchange_state = 'open'
-                  AND message.timestamp_ms <= %s
-                  AND session.status = 'open'
-                  AND NOT (message.session_id = ANY(%s::text[]))
-                ORDER BY message.timestamp_ms ASC, message.message_id ASC
-                LIMIT %s
-                """,
-                (
-                    self.user_name,
-                    project_id,
-                    stale_before_ms,
-                    list(live_sessions),
-                    limit,
-                ),
+            rows = await self._maintenance_reader.orphaned_open_exchanges(
+                user_name=self.user_name,
+                project_id=project_id,
+                stale_before_ms=stale_before_ms,
+                live_session_ids=list(live_sessions),
+                limit=limit,
             )
         total = int(rows[0]["total_count"]) if rows else 0
         return SessionBlockageInspection(
@@ -427,11 +421,8 @@ class ProjectMaintenanceService:
             observation = row["decision"]
             if observation.get("entity_id") != entity_id:
                 raise ValueError("JEV decision does not identify this entity")
-            current = await self.pg.fetch_one(
-                """SELECT entity_type, topic, human_correction_review_id
-                   FROM public.project_entity_contexts
-                   WHERE user_name = %s AND project_id = %s AND entity_id = %s""",
-                (self.user_name, project_id, entity_id),
+            current = await self._maintenance_reader.entity_context(
+                user_name=self.user_name, project_id=project_id, entity_id=entity_id
             )
             if current is None:
                 raise FileNotFoundError("Entity context not found")
@@ -553,32 +544,11 @@ class ProjectMaintenanceService:
     ) -> dict:
         """Prove that stored occurrence rows cover the current associations."""
 
-        query = """SELECT occurrence.message_id,
-                      occurrence.pass_number, occurrence.occurrence_index,
-                      occurrence.resolved_entity_id, occurrence.mention_text,
-                      occurrence.corrected_entity_id,
-                      occurrence.human_correction_review_id,
-                      ref.entity_id IS NOT NULL AS ref_exists,
-                      coalesce(ref.occurrence_provenance_complete, false)
-                        AS provenance_complete,
-                      semantic_window.stage AS window_stage
-               FROM public.message_entity_occurrences AS occurrence
-               JOIN public.project_semantic_windows AS semantic_window
-                 ON semantic_window.window_id = occurrence.window_id
-                AND semantic_window.project_id = occurrence.project_id
-               LEFT JOIN public.message_entity_refs AS ref
-                 ON ref.message_id = occurrence.message_id
-                AND ref.entity_id = occurrence.resolved_entity_id
-               WHERE occurrence.window_id = %s AND occurrence.project_id = %s
-                 AND occurrence.identity_decision_key = %s
-                 AND semantic_window.user_name = %s
-               ORDER BY occurrence.message_id"""
-        args = (plan.window_id, project_id, plan.occurrence_key, self.user_name)
-        if cur is None:
-            rows = await self.pg.fetch_all(query, args)
-        else:
-            await cur.execute(query, args)
-            rows = await cur.fetchall()
+        reader = self._maintenance_reader
+        rows = await reader.identity_occurrences(
+            window_id=plan.window_id, project_id=project_id,
+            occurrence_key=plan.occurrence_key, user_name=self.user_name, cur=cur,
+        )
         expected = set(plan.message_ids)
         if (not rows or len(rows) != len(expected)
                 or {int(row["message_id"]) for row in rows} != expected) or any(
@@ -594,19 +564,10 @@ class ProjectMaintenanceService:
             raise MaintenanceConflictError()
         target = None
         if plan.target_entity_id is not None:
-            target_query = """SELECT entity.canonical_name, context.entity_type, context.topic
-                   FROM public.entities AS entity
-                   JOIN public.project_entity_contexts AS context
-                     ON context.entity_id = entity.entity_id
-                    AND context.user_name = entity.user_name
-                   WHERE entity.entity_id = %s AND entity.user_name = %s
-                     AND entity.status = 'active' AND context.project_id = %s"""
-            target_args = (plan.target_entity_id, self.user_name, project_id)
-            if cur is None:
-                target = await self.pg.fetch_one(target_query, target_args)
-            else:
-                await cur.execute(target_query, target_args)
-                target = await cur.fetchone()
+            target = await reader.active_entity_in_project(
+                entity_id=plan.target_entity_id, user_name=self.user_name,
+                project_id=project_id, cur=cur,
+            )
             if target is None:
                 raise ValueError("Target entity needs an active context in this project")
         fingerprint = hashlib.sha256(json.dumps(
@@ -622,24 +583,15 @@ class ProjectMaintenanceService:
         async with self._lock:
             await self._require_domain_project(project_id, allow_archived=False)
             async with self.pg.transaction() as cur:
-                await cur.execute(
-                    """SELECT status FROM public.projects
-                       WHERE user_name = %s AND project_id = %s FOR UPDATE""",
-                    (self.user_name, project_id),
+                status = await ProjectWriter(self.pg).lock_project_status(
+                    cur, user_name=self.user_name, project_id=project_id
                 )
-                project = await cur.fetchone()
-                if project is None or project["status"] != "active":
+                if status != "active":
                     raise ValueError("Project is not active")
-                await cur.execute(
-                    """UPDATE public.project_entity_contexts
-                       SET human_correction_review_id = NULL,
-                           updated_at_ms = floor(extract(epoch from clock_timestamp()) * 1000)::bigint
-                       WHERE user_name = %s AND project_id = %s AND entity_id = %s
-                         AND human_correction_review_id = %s
-                       RETURNING entity_type, topic""",
-                    (self.user_name, project_id, entity_id, expected_review_id),
+                row = await self._maintenance_writer.release_entity_context_correction(
+                    cur, user_name=self.user_name, project_id=project_id,
+                    entity_id=entity_id, review_id=expected_review_id,
                 )
-                row = await cur.fetchone()
                 if row is None:
                     raise MaintenanceConflictError()
             runtime = self._active_projects.get(project_id)
@@ -731,25 +683,9 @@ class ProjectMaintenanceService:
 
         refs = tuple(ref for ref in review.evidence_refs if ref.kind == "source_reference")
         unsupported = tuple(ref for ref in review.evidence_refs if ref.kind != "source_reference")
-        rows = await self.pg.fetch_all(
-            """SELECT ref.source_ref_id::text AS source_ref_id, ref.content_hash,
-                      coalesce(ref.metadata ->> 'document_name', ref.metadata ->> 'title',
-                               ref.canonical_url, 'Captured source passage') AS title,
-                      CASE WHEN ref.document_id IS NOT NULL AND
-                          (document.document_id IS NULL OR document.status = 'deleted' OR
-                           document.content_hash IS DISTINCT FROM ref.content_hash)
-                      THEN true ELSE false END AS source_stale
-               FROM public.message_source_refs AS ref
-               JOIN public.messages AS message
-                 ON message.message_id = ref.message_id
-                AND message.project_id = ref.project_id
-                AND message.session_id = ref.session_id
-               LEFT JOIN public.project_documents AS document
-                 ON document.document_id = ref.document_id
-                AND document.project_id = ref.source_project_id
-               WHERE ref.source_ref_id = ANY(%s::uuid[]) AND ref.project_id = %s
-                 AND message.user_name = %s AND message.role = 'assistant'""",
-            ([ref.identifier for ref in refs], project_id, self.user_name),
+        rows = await self._maintenance_reader.cited_sources(
+            source_ref_ids=[ref.identifier for ref in refs],
+            project_id=project_id, user_name=self.user_name,
         ) if refs else []
         found = {row["source_ref_id"]: row for row in rows}
         recorded = review.expected_state.get("citation_versions", {})
@@ -826,74 +762,38 @@ class ProjectMaintenanceService:
         plan = review.proposed_plan
         message_ids = list(plan.message_ids)
 
-        async def affected(query, args):
-            rows = await self.pg.fetch_all(
-                f"""WITH affected AS ({query})
-                    SELECT id, count(*) OVER () AS total FROM affected
-                    ORDER BY id LIMIT 129""", args,
-            )
-            total = int(rows[0]["total"]) if rows else 0
-            return tuple(str(row["id"]) for row in rows[:128]), total
-
-        observations, observation_count = await affected(
-            """SELECT DISTINCT observation.observation_id::text AS id
-               FROM public.relationship_observations AS observation
-               JOIN public.relationship_observation_messages AS support
-                 ON support.observation_id = observation.observation_id
-                AND support.project_id = observation.project_id
-               WHERE observation.user_name = %s AND observation.project_id = %s
-                 AND support.message_id = ANY(%s)
-                 AND (observation.source_entity_id = %s OR observation.target_entity_id = %s)
-                 AND observation.retired_at IS NULL""",
-            (self.user_name, project_id, message_ids, plan.source_entity_id,
-             plan.source_entity_id),
+        reader = self._maintenance_reader
+        observations, observation_count = await reader.affected_relationship_observations(
+            user_name=self.user_name, project_id=project_id,
+            message_ids=message_ids, entity_id=plan.source_entity_id,
         )
         messages = tuple(str(message_id) for message_id in message_ids)
         message_count = len(messages)
-        episodes, episode_count = await affected(
-            """SELECT DISTINCT link.episode_id AS id
-               FROM public.episode_entity_occurrences AS link
-               JOIN public.message_entity_occurrences AS occurrence
-                 ON occurrence.window_id = link.window_id
-                AND occurrence.pass_number = link.pass_number
-                AND occurrence.occurrence_index = link.occurrence_index
-                AND occurrence.message_id = link.message_id
-               WHERE occurrence.window_id = %s AND occurrence.project_id = %s
-                 AND occurrence.identity_decision_key = %s""",
-            (plan.window_id, project_id, plan.occurrence_key),
+        episodes, episode_count = await reader.affected_episodes(
+            window_id=plan.window_id, project_id=project_id,
+            occurrence_key=plan.occurrence_key,
         )
         if observation_count:
-            other = await self.pg.fetch_one(
-                """SELECT 1 FROM public.message_entity_occurrences
-                   WHERE project_id = %s AND message_id = ANY(%s)
-                     AND coalesce(corrected_entity_id, resolved_entity_id) = %s
-                     AND NOT (window_id = %s AND identity_decision_key = %s)
-                   LIMIT 1""",
-                (project_id, message_ids, plan.source_entity_id,
-                 plan.window_id, plan.occurrence_key),
-            )
-            if other is not None:
+            if await reader.entity_occurs_elsewhere(
+                project_id=project_id, message_ids=message_ids,
+                entity_id=plan.source_entity_id, window_id=plan.window_id,
+                occurrence_key=plan.occurrence_key,
+            ):
                 raise MaintenanceConflictError()
         for message_id in messages:
-            rows = await self.pg.fetch_all(
-                """SELECT entity_id, occurrence_provenance_complete
-                   FROM public.message_entity_refs
-                   WHERE message_id = %s AND entity_id = ANY(%s)""",
-                (int(message_id), [plan.source_entity_id, plan.target_entity_id or -1]),
+            by_entity = await reader.message_ref_provenance(
+                message_id=int(message_id),
+                entity_ids=[plan.source_entity_id, plan.target_entity_id or -1],
             )
-            by_entity = {row["entity_id"]: row["occurrence_provenance_complete"] for row in rows}
             if not by_entity.get(plan.source_entity_id) or (
                 plan.target_entity_id in by_entity and not by_entity[plan.target_entity_id]
             ):
                 raise MaintenanceConflictError()
         for episode_id in episodes:
-            rows = await self.pg.fetch_all(
-                """SELECT entity_id, occurrence_provenance_complete
-                   FROM public.episode_entities
-                   WHERE episode_id = %s AND entity_id = ANY(%s)""",
-                (episode_id, [plan.source_entity_id, plan.target_entity_id or -1]),
+            by_entity = await reader.episode_entity_provenance(
+                episode_id=episode_id,
+                entity_ids=[plan.source_entity_id, plan.target_entity_id or -1],
             )
-            by_entity = {row["entity_id"]: row["occurrence_provenance_complete"] for row in rows}
             if not by_entity.get(plan.source_entity_id) or (
                 plan.target_entity_id in by_entity and not by_entity[plan.target_entity_id]
             ):
@@ -935,34 +835,24 @@ class ProjectMaintenanceService:
             if decision is None:
                 raise MaintenanceConflictError()
             observation = decision["decision"]
+            writer = self._maintenance_writer
             async with self.pg.transaction() as cur:
-                await cur.execute(
-                    """SELECT status, domain_config FROM public.projects
-                       WHERE user_name = %s AND project_id = %s FOR UPDATE""",
-                    (self.user_name, project_id),
+                project = await writer.lock_project_domain(
+                    cur, user_name=self.user_name, project_id=project_id
                 )
-                project = await cur.fetchone()
                 if project is None or project["status"] != "active" or (
                     project["domain_config"].get("version")
                     != review.expected_state["domain_version"]
                 ):
                     raise MaintenanceConflictError()
-                await cur.execute(
-                    """SELECT status FROM public.maintenance_reviews
-                       WHERE review_id = %s AND user_name = %s AND project_id = %s
-                       FOR UPDATE""",
-                    (review_id, self.user_name, project_id),
-                )
-                locked_review = await cur.fetchone()
-                if locked_review is None or locked_review["status"] != "open":
+                if await writer.lock_review_status(
+                    cur, review_id=review_id, user_name=self.user_name, project_id=project_id
+                ) != "open":
                     raise MaintenanceConflictError()
-                await cur.execute(
-                    """SELECT message_id FROM public.message_entity_occurrences
-                       WHERE window_id = %s AND project_id = %s
-                         AND identity_decision_key = %s FOR UPDATE""",
-                    (plan.window_id, project_id, plan.occurrence_key),
-                )
-                if len(await cur.fetchall()) != len(plan.message_ids):
+                if len(await writer.lock_identity_occurrences(
+                    cur, window_id=plan.window_id, project_id=project_id,
+                    occurrence_key=plan.occurrence_key,
+                )) != len(plan.message_ids):
                     raise MaintenanceConflictError()
                 state = await self._identity_occurrence_state(
                     project_id, plan, observation, cur=cur,
@@ -998,41 +888,25 @@ class ProjectMaintenanceService:
                 review.proposed_plan, IdentityReassignmentPlan,
             ):
                 raise ValueError("Applied identity correction not found")
+            plan = review.proposed_plan
+            writer = self._maintenance_writer
             async with self.pg.transaction() as cur:
-                await cur.execute(
-                    """SELECT status FROM public.projects
-                       WHERE user_name = %s AND project_id = %s FOR UPDATE""",
-                    (self.user_name, project_id),
+                status = await ProjectWriter(self.pg).lock_project_status(
+                    cur, user_name=self.user_name, project_id=project_id
                 )
-                project = await cur.fetchone()
-                if project is None or project["status"] != "active":
+                if status != "active":
                     raise MaintenanceConflictError()
-                await cur.execute(
-                    """SELECT message_id FROM public.message_entity_occurrences
-                       WHERE window_id = %s AND project_id = %s
-                         AND identity_decision_key = %s
-                         AND human_correction_review_id = %s
-                         AND corrected_entity_id = %s FOR UPDATE""",
-                    (review.proposed_plan.window_id, project_id,
-                     review.proposed_plan.occurrence_key, review_id,
-                     expected_target_entity_id),
+                rows = await writer.lock_corrected_occurrences(
+                    cur, window_id=plan.window_id, project_id=project_id,
+                    occurrence_key=plan.occurrence_key, review_id=review_id,
+                    corrected_entity_id=expected_target_entity_id,
                 )
-                rows = await cur.fetchall()
-                if {int(row["message_id"]) for row in rows} != set(
-                    review.proposed_plan.message_ids
-                ):
+                if {int(row["message_id"]) for row in rows} != set(plan.message_ids):
                     raise MaintenanceConflictError()
-                for table in (
-                    "message_entity_occurrences",
-                    "episode_entity_occurrences",
-                ):
-                    await cur.execute(
-                        f"""UPDATE public.{table}
-                            SET human_correction_review_id = NULL
-                            WHERE project_id = %s AND human_correction_review_id = %s
-                              AND corrected_entity_id = %s""",
-                        (project_id, review_id, expected_target_entity_id),
-                    )
+                await writer.release_identity_correction(
+                    cur, project_id=project_id, review_id=review_id,
+                    corrected_entity_id=expected_target_entity_id,
+                )
             return {
                 "review_id": review_id,
                 "target_entity_id": expected_target_entity_id,
@@ -1159,46 +1033,31 @@ class ProjectMaintenanceService:
             decision_row["decision"], sort_keys=True, separators=(",", ":")
         ).encode()).hexdigest() != expected["decision_hash"]:
             raise MaintenanceConflictError()
+        writer = self._maintenance_writer
         async with self.pg.transaction() as cur:
-            await cur.execute(
-                """SELECT status, domain_config ->> 'version' AS domain_version
-                   FROM public.projects WHERE user_name = %s AND project_id = %s
-                   FOR UPDATE""",
-                (self.user_name, project_id),
+            project = await writer.lock_project_domain_version(
+                cur, user_name=self.user_name, project_id=project_id
             )
-            project = await cur.fetchone()
             if (project is None or project["status"] != "active"
                     or int(project["domain_version"]) != expected["domain_version"]):
                 raise MaintenanceConflictError()
-            await cur.execute(
-                """SELECT entity_type, topic, human_correction_review_id
-                   FROM public.project_entity_contexts
-                   WHERE user_name = %s AND project_id = %s AND entity_id = %s
-                   FOR UPDATE""",
-                (self.user_name, project_id, plan.entity_id),
+            current = await writer.lock_entity_context(
+                cur, user_name=self.user_name, project_id=project_id, entity_id=plan.entity_id
             )
-            current = await cur.fetchone()
             if (current is None or current["entity_type"] != expected["entity_type"]
                     or current["topic"] != expected["topic"]
                     or current["human_correction_review_id"] is not None):
                 raise MaintenanceConflictError()
-            await cur.execute(
-                """UPDATE public.project_entity_contexts
-                   SET entity_type = %s, topic = %s,
-                       human_correction_review_id = %s,
-                       updated_at_ms = floor(extract(epoch from clock_timestamp()) * 1000)::bigint
-                   WHERE user_name = %s AND project_id = %s AND entity_id = %s""",
-                (plan.entity_type, plan.topic, review.review_id,
-                 self.user_name, project_id, plan.entity_id),
+            await writer.correct_entity_context(
+                cur, user_name=self.user_name, project_id=project_id,
+                entity_id=plan.entity_id, entity_type=plan.entity_type,
+                topic=plan.topic, review_id=review.review_id,
             )
             if plan.entity_type != current["entity_type"]:
-                await cur.execute(
-                    """SELECT observation_id FROM public.relationship_observations
-                       WHERE user_name = %s AND project_id = %s AND retired_at IS NULL
-                         AND (source_entity_id = %s OR target_entity_id = %s)""",
-                    (self.user_name, project_id, plan.entity_id, plan.entity_id),
+                observation_ids = await writer.live_observation_ids_for_entity(
+                    cur, user_name=self.user_name, project_id=project_id,
+                    entity_id=plan.entity_id,
                 )
-                observation_ids = [int(row["observation_id"]) for row in await cur.fetchall()]
                 await self._maintenance_reviews.mark_stale_for_observations(
                     user_name=self.user_name, project_id=project_id,
                     observation_ids=observation_ids,

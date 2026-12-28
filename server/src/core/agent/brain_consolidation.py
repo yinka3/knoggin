@@ -27,6 +27,8 @@ from core.agent.brain_store import (
     same_content,
     similarity_text,
 )
+from core.knowledge.db.readers.semantic_window_reader import SemanticWindowReader
+from core.knowledge.db.writers.semantic_window_writer import SemanticWindowWriter
 from core.project.open_loops import OpenLoopStore
 
 _MESSAGE_CHARS = 2_000
@@ -232,42 +234,12 @@ class BrainConsolidator:
     ) -> Dict[str, int]:
         """Apply one window's lessons to each agent that talked in it, once."""
 
-        claimed = await self._postgres.fetch_one(
-            """
-            INSERT INTO public.brain_window_passes (window_id, project_id)
-            SELECT %(window_id)s, project.project_id FROM public.projects AS project
-            WHERE project.project_id = %(project_id)s AND project.user_name = %(user_name)s
-            ON CONFLICT DO NOTHING
-            RETURNING window_id
-            """,
-            {"window_id": window_id, "project_id": project_id, "user_name": user_name},
-        )
-        if claimed is None:
+        if not await SemanticWindowWriter(self._postgres).claim_brain_pass(
+            window_id=window_id, project_id=project_id, user_name=user_name
+        ):
             return {"agents": 0, "applied": 0}
-        rows = await self._postgres.fetch_all(
-            """
-            SELECT membership.message_id, membership.session_id, membership.role,
-                   membership.exchange_user_message_id, message.content,
-                   COALESCE(session.agent_id, (
-                       SELECT agent.agent_id FROM public.agents AS agent
-                       WHERE agent.user_name = session.user_name AND agent.is_default
-                       ORDER BY agent.agent_id LIMIT 1
-                   )) AS agent_id
-            FROM public.project_semantic_window_messages AS membership
-            JOIN public.messages AS message
-              ON message.message_id = membership.message_id
-             AND message.project_id = membership.project_id
-             AND message.session_id = membership.session_id
-            JOIN public.sessions AS session
-              ON session.session_id = membership.session_id
-             AND session.project_id = membership.project_id
-            WHERE membership.window_id = %(window_id)s
-              AND membership.project_id = %(project_id)s
-              AND session.user_name = %(user_name)s
-              AND message.lifecycle_state <> 'forgotten'
-            ORDER BY membership.ordinal
-            """,
-            {"window_id": window_id, "project_id": project_id, "user_name": user_name},
+        rows = await SemanticWindowReader(self._postgres).brain_pass_messages(
+            window_id=window_id, project_id=project_id, user_name=user_name
         )
         by_agent: Dict[str, List[Dict[str, Any]]] = {}
         for row in rows:
@@ -299,15 +271,8 @@ class BrainConsolidator:
             project_id=project_id, user_message_ids=window.user_message_ids,
             window_vector=window_vector, fingerprint=fingerprint,
         )
-        open_rows = await self._postgres.fetch_all(
-            "SELECT statement FROM public.project_open_loops "
-            "WHERE project_id = %(project_id)s AND status = 'open' "
-            "ORDER BY created_at DESC LIMIT 20",
-            {"project_id": project_id},
-        )
-        user_input, items = build_prompt_input(
-            window, view, [row["statement"] for row in open_rows]
-        )
+        open_statements = await loops.open_statements()
+        user_input, items = build_prompt_input(window, view, open_statements)
         output = await self._llm.generate_structured(
             response_model=BrainConsolidation,
             system=load_named_prompt("consolidate_brain", user_name=user_name),
@@ -318,7 +283,7 @@ class BrainConsolidator:
         return await self.apply(
             output, window=window, items=items, store=store, loops=loops,
             project_id=project_id,
-            existing_loops={row["statement"].casefold() for row in open_rows},
+            existing_loops={statement.casefold() for statement in open_statements},
             fingerprint=fingerprint,
         )
 

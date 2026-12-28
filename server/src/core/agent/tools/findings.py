@@ -15,6 +15,7 @@ from common.schema.project_notebook import (
     NotebookWrite,
 )
 from common.utils.time_utils import get_now_iso
+from core.knowledge.db.readers.document_reader import DocumentReader
 from core.project.notebook_store import ProjectNotebookStore
 
 FINDINGS_NOTEBOOK_TITLE = "Research findings"
@@ -70,15 +71,13 @@ class ResearchFindingTools:
         record; a missing pointer only costs the user a shortcut."""
 
         try:
-            row = await self.postgres.fetch_one(
-                """SELECT document_id::text AS document_id FROM public.project_documents
-                   WHERE project_id = %s AND relative_path = %s AND status <> 'deleted'""",
-                (self.project_id, relative_path),
-            )
-            if row is None:
+            document_id = await DocumentReader(
+                self.postgres, self.project_id
+            ).document_id_for_path(relative_path)
+            if document_id is None:
                 return "not listed: the file is not in the document catalog yet"
             entry = NotebookEntryInput(
-                kind="document", target_id=row["document_id"],
+                kind="document", target_id=document_id,
                 note=f"Findings: {findings_title(run)}",
             )
             store = ProjectNotebookStore(self.postgres, self.user_name)

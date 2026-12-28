@@ -11,7 +11,9 @@ from typing import Any, Iterable
 from loguru import logger
 
 from common.schema.evidence import EvidencePointer, EvidenceSnapshot
+from core.knowledge.db.readers.entity_maintenance_reader import EntityMaintenanceReader
 from core.knowledge.db.readers.semantic_window_reader import SemanticWindowReader
+from core.knowledge.db.writers.entity_maintenance_writer import EntityMaintenanceWriter
 from core.knowledge.db.writers.global_entity_merge_writer import (
     EntityMergeConflict,
     GlobalEntityMergeWriter,
@@ -128,6 +130,8 @@ class EntityMaintenanceService:
         self.writer = GlobalEntityMergeWriter(postgres)
         self.review_writer = MaintenanceReviewWriter(postgres)
         self.semantic_window_reader = SemanticWindowReader(postgres)
+        self.maintenance_reader = EntityMaintenanceReader(postgres)
+        self.maintenance_writer = EntityMaintenanceWriter(postgres)
         self.merge_advisor = (
             EntityMergeAdvisor(postgres, llm, self.user_name) if llm is not None else None
         )
@@ -161,105 +165,14 @@ class EntityMaintenanceService:
             raise ValueError("limit must be between 1 and 500")
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
-        handled_filter = ""
-        handled_params: tuple[Any, ...] = ()
-        if skip_handled:
-            handled_filter = """
-            WHERE NOT EXISTS (
-                SELECT 1 FROM public.maintenance_reviews review
-                WHERE review.user_name = %s AND review.kind = 'entity_merge'
-                  AND review.status IN ('open', 'dismissed')
-                  AND review.dedupe_key IN (
-                      p.entity_a_id || ':' || p.entity_b_id,
-                      p.entity_b_id || ':' || p.entity_a_id))
-              AND NOT EXISTS (
-                SELECT 1 FROM public.entity_duplicate_checks dismissed
-                WHERE dismissed.user_name = %s AND dismissed.verdict = 'dismissed'
-                  AND dismissed.entity_a_id = p.entity_a_id
-                  AND dismissed.entity_b_id = p.entity_b_id)
-            """
-            handled_params = (actor.strip(), actor.strip())
-        named = await self.postgres.fetch_all(
-            "SELECT entity_id, canonical_name FROM public.entities "
-            "WHERE user_name = %s AND status = 'active' AND entity_id <> 1",
-            (actor.strip(),),
-        )
-        forms = name_form_pairs(
-            {int(row["entity_id"]): row["canonical_name"] or "" for row in named}
-        )
-        rows = await self.postgres.fetch_all(
-            f"""
-            WITH active AS (
-                SELECT e.entity_id, e.canonical_name,
-                       lower(regexp_replace(btrim(e.canonical_name), '\\s+', ' ', 'g')) AS normalized_name
-                FROM public.entities e
-                WHERE e.user_name = %s AND e.status = 'active'
-                  AND e.entity_id <> 1
-            ), found AS (
-                SELECT a.entity_id AS entity_a_id,
-                       b.entity_id AS entity_b_id,
-                       a.canonical_name AS name_a,
-                       b.canonical_name AS name_b,
-                       CASE WHEN a.normalized_name = b.normalized_name
-                            THEN 'canonical_name' ELSE 'alias' END AS signal,
-                       CASE WHEN a.normalized_name = b.normalized_name
-                            THEN 0 ELSE 1 END AS strength
-                FROM active a
-                JOIN active b ON b.entity_id > a.entity_id
-                WHERE a.normalized_name = b.normalized_name
-                   OR EXISTS (
-                       SELECT 1 FROM public.entity_aliases alias
-                       WHERE alias.entity_id = a.entity_id
-                         AND lower(regexp_replace(btrim(alias.alias), '\\s+', ' ', 'g'))
-                             = b.normalized_name
-                   )
-                   OR EXISTS (
-                       SELECT 1 FROM public.entity_aliases alias
-                       WHERE alias.entity_id = b.entity_id
-                         AND lower(regexp_replace(btrim(alias.alias), '\\s+', ' ', 'g'))
-                             = a.normalized_name
-                   )
-                UNION ALL
-                -- One name a shorter form of the other ("P. Raman", "Priya Raman"),
-                -- for entities given the same type somewhere ("Priya" the
-                -- person is not paired with "Priya Labs" the company).
-                SELECT a.entity_id, b.entity_id, a.canonical_name, b.canonical_name,
-                       'name_form', 2
-                FROM unnest(%s::bigint[], %s::bigint[]) AS form(a_id, b_id)
-                JOIN active a ON a.entity_id = form.a_id
-                JOIN active b ON b.entity_id = form.b_id
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM public.project_entity_contexts type_a
-                    JOIN public.project_entity_contexts type_b
-                      ON type_b.entity_type = type_a.entity_type
-                    WHERE type_a.entity_id = a.entity_id AND type_a.user_name = %s
-                      AND type_b.entity_id = b.entity_id AND type_b.user_name = %s
-                )
-            ), pairs AS (
-                SELECT DISTINCT ON (entity_a_id, entity_b_id)
-                       entity_a_id, entity_b_id, name_a, name_b, signal
-                FROM found
-                ORDER BY entity_a_id, entity_b_id, strength
-            )
-            SELECT p.entity_a_id, p.entity_b_id, p.name_a, p.name_b, p.signal,
-                   COALESCE(array_agg(DISTINCT context.project_id)
-                            FILTER (WHERE context.project_id IS NOT NULL), '{{}}') AS project_ids,
-                   (SELECT count(DISTINCT ref.message_id) FROM public.message_entity_refs ref
-                    WHERE ref.entity_id IN (p.entity_a_id, p.entity_b_id)) AS message_ref_count
-            FROM pairs p
-            LEFT JOIN public.project_entity_contexts context
-              ON context.entity_id IN (p.entity_a_id, p.entity_b_id)
-            {handled_filter}
-            GROUP BY p.entity_a_id, p.entity_b_id, p.name_a, p.name_b, p.signal
-            ORDER BY message_ref_count DESC, p.entity_a_id, p.entity_b_id
-            LIMIT %s OFFSET %s
-            """,
-            (
-                actor.strip(), [a for a, _ in forms], [b for _, b in forms],
-                actor.strip(), actor.strip(),
-                *handled_params, limit, offset,
-            ),
+        actor = actor.strip()
+        names = await self.maintenance_reader.active_entity_names(user_name=actor)
+        rows = await self.maintenance_reader.duplicate_candidates(
+            user_name=actor,
+            name_forms=name_form_pairs(names),
+            skip_handled=skip_handled,
+            limit=limit,
+            offset=offset,
         )
         return [
             {
@@ -520,22 +433,11 @@ class EntityMaintenanceService:
                 break
         if not pairs:
             return result
-        reviewed = {
-            row["dedupe_key"] for row in await self.postgres.fetch_all(
-                """SELECT dedupe_key FROM public.maintenance_reviews
-                   WHERE user_name = %s AND kind = 'entity_merge'
-                     AND status IN ('open', 'dismissed') AND dedupe_key = ANY(%s)""",
-                (self.user_name, [f"{a}:{b}" for a, b in pairs] + [f"{b}:{a}" for a, b in pairs]),
-            )
-        }
-        checked = {
-            (int(row["entity_a_id"]), int(row["entity_b_id"])): row
-            for row in await self.postgres.fetch_all(
-                """SELECT entity_a_id, entity_b_id, state_hash, verdict
-                   FROM public.entity_duplicate_checks WHERE user_name = %s""",
-                (self.user_name,),
-            )
-        }
+        reviewed = await self.maintenance_reader.settled_merge_review_keys(
+            user_name=self.user_name,
+            dedupe_keys=[f"{a}:{b}" for a, b in pairs] + [f"{b}:{a}" for a, b in pairs],
+        )
+        checked = await self.maintenance_reader.duplicate_checks(user_name=self.user_name)
         for a, b in pairs:
             if result["checked"] >= max_pairs:
                 break
@@ -599,14 +501,9 @@ class EntityMaintenanceService:
         kept = {key: advice.get(key) for key in (
             "preferred_survivor_id", "reasoning", "evidence_message_ids", "evidence_episode_ids",
         )}
-        await self.postgres.execute(
-            """INSERT INTO public.entity_duplicate_checks
-                   (user_name, entity_a_id, entity_b_id, state_hash, verdict, advice)
-               VALUES (%s, %s, %s, %s, %s, %s::jsonb)
-               ON CONFLICT (user_name, entity_a_id, entity_b_id) DO UPDATE
-               SET state_hash = EXCLUDED.state_hash, verdict = EXCLUDED.verdict,
-                   advice = EXCLUDED.advice, checked_at = now()""",
-            (self.user_name, a, b, state_hash, verdict, json.dumps(kept)),
+        await self.maintenance_writer.record_duplicate_check(
+            user_name=self.user_name, entity_a_id=a, entity_b_id=b,
+            state_hash=state_hash, verdict=verdict, advice=json.dumps(kept),
         )
 
     async def list_blocked_duplicates(self) -> list[dict[str, Any]]:
@@ -614,23 +511,7 @@ class EntityMaintenanceService:
         type or topic per project. Preview a pair with its choices, then
         propose it, through the ordinary merge routes."""
 
-        rows = await self.postgres.fetch_all(
-            """SELECT check_row.entity_a_id, check_row.entity_b_id, check_row.advice,
-                      check_row.checked_at, a.canonical_name AS name_a, b.canonical_name AS name_b
-               FROM public.entity_duplicate_checks check_row
-               JOIN public.entities a ON a.entity_id = check_row.entity_a_id AND a.status = 'active'
-               JOIN public.entities b ON b.entity_id = check_row.entity_b_id AND b.status = 'active'
-               WHERE check_row.user_name = %s AND check_row.verdict = 'blocked'
-                 AND NOT EXISTS (
-                     SELECT 1 FROM public.maintenance_reviews review
-                     WHERE review.user_name = check_row.user_name AND review.kind = 'entity_merge'
-                       AND review.status IN ('open', 'dismissed', 'applied')
-                       AND review.dedupe_key IN (
-                           check_row.entity_a_id || ':' || check_row.entity_b_id,
-                           check_row.entity_b_id || ':' || check_row.entity_a_id))
-               ORDER BY check_row.checked_at DESC""",
-            (self.user_name,),
-        )
+        rows = await self.maintenance_reader.blocked_duplicates(user_name=self.user_name)
         items = []
         for row in rows:
             a, b, advice = int(row["entity_a_id"]), int(row["entity_b_id"]), row["advice"] or {}
@@ -655,10 +536,8 @@ class EntityMaintenanceService:
         """The user says these are not the same: never check the pair again."""
 
         a, b = sorted((entity_id, other_entity_id))
-        return bool(await self.postgres.execute(
-            """UPDATE public.entity_duplicate_checks SET verdict = 'dismissed', checked_at = now()
-               WHERE user_name = %s AND entity_a_id = %s AND entity_b_id = %s""",
-            (self.user_name, a, b),
+        return bool(await self.maintenance_writer.dismiss_duplicate(
+            user_name=self.user_name, entity_a_id=a, entity_b_id=b,
         ))
 
     async def merge(
@@ -687,10 +566,7 @@ class EntityMaintenanceService:
             for choice in typed_plan.context_choices
         }
         async with self.postgres.transaction() as cur:
-            await cur.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                (f"entity-merge:{actor}",),
-            )
+            await self.maintenance_writer.lock_merges(cur, user_name=actor)
             preview = await self.preview_merge(
                 user_name=actor,
                 survivor_entity_id=typed_plan.survivor_entity_id,
@@ -954,25 +830,8 @@ class EntityMaintenanceService:
                         f"{project_id} has {frontier['active_window_count']} "
                         "active semantic windows"
                     )
-                await active_cur.execute(
-                    """
-                    INSERT INTO public.maintenance_frontiers
-                        (user_name, project_id, frontier_message_id,
-                         frontier_timestamp_ms, frontier_token)
-                    VALUES (%s, %s, %s, %s, %s)
-                    ON CONFLICT (user_name, project_id) DO UPDATE SET
-                        frontier_message_id = EXCLUDED.frontier_message_id,
-                        frontier_timestamp_ms = EXCLUDED.frontier_timestamp_ms,
-                        frontier_token = EXCLUDED.frontier_token,
-                        updated_at = now()
-                    """,
-                    (
-                        actor,
-                        project_id,
-                        frontier["message_id"],
-                        frontier["timestamp_ms"],
-                        frontier["token"],
-                    ),
+                await self.maintenance_writer.save_frontier(
+                    active_cur, user_name=actor, project_id=project_id, frontier=frontier,
                 )
                 result[project_id] = {
                     "project_id": project_id,
@@ -1070,14 +929,6 @@ class EntityMaintenanceService:
         normalized = sorted({str(project_id) for project_id in ids})
         if not normalized:
             return {}
-        query = """
-            SELECT project_id, COALESCE((domain_config->>'version')::integer, 0) AS version
-            FROM public.projects
-            WHERE user_name = %s AND project_id = ANY(%s)
-            """
-        if cur is None:
-            rows = await self.postgres.fetch_all(query, (user_name, normalized))
-        else:
-            await cur.execute(query, (user_name, normalized))
-            rows = await cur.fetchall()
-        return {str(row["project_id"]): int(row["version"] or 0) for row in rows}
+        return await self.maintenance_reader.definition_versions(
+            user_name=user_name, project_ids=normalized, cur=cur
+        )

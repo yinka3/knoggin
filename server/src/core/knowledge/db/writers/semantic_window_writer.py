@@ -54,6 +54,22 @@ class SemanticWindowWriter:
     def __init__(self, client: PostgresClient) -> None:
         self.client = client
 
+    async def claim_brain_pass(self, *, window_id: str, project_id: str, user_name: str) -> bool:
+        """Claim the Brain pass over a window for the user's project; False
+        when it was claimed before or the project is not theirs."""
+
+        claimed = await self.client.fetch_one(
+            """
+            INSERT INTO public.brain_window_passes (window_id, project_id)
+            SELECT %(window_id)s, project.project_id FROM public.projects AS project
+            WHERE project.project_id = %(project_id)s AND project.user_name = %(user_name)s
+            ON CONFLICT DO NOTHING
+            RETURNING window_id
+            """,
+            {"window_id": window_id, "project_id": project_id, "user_name": user_name},
+        )
+        return claimed is not None
+
     async def claim_window(
         self,
         window: SemanticWindowRecord,
