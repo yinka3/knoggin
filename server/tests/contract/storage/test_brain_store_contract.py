@@ -475,38 +475,3 @@ async def test_wiping_a_brain_forgets_everything_learned_and_keeps_the_identity(
     assert await client.fetch_one(
         "SELECT count(*) AS count FROM public.project_open_loops"
     ) == {"count": 1}
-
-
-@pytest.mark.storage
-@pytest.mark.requires_postgres
-@pytest.mark.no_network
-async def test_exposures_recorded_before_answers_named_items_count_as_used(
-    real_postgres_client,
-):
-    from pathlib import Path
-
-    client = real_postgres_client
-    migration = (
-        Path(__file__).parents[3] / "src" / "infrastructure" / "migrations"
-        / "0028_brain_exposure_used.sql"
-    ).read_text(encoding="utf-8")
-    # The table as it was before the migration, with one exposure in it.
-    await client.execute(
-        "CREATE TABLE public.exposures_before (item_id uuid, user_message_id bigint)"
-    )
-    await client.execute(
-        "INSERT INTO public.exposures_before VALUES (gen_random_uuid(), 101)"
-    )
-    await client.execute(
-        migration.replace("public.brain_item_exposures", "public.exposures_before")
-    )
-    await client.execute(
-        "INSERT INTO public.exposures_before VALUES (gen_random_uuid(), 102)"
-    )
-
-    rows = await client.fetch_all(
-        "SELECT user_message_id, used FROM public.exposures_before ORDER BY 1"
-    )
-    assert [(row["user_message_id"], row["used"]) for row in rows] == [
-        (101, True), (102, False),
-    ]

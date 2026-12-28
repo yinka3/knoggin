@@ -1,7 +1,7 @@
 """Salience: what one project is focused on now.
 
-Salience is project memory, kept by code with no model calls (see migration
-0026). Scores are read, never stored, so they cannot drift from what they
+Salience is project memory, kept by code with no model calls (the
+project_salience_citations table). Scores are read, never stored, so they cannot drift from what they
 count. An entity's score in a project is the sum of:
 
 - 1 for each of the user's messages in the project that mentions it,

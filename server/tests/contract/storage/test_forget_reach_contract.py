@@ -2,7 +2,6 @@
 
 import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -22,10 +21,6 @@ from core.knowledge.store import KnowledgeStore
 SECRET = "my diagnosis is lupus"
 STEER = "mention the lupus result"
 NOTE = "Ada sees the clinic about lupus."
-MIGRATION = (
-    Path(__file__).parents[3] / "src" / "infrastructure" / "migrations"
-    / "0024_quotes_out_of_message_text.sql"
-)
 QUOTE = {"message_id": 2, "start": 0, "end": 5, "quote": "lupus"}
 
 
@@ -292,36 +287,6 @@ async def test_erasure_empties_quotes_of_an_erased_answer(real_postgres_client):
     assert row["content"] == "What is on my calendar?"
     assert row["metadata"]["response_annotations"] == [{**QUOTE, "quote": ""}]
     assert row["metadata"]["run_steer"]["response_annotations"] == [{**QUOTE, "quote": ""}]
-
-
-@pytest.mark.storage
-@pytest.mark.requires_postgres
-@pytest.mark.no_network
-async def test_migration_moves_quotes_out_of_stored_message_text(real_postgres_client):
-    client = real_postgres_client
-    await client.execute(
-        "INSERT INTO public.sessions (session_id, project_id, user_name) "
-        "VALUES ('chat-1', 'project-1', 'ada')"
-    )
-    appended = "\n\n**Response excerpts I am referring to:**\nAssistant message 2, selected text: lupus"
-    for message_id, content in ((6, "Fix this" + appended), (7, "Typed by hand" + "\n\nmore")):
-        await client.execute(
-            """INSERT INTO public.messages
-               (user_name, session_id, project_id, message_id, role, content, metadata,
-                timestamp_ms, exchange_state, exchange_outcome, exchange_closed_at_ms)
-               VALUES ('ada', 'chat-1', 'project-1', %s, 'user', %s, %s::jsonb, 1,
-                       'closed', 'user_only', 1)""",
-            (message_id, content, json.dumps({"response_annotations": [QUOTE]})),
-        )
-
-    await client.execute(MIGRATION.read_text(encoding="utf-8"))
-
-    rows = await client.fetch_all(
-        "SELECT message_id, content FROM public.messages ORDER BY message_id"
-    )
-    assert [(row["message_id"], row["content"]) for row in rows] == [
-        (6, "Fix this"), (7, "Typed by hand\n\nmore"),
-    ]
 
 
 @pytest.mark.storage

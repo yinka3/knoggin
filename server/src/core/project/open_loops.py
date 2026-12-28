@@ -1,6 +1,6 @@
 """Open loops: what an agent said it would do, follow up on, or check.
 
-They are project memory (see migration 0019). A loop fires at the start of a
+They are project memory (the project_open_loops table). A loop fires at the start of a
 run, and fired loops go into the prompt:
 
 - when it is due,

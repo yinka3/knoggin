@@ -305,7 +305,7 @@ class GraphWriter:
                 (project_id, affected_relationships),
             )
             # Map every merged name to its final identity before testing support.
-            # Context entity occurrences were removed by migration 0003; graph
+            # Context entity occurrences no longer exist; graph
             # support now comes from messages, never historical Context versions.
             await cur.execute(
                 """WITH RECURSIVE canonical AS (

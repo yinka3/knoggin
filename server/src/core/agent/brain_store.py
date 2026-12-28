@@ -1,4 +1,4 @@
-"""Persistence for the agent Brain's learned items (see migration 0017).
+"""Persistence for the agent Brain's learned items (the brain_items table).
 
 Counts move in small steps and are re-scored in SQL after each run:
 
@@ -10,7 +10,7 @@ Counts move in small steps and are re-scored in SQL after each run:
   active after two successes at strength 0.5 or more, and is retired after
   three failures below 0.25.
 
-Supports tie an item to what taught or confirmed it (see migration 0018), so
+Supports tie an item to what taught or confirmed it (brain_item_supports), so
 the module-level functions at the end can carry a correction to the Brain
 inside the correcting transaction.
 """
@@ -71,7 +71,7 @@ CONSOLIDATED_LAYERS = ("user_model", "track_record")
 # first, then the strongest, up to the total.
 _NEAREST_LISTED = 15
 _LISTED = 30
-# Vectors are 768-wide (migration 0030); another size is not stored.
+# Vectors are 768-wide (brain_items.embedding); another size is not stored.
 EMBEDDING_DIMENSIONS = 768
 
 
