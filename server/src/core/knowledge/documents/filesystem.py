@@ -57,6 +57,29 @@ def _opened_windows_path(descriptor: int) -> str:
     return result[4:] if result.startswith("\\\\?\\") else result
 
 
+# Windows refuses to open a file another request is moving or replacing
+# for a moment (sharing violation, or access denied while the old name is
+# delete-pending). A read retries briefly instead of failing; once the move
+# is done the old path is gone and the read reports it as not found.
+_WINDOWS_BUSY_ERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_BUSY_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08)
+
+
+def _open_retrying_while_busy(
+    opener: Callable[[], int], *, sleep: Callable[[float], None] = time.sleep
+) -> int:
+    """Open with ``opener``, retrying a few times while Windows reports the file busy."""
+
+    for delay in _BUSY_RETRY_DELAYS:
+        try:
+            return opener()
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _WINDOWS_BUSY_ERRORS:
+                raise
+        sleep(delay)
+    return opener()
+
+
 def _open_posix_file_without_links(path: Path) -> int:
     """Walk from the filesystem root using pinned directory descriptors."""
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -320,7 +343,7 @@ class ProjectFilesystem:
         path = self._path_for_read(relative_path)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = (
-            os.open(path, flags)
+            _open_retrying_while_busy(lambda: os.open(path, flags))
             if os.name == "nt"
             else _open_posix_file_without_links(path)
         )

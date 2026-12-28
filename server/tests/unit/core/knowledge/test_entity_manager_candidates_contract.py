@@ -257,3 +257,63 @@ async def test_candidate_fuzzy_threshold_changes_results(entity_manager_harness)
     assert strict_candidates == []
     assert loose_candidates
     assert loose_candidates[0][0] == 202
+
+
+@pytest.mark.storage
+@pytest.mark.no_network
+async def test_a_name_sharing_one_generic_word_is_not_a_candidate(entity_manager_harness):
+    entities, _, _ = entity_manager_harness
+    await seed_entity(
+        entities, 501, "Ashby county survey team", entity_type="organization", topic="General"
+    )
+
+    # Both score 85.5 on the fuzzy scorer, from the one word they share.
+    assert await entities.get_candidate_ids("product team") == []
+    [candidate] = await entities.get_candidate_ids("Ashby team")
+    assert candidate.entity_id == 501
+
+
+@pytest.mark.storage
+@pytest.mark.no_network
+async def test_a_first_name_still_finds_the_full_name(entity_manager_harness):
+    entities, _, _ = entity_manager_harness
+    await seed_entity(entities, 601, "Priya Raman")
+    await seed_entity(entities, 602, "Marcus Webb")
+
+    assert [c.entity_id for c in await entities.get_candidate_ids("Priya")] == [601]
+    assert [c.entity_id for c in await entities.get_candidate_ids("Marcus")] == [602]
+    # A different surname is another person.
+    assert await entities.get_candidate_ids("Priya Shah") == []
+
+
+@pytest.mark.storage
+@pytest.mark.no_network
+async def test_an_initial_and_a_surname_find_the_full_name(entity_manager_harness):
+    entities, _, _ = entity_manager_harness
+    await seed_entity(entities, 601, "Priya Raman")
+    await seed_entity(entities, 603, "Sarah Johnson")
+
+    [candidate] = await entities.get_candidate_ids("P. Raman")
+    assert candidate.entity_id == 601
+    assert "initials" in candidate.signals and candidate.score == pytest.approx(0.9)
+    assert candidate.has_direct_name_evidence is False
+    [candidate] = await entities.get_candidate_ids("Sarah J.")
+    assert candidate.entity_id == 603
+    # The initial must stand for a word the surname did not already take.
+    assert await entities.get_candidate_ids("R. Raman") == []
+    assert await entities.get_candidate_ids("P. Shah") == []
+
+
+@pytest.mark.storage
+@pytest.mark.no_network
+async def test_an_initial_that_fits_two_people_finds_both_without_direct_evidence(
+    entity_manager_harness,
+):
+    entities, _, _ = entity_manager_harness
+    await seed_entity(entities, 601, "Priya Raman")
+    await seed_entity(entities, 604, "Pooja Raman")
+
+    candidates = await entities.get_candidate_ids("P. Raman")
+
+    assert {c.entity_id for c in candidates} == {601, 604}
+    assert all(not c.has_direct_name_evidence for c in candidates)

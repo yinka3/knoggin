@@ -55,6 +55,59 @@ if TYPE_CHECKING:
     from infrastructure.jev_client import JevClient
 
 
+# Words a name can carry that do not tell one entity from another.
+_NAME_FILLERS = frozenset({
+    "the", "a", "an", "our", "my", "your", "their", "his", "her", "its",
+    "this", "that", "of", "and",
+})
+# A word this close to one of the other name's words counts as it (a typo).
+_SAME_WORD_RATIO = 85
+# The score of a name matched by an initial and its other words ("P. Raman").
+_INITIALS_SCORE = 0.9
+
+
+def _name_words(name: str) -> List[str]:
+    return [word for word in re.findall(r"\w+", name.casefold()) if word not in _NAME_FILLERS]
+
+
+def _words_cover(mention: str, name: str) -> bool:
+    """Whether every word of ``mention`` stands for a word of ``name``.
+
+    A full word must be in the name, or be a near spelling of one of its
+    words; a single letter must be the initial of a word no full word took.
+    At least one full word is needed. "Ashby team" covers "Ashby county survey
+    team" and "P. Raman" covers "Priya Raman"; "product team" does not cover
+    the first, and "R. Raman" does not cover the second.
+    """
+
+    words = _name_words(mention)
+    remaining = _name_words(name)
+    full = [word for word in words if len(word) > 1]
+    if not full:
+        return False
+    for word in full:
+        if word in remaining:
+            remaining.remove(word)
+            continue
+        near = next(
+            (other for other in remaining
+             if len(word) > 3 and len(other) > 3 and fuzz.ratio(word, other) >= _SAME_WORD_RATIO),
+            None,
+        )
+        if near is None:
+            return False
+        remaining.remove(near)
+    for initial in (word for word in words if len(word) == 1):
+        match = next(
+            (other for other in remaining if len(other) > 1 and other.startswith(initial)),
+            None,
+        )
+        if match is None:
+            return False
+        remaining.remove(match)
+    return True
+
+
 @dataclass
 class EntityCandidate:
     entity_id: int
@@ -1509,6 +1562,14 @@ class EntityResolver:
         for alias, fuzz_score, _ in results:
             if alias == mention_lower:
                 continue
+            if (
+                fuzz.ratio(mention_lower, alias) < fuzzy_threshold
+                and not _words_cover(mention_lower, alias)
+            ):
+                # The score came from part of the name, and the mention has a
+                # word the name lacks: "product team" is not "Ashby county
+                # survey team" for sharing "team".
+                continue
             owner_ids = snapshot.get_entity_ids_for_name(alias)
             normalized = fuzz_score / 100.0
             alias_is_ambiguous = len(owner_ids) > 1
@@ -1522,6 +1583,20 @@ class EntityResolver:
                 # different shared alias is a fuzzy neighbor of that name.
                 if alias_is_ambiguous and entity_id not in exact_ids:
                     candidate.add_signal("ambiguous_alias", normalized)
+
+        if len(words := _name_words(mention_lower)) > 1 and any(len(w) == 1 for w in words):
+            # An initial lowers the fuzzy score of a name it fits ("P. Raman"
+            # and "Priya Raman" score 74), so names it fits are found apart.
+            for alias in snapshot.iter_names():
+                if alias == mention_lower or not _words_cover(mention_lower, alias):
+                    continue
+                owner_ids = snapshot.get_entity_ids_for_name(alias)
+                for entity_id in sorted(owner_ids):
+                    candidate = candidates.setdefault(entity_id, EntityCandidate(entity_id))
+                    candidate.add_signal("fuzzy", _INITIALS_SCORE)
+                    candidate.signals.add("initials")
+                    if len(owner_ids) > 1 and entity_id not in exact_ids:
+                        candidate.add_signal("ambiguous_alias", _INITIALS_SCORE)
 
         return sorted(
             candidates.values(),

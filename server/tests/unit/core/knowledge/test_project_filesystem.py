@@ -768,3 +768,61 @@ def test_project_filesystem_factory_rejects_a_symlinked_library_root(tmp_path):
 
     with pytest.raises(ValueError, match="library root"):
         factory.remove_project_directory("project-1")
+
+
+class _Busy(PermissionError):
+    def __init__(self, winerror):
+        super().__init__(13, "busy")
+        self.winerror = winerror
+
+
+def test_a_busy_file_is_opened_after_a_brief_retry():
+    attempts, delays = [], []
+
+    def opener():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise _Busy(32)  # sharing violation while another request moves it
+        return 7
+
+    assert filesystem_module._open_retrying_while_busy(opener, sleep=delays.append) == 7
+    assert len(attempts) == 3 and delays == [0.01, 0.02]
+
+
+def test_a_file_busy_for_too_long_or_refused_for_another_reason_still_fails():
+    delays = []
+
+    def busy():
+        raise _Busy(5)
+
+    with pytest.raises(PermissionError):
+        filesystem_module._open_retrying_while_busy(busy, sleep=delays.append)
+    assert len(delays) == len(filesystem_module._BUSY_RETRY_DELAYS)
+
+    denied = []
+
+    def refused():
+        denied.append(1)
+        raise PermissionError(13, "denied")  # no winerror: a real refusal
+
+    with pytest.raises(PermissionError):
+        filesystem_module._open_retrying_while_busy(refused, sleep=delays.append)
+    assert denied == [1]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows reads open by path")
+def test_a_windows_read_waits_out_a_move_in_progress(tmp_path, monkeypatch):
+    filesystem = ProjectFilesystem(tmp_path / "project")
+    filesystem.write_bytes("notes.md", b"kept")
+    real_open = os.open
+    refused = []
+
+    def open_while_moving(path, flags, *args, **kwargs):
+        if str(path).endswith("notes.md") and not refused:
+            refused.append(1)
+            raise _Busy(32)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(filesystem_module.os, "open", open_while_moving)
+    assert filesystem.read_bytes("notes.md") == b"kept"
+    assert refused == [1]
