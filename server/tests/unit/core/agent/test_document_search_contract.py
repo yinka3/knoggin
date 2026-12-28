@@ -3,7 +3,8 @@ import pytest
 from common.exceptions import ToolExecutionError
 from common.schema.agent.tool_contracts import TOOL_SCHEMAS
 from common.schema.source.references import SourceReferenceCandidate
-from core.agent.tools.search import SearchTools, _layout_region_locator
+from core.agent.tools.document_search import _layout_region_locator
+from core.agent.tools.search import SearchTools
 
 
 class EmptyDocumentService:

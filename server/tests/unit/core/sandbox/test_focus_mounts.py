@@ -5,7 +5,7 @@ import pytest
 
 from common.schema.settings import ContainerRuntimeSettings, WorkspaceCommandSettings
 from core.agent.tools.commands import WorkspaceCommandTools
-from core.agent.tools.search import DocumentSearchTools
+from core.agent.tools.document_search import DocumentSearchTools
 from core.sandbox.manager import (
     SandboxManager,
     _checked_visible_paths,

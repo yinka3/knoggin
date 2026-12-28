@@ -96,7 +96,7 @@ async def test_search_queries_that_look_like_they_hold_a_secret_are_not_sent(que
     "https://docs.example.com/guide/getting-started-with-version-2024 summary",
 ])
 async def test_ordinary_search_queries_pass_the_secret_check(query):
-    from core.agent.tools.search import _refuse_secret_like_query
+    from core.agent.tools.web import _refuse_secret_like_query
 
     _refuse_secret_like_query("search_web", query)  # does not raise
 

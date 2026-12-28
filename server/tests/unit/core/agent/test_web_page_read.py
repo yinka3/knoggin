@@ -10,10 +10,10 @@ from common.schema.agent.tool_contracts import (
     TOOL_SCHEMAS_BY_NAME,
     validate_tool_arguments,
 )
-from core.agent.tools.search import (
+from core.agent.tools.document_search import _canonical_search_url
+from core.agent.tools.search import SearchTools
+from core.agent.tools.web import (
     _WEB_PAGE_MAX_RESPONSE_BYTES,
-    SearchTools,
-    _canonical_search_url,
     _normalize_web_url,
     _PinnedPublicNetworkBackend,
     _require_public_addresses,
@@ -520,7 +520,7 @@ async def test_pinned_backend_rejects_a_peer_outside_the_validated_resolution(mo
         return ("8.8.8.8",)
 
     monkeypatch.setattr(
-        "core.agent.tools.search._resolve_public_addresses",
+        "core.agent.tools.web._resolve_public_addresses",
         resolve_public_addresses,
     )
 

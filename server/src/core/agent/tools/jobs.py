@@ -27,7 +27,7 @@ class BackgroundTaskTools:
     ) -> Dict:
         # The task's question becomes the user message of its own run, where
         # links count as the user's. Only pass on links this run already trusts.
-        from core.agent.tools.search import _URL_IN_TEXT
+        from core.agent.tools.web import _URL_IN_TEXT
 
         for link in [*(links or []), *_URL_IN_TEXT.findall(question or "")]:
             if not await self.web_url_is_known(link):

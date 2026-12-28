@@ -1,8 +1,8 @@
 import httpx
 import pytest
 
-from core.agent.tools import search as search_module
-from core.agent.tools.search import WebTools, _clamp_limit
+from core.agent.tools import web as web_module
+from core.agent.tools.web import WebTools, _clamp_limit
 
 
 class _Web(WebTools):
@@ -46,8 +46,8 @@ def test_limits_are_clamped_to_at_least_one():
 
 @pytest.mark.no_network
 async def test_search_news_rejects_an_unknown_freshness(monkeypatch):
-    monkeypatch.setattr(search_module, "brave_api_key", lambda: "key")
+    monkeypatch.setattr(web_module, "brave_api_key", lambda: "key")
     web = _Web()
 
-    with pytest.raises(search_module.ToolExecutionError):
+    with pytest.raises(web_module.ToolExecutionError):
         await web.search_news("q", freshness="yesterday")
