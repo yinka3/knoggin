@@ -552,6 +552,7 @@ class FakeEmbeddingService:
 
 class FakeLLMService:
     agent_model = "agent-model"
+    small_model = "small-model"
 
     async def close(self):
         pass

@@ -65,7 +65,9 @@ async def test_a_plain_reply_keeps_its_text_and_gets_its_citations_named():
     assert len(llm.citation_calls) == 1
     call = llm.citation_calls[0]
     assert call["response_model"] is AnswerCitations
-    assert call["model"] == llm.agent_model
+    # A short job after the answer: the small model, never thinking.
+    assert call["model"] == llm.small_model
+    assert call["reasoning"] == "off"
     assert "[BR1]" in call["user"] and "RUN NOTEBOOK" in call["user"]
     assert "ANSWER:\nAlpha is first." in call["user"]
     # Unknown labels are dropped; the rest count as submit_answer's would.

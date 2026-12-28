@@ -33,6 +33,7 @@ class _DeterministicEmbeddingService:
 class _DeterministicDocumentAgentLLM:
     agent_model = "architect"
     extraction_model = "librarian"
+    small_model = "clerk"
 
     def __init__(self):
         self.steps = [

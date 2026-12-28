@@ -68,6 +68,7 @@ def make_run(
 class ScriptedLLM:
     agent_model = "architect"
     extraction_model = "librarian"
+    small_model = "clerk"
 
     def __init__(self, steps):
         self.steps = list(steps)

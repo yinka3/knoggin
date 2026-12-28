@@ -563,6 +563,7 @@ def test_agent_run_finalization_seals_direct_state_and_rejects_more_work():
 class CompletingLLM:
     agent_model = "architect"
     extraction_model = "librarian"
+    small_model = "clerk"
 
     async def stream_with_tools(self, **_kwargs):
         yield {

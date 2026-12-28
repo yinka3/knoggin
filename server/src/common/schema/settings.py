@@ -239,6 +239,10 @@ class LLMSettings(ConfigModel):
     agent_model: str = Field("google/gemini-3-flash-preview")
     extraction_model: str = Field("anthropic/claude-haiku-5.5")
     merge_model: str = Field("anthropic/claude-haiku-5.5")
+    # Short jobs that sit between the agent's answer and the user, such as
+    # naming the sources a plain-text answer used. Its calls never think, even
+    # with thinking: provider_default. Empty uses extraction_model.
+    small_model: Optional[str] = None
     # Long windows and local models can take minutes for one completion.
     request_timeout_seconds: float = Field(300.0, gt=0, le=3_600, allow_inf_nan=False)
     # Thinking control. With planning_only (fast default), agent steps think:
@@ -260,6 +264,12 @@ class LLMSettings(ConfigModel):
     spending_budget: LLMSpendingBudgetSettings = Field(
         default_factory=LLMSpendingBudgetSettings
     )
+
+    @field_validator("small_model")
+    @classmethod
+    def _blank_small_model(cls, value: Optional[str]) -> Optional[str]:
+        # "" clears it back to the extraction model.
+        return (value or "").strip() or None
 
 
 class SearchAPIKeySettings(ConfigModel):

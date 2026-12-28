@@ -1401,3 +1401,45 @@ def test_openrouter_sends_no_effort_a_model_cannot_take():
 
     with pytest.raises(ValueError, match="Unsupported reasoning level"):
         _sent_reasoning(service, "anthropic/claude-haiku-5.5", "extreme")
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_small_model_calls_never_think_even_when_the_provider_decides():
+    full = _hosted_service("provider_default")
+    # provider_default leaves other calls alone, but a small-model call is off.
+    assert _sent_reasoning(full, "anthropic/claude-haiku-5.5", None) is None
+    assert _sent_reasoning(full, "anthropic/claude-haiku-5.5", "off") == {"effort": "none"}
+    assert _sent_reasoning(full, "google/gemini-3.1-pro-preview", "off") == {"effort": "low"}
+    assert _sent_reasoning(full, "plain/model", "off") is None
+    assert _sent_reasoning(_hosted_service(), "anthropic/claude-haiku-5.5", "off") == {
+        "effort": "none"
+    }
+
+    with (
+        patch("infrastructure.llm_client.instructor.from_openai"),
+        patch("infrastructure.llm_client.AsyncOpenAI"),
+    ):
+        local = LLMService(base_url="http://localhost:11434/v1", thinking="provider_default")
+    assert local._provider_extra_body(None) is None
+    assert local._provider_extra_body("off") == {"reasoning_effort": "none"}
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_the_small_model_is_the_extraction_model_until_one_is_chosen(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "key")
+    with (
+        patch("infrastructure.llm_client.instructor.from_openai"),
+        patch("infrastructure.llm_client.AsyncOpenAI"),
+    ):
+        service = LLMService(api_key="key", extraction_model="extract-v1")
+        assert service.small_model == "extract-v1"
+
+        service.update_settings(LLMSettings(extraction_model="extract-v2", small_model="small-v1"))
+        assert service.small_model == "small-v1"
+        # Clearing it hands the jobs back to the extraction model in use.
+        service.update_settings(LLMSettings(extraction_model="extract-v2", small_model="  "))
+        assert service.small_model == "extract-v2"
+
+    chosen = LLMService(api_key="", small_model="small-v1")
+    assert chosen.small_model == "small-v1"

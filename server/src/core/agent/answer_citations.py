@@ -4,7 +4,8 @@ An answer normally comes through submit_answer with its cited_references.
 When the model answers in plain text instead, the executor keeps that text as
 the answer (it has already streamed to the user), but nothing is cited: its
 sources, the tool track record and the Brain lines it followed all go
-uncredited. One short call recovers the citations for the text as it is.
+uncredited. One short call to the small model, with thinking off, recovers
+the citations for the text as it is.
 """
 
 from __future__ import annotations
@@ -62,5 +63,6 @@ async def recover_citations(
         ),
         model=model,
         temperature=0.0,
+        reasoning="off",
         aac_budget=aac_budget,
     )

@@ -66,7 +66,9 @@ async def retry_applies(request):
 
 
 # Fields a check may try before they are saved. Keys never come in a request.
-_CHECK_FIELDS = frozenset({"base_url", "agent_model", "extraction_model", "merge_model"})
+_CHECK_FIELDS = frozenset({
+    "base_url", "agent_model", "extraction_model", "merge_model", "small_model",
+})
 
 
 async def check_llm(request):

@@ -16,7 +16,8 @@ from common.api_keys import is_openrouter_url, llm_api_key, llm_api_key_variable
 from common.schema.settings import LLMSettings
 from infrastructure.llm_client import base_url_override, effective_base_url
 
-ROLES = ("agent_model", "extraction_model", "merge_model")
+# small_model is checked only when set; empty, it is the extraction model.
+ROLES = ("agent_model", "extraction_model", "merge_model", "small_model")
 # Knoggin's prompts often need more than this; Ollama's default is about 2K.
 SMALL_CONTEXT_TOKENS = 16_384
 
@@ -139,6 +140,8 @@ async def check_model_server(
     missing = []
     for role in ROLES:
         name = getattr(settings, role)
+        if not name:
+            continue
         found = _find(name, listed)
         entry: dict[str, Any] = {
             "role": role, "name": name, "found": found is not None,
@@ -169,6 +172,6 @@ async def check_model_server(
     result["ok"] = not problems
     result["message"] = (
         "; ".join(problems) if problems
-        else f"Connected to {base_url}; all three models are available"
+        else f"Connected to {base_url}; all chosen models are available"
     )
     return result

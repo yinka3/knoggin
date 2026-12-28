@@ -236,6 +236,7 @@ class LLMService:
         agent_model: str = "google/gemini-3-flash-preview",
         extraction_model: str = "anthropic/claude-haiku-5.5",
         merge_model: str = "anthropic/claude-haiku-5.5",
+        small_model: str | None = None,
         spending_budget: LLMSpendingBudgetSettings | None = None,
         postgres_client=None,
         request_timeout_seconds: float = 300.0,
@@ -256,6 +257,7 @@ class LLMService:
         self._agent_model = agent_model
         self._extraction_model = extraction_model
         self._merge_model = merge_model
+        self._small_model = small_model
         self._spending_ledger = ExternalModelSpendingLedger(
             spending_budget, postgres_client=postgres_client
         )
@@ -300,7 +302,7 @@ class LLMService:
             logger.info(
                 f"LLMService initialized ({provider_label}) | "
                 f"extraction={extraction_model} | merge={merge_model} | "
-                f"agent={agent_model}"
+                f"small={self.small_model} | agent={agent_model}"
             )
         else:
             logger.warning("LLMService initialized without API key")
@@ -345,6 +347,12 @@ class LLMService:
     @property
     def merge_model(self) -> str:
         return self._merge_model
+
+    @property
+    def small_model(self) -> str:
+        """The model for short jobs the user waits on; the extraction model
+        when none is set. Callers send reasoning="off" with it."""
+        return self._small_model or self._extraction_model
 
     async def spending_snapshot(self) -> dict[str, Any]:
         """Return bounded server-wide LLM spend and reservation state."""
@@ -507,6 +515,13 @@ class LLMService:
             )
             self._merge_model = settings.merge_model
 
+        if settings.small_model != self._small_model:
+            logger.info(
+                f"LLMService: small model {self.small_model} -> "
+                f"{settings.small_model or settings.extraction_model}"
+            )
+            self._small_model = settings.small_model
+
         self._schedule_budget_settings_update(settings.spending_budget)
 
     def _schedule_budget_settings_update(
@@ -605,7 +620,7 @@ class LLMService:
                 reasoning, max_completion_tokens, model=model
             )
         # Local servers expose thinking only as on/off via reasoning_effort.
-        if self._thinking == "off" or (
+        if reasoning == "off" or self._thinking == "off" or (
             self._thinking == "planning_only" and reasoning != "high"
         ):
             return {"reasoning_effort": "none"}
@@ -623,12 +638,13 @@ class LLMService:
         "high" and "medium" think within their token budgets. Every other call,
         and every call when thinking is off, asks a listed reasoning model not
         to think, because a model sent no effort usually thinks at its default.
-        provider_default leaves those calls to the provider's default.
+        provider_default leaves those calls to the provider's default, except
+        "off", which small-model calls send: they never think.
         """
         body: Dict[str, Any] = {
             "provider": {"require_parameters": True},
         }
-        if reasoning not in (None, "low"):
+        if reasoning not in (None, "low", "off"):
             if reasoning not in self._thinking_tokens:
                 raise ValueError(f"Unsupported reasoning level: {reasoning}")
             budget = self._thinking_tokens[reasoning]
@@ -639,7 +655,7 @@ class LLMService:
             if self._thinking != "off" and budget >= _MIN_THINKING_TOKENS:
                 body["reasoning"] = {"max_tokens": budget}
                 return body
-        if self._thinking != "provider_default" and model is not None:
+        if (reasoning == "off" or self._thinking != "provider_default") and model is not None:
             if effort := self._quiet_efforts.get(model):
                 body["reasoning"] = {"effort": effort}
         return body

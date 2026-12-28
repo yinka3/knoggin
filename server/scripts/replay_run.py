@@ -71,7 +71,8 @@ def _service(config: RootConfig, postgres: PostgresClient) -> LLMService:
     return LLMService(
         api_key=llm_api_key(effective_base_url(llm.base_url)),
         agent_model=llm.agent_model, extraction_model=llm.extraction_model,
-        merge_model=llm.merge_model, spending_budget=llm.spending_budget,
+        merge_model=llm.merge_model, small_model=llm.small_model,
+        spending_budget=llm.spending_budget,
         base_url=llm.base_url, request_timeout_seconds=llm.request_timeout_seconds,
         thinking=llm.thinking, planning_thinking_tokens=llm.planning_thinking_tokens,
         step_thinking_tokens=llm.step_thinking_tokens,

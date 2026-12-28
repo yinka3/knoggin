@@ -80,6 +80,7 @@ def test_settings_http_round_trip_redacts_secrets_and_reports_restart(
                 assert initial.status_code == 200
                 assert initial.json()["settings"]["llm"]["base_url"] is None
                 assert initial.json()["settings"]["llm"]["base_url_override"] is None
+                assert initial.json()["settings"]["llm"]["small_model"] is None
                 assert (
                     initial.json()["settings"]["jev"]["shutdown_timeout_seconds"] == 5
                 )
@@ -113,6 +114,13 @@ def test_settings_http_round_trip_redacts_secrets_and_reports_restart(
                 assert overridden["thinking_warning"] is None
                 monkeypatch.delenv("KNOGGIN_LLM_BASE_URL")
                 await client.patch("/v1/settings/llm", json={"thinking": "planning_only"})
+                small = await client.patch("/v1/settings/llm", json={"small_model": "gemma4:e4b"})
+                assert small.status_code == 200
+                assert (await client.get("/v1/settings")).json()["settings"]["llm"][
+                    "small_model"
+                ] == "gemma4:e4b"
+                await client.patch("/v1/settings/llm", json={"small_model": ""})
+                assert manager.config.llm.small_model is None
                 jev = await client.patch(
                     "/v1/settings/jev", json={"shutdown_timeout_seconds": 8}
                 )
@@ -228,6 +236,8 @@ def test_model_server_check_tests_saved_or_unsaved_settings(settings_app, monkey
                 )
                 assert unsaved.json()["base_url"] == "http://10.0.0.5:11434/v1"
                 assert seen[-1].agent_model == "qwen3:14b"
+                await client.post("/v1/settings/llm/check", json={"small_model": "gemma4:e4b"})
+                assert seen[-1].small_model == "gemma4:e4b"
                 assert manager.config.llm.base_url is None  # nothing was saved
 
                 for body in ({"api_key": "x"}, ["base_url"], {"request_timeout_seconds": -1}):

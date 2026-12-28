@@ -56,7 +56,7 @@ async def test_a_working_ollama_with_every_model(monkeypatch):
     assert agent["found"] and agent["context_tokens"] == 65_536 and agent["note"] is None
     assert extraction["context_tokens"] is None  # not loaded yet
     assert "once the model is loaded" in extraction["note"]
-    assert "all three models are available" in result["message"]
+    assert "all chosen models are available" in result["message"]
 
 
 async def test_missing_models_and_small_contexts_are_named():
@@ -102,6 +102,23 @@ async def test_a_refused_key_names_the_variable(monkeypatch):
     assert result["key"]["refused"] is True
     assert result["message"] == "The server refused the key in LLM_SERVER_API_KEY"
 
+
+
+async def test_a_chosen_small_model_is_checked_and_an_empty_one_is_not():
+    # Empty, the extraction model does its jobs, so there is nothing else to find.
+    assert [m["role"] for m in (await check_model_server(
+        LLMSettings(base_url=OLLAMA, **MODELS), transport=server()
+    ))["models"]] == ["agent_model", "extraction_model", "merge_model"]
+
+    result = await check_model_server(
+        LLMSettings(base_url=OLLAMA, small_model="gemma4:e4b", **MODELS), transport=server()
+    )
+    assert result["models"][-1] == {
+        "role": "small_model", "name": "gemma4:e4b", "found": False,
+        "context_tokens": None, "note": None,
+    }
+    assert result["ok"] is False
+    assert "Not on this server: gemma4:e4b" in result["message"]
 
 async def test_the_openrouter_key_never_reaches_another_server(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter")
