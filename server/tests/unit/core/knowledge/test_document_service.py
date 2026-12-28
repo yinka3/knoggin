@@ -1941,7 +1941,7 @@ async def test_failed_reconciliation_retries_when_source_metadata_is_unchanged(
     stat = source.stat()
     filesystem.write_bytes("a.md", b"new", overwrite=True)
     os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    from core.knowledge.documents import service as service_module
+    from core.knowledge.documents import file_operations as service_module
 
     service._reconciliation_run_count = service_module._RECONCILIATION_FULL_HASH_INTERVAL - 1
     postgres.transaction_commit_error = RuntimeError("commit failed")
@@ -1969,7 +1969,7 @@ async def test_periodic_reconciliation_does_not_revert_newer_owned_edit(
     reconcile_started = asyncio.Event()
     release_reconcile = asyncio.Event()
     real_blocking = service._run_blocking
-    from core.knowledge.documents import service as service_module
+    from core.knowledge.documents import file_operations as service_module
 
     async def delayed_preview(function, *args, **kwargs):
         result = await real_blocking(function, *args, **kwargs)
@@ -2016,7 +2016,7 @@ async def test_reconciliation_skips_unchanged_bytes_but_keeps_a_full_hash_sweep(
         return original_read_bytes(instance, relative_path, **kwargs)
 
     monkeypatch.setattr(type(filesystem), "read_bytes", count_read_bytes)
-    from core.knowledge.documents import service as service_module
+    from core.knowledge.documents import file_operations as service_module
 
     monkeypatch.setattr(service_module, "_RECONCILIATION_FULL_HASH_INTERVAL", 3)
 
@@ -2079,7 +2079,7 @@ async def test_move_rejects_an_oversized_source_before_changing_its_path(
     filesystem = service._filesystem
     assert filesystem is not None
     filesystem.write_bytes("source.md", b"12345")
-    from core.knowledge.documents import service as service_module
+    from core.knowledge.documents import file_operations as service_module
 
     monkeypatch.setattr(service_module, "MAX_DOCUMENT_SIZE", 4)
 
