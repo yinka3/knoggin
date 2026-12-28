@@ -1448,7 +1448,8 @@ def test_the_small_model_is_the_extraction_model_until_one_is_chosen(monkeypatch
 def _two_servers(monkeypatch):
     """AsyncOpenAI and Instructor patched to hand out one client per build."""
 
-    monkeypatch.delenv("LLM_SERVER_API_KEY", raising=False)
+    for name in ("LLM_SERVER_API_KEY", "SMALL_MODEL_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("common.credential_store._path", lambda: None)
     raws, instructors = [], []
 
@@ -1473,19 +1474,21 @@ def _two_servers(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.no_network
-async def test_a_small_model_at_local_url_gets_its_own_server(monkeypatch):
+async def test_a_small_model_at_small_model_url_gets_its_own_server(monkeypatch):
     raws, instructors, raw, instructed = _two_servers(monkeypatch)
+    monkeypatch.setenv("LLM_SERVER_API_KEY", "base-server-key")
     with (
         patch("infrastructure.llm_client.instructor.from_openai", side_effect=instructed),
         patch("infrastructure.llm_client.AsyncOpenAI", side_effect=raw),
     ):
         service = LLMService(
             api_key="key", extraction_model="extract-v1", small_model="gemma4:e4b",
-            local_url="http://localhost:11434/v1", thinking="provider_default",
+            small_model_url="http://localhost:11434/v1", thinking="provider_default",
         )
         main, small = instructors
         assert small.raw.built_with["base_url"] == "http://localhost:11434/v1"
-        # A local server needs no key; the OpenRouter key never goes there.
+        # Without SMALL_MODEL_API_KEY it gets no key: never the OpenRouter key
+        # or LLM_SERVER_API_KEY, which belong to other servers.
         assert small.raw.built_with["api_key"] == "no-key-required"
 
         result = await service.generate_small(
@@ -1505,7 +1508,7 @@ async def test_a_small_model_at_local_url_gets_its_own_server(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.no_network
-async def test_without_local_url_small_calls_use_base_url_and_its_listing(monkeypatch):
+async def test_without_small_model_url_small_calls_use_base_url_and_its_listing(monkeypatch):
     raws, instructors, raw, instructed = _two_servers(monkeypatch)
     with (
         patch("infrastructure.llm_client.instructor.from_openai", side_effect=instructed),
@@ -1524,7 +1527,7 @@ async def test_without_local_url_small_calls_use_base_url_and_its_listing(monkey
 
 @pytest.mark.unit
 @pytest.mark.no_network
-async def test_changing_local_url_replaces_its_client_and_close_closes_it(monkeypatch):
+async def test_changing_small_model_url_replaces_its_client_and_close_closes_it(monkeypatch):
     raws, instructors, raw, instructed = _two_servers(monkeypatch)
     with (
         patch("infrastructure.llm_client.instructor.from_openai", side_effect=instructed),
@@ -1534,22 +1537,24 @@ async def test_changing_local_url_replaces_its_client_and_close_closes_it(monkey
         # rebuilds nothing.
         service = LLMService(
             api_key="", base_url="http://gpu.test/v1", small_model="gemma4:e4b",
-            local_url="http://localhost:11434/v1",
+            small_model_url="http://localhost:11434/v1",
         )
         first_small = raws[1]
         same = LLMSettings(
             base_url="http://gpu.test/v1", small_model="gemma4:e4b",
-            local_url="http://localhost:11434/v1",
+            small_model_url="http://localhost:11434/v1",
         )
         service.update_settings(same)
         assert len(raws) == 2  # nothing changed, nothing rebuilt
 
-        monkeypatch.setenv("LLM_SERVER_API_KEY", "vm-key")
-        service.update_settings(same.model_copy(update={"local_url": "http://10.0.0.7:8000/v1"}))
+        monkeypatch.setenv("SMALL_MODEL_API_KEY", "small-key")
+        service.update_settings(
+            same.model_copy(update={"small_model_url": "http://10.0.0.7:8000/v1"})
+        )
         second_small = raws[-1]
-        # The local server's key, read again, is sent to the new address.
+        # Its own key, read again, goes to the new address.
         assert second_small.built_with == {
-            "base_url": "http://10.0.0.7:8000/v1", "api_key": "vm-key",
+            "base_url": "http://10.0.0.7:8000/v1", "api_key": "small-key",
             "timeout": 300.0, "max_retries": 0,
         }
 
@@ -1567,16 +1572,16 @@ async def test_changing_local_url_replaces_its_client_and_close_closes_it(monkey
 
 @pytest.mark.unit
 @pytest.mark.no_network
-def test_local_url_must_name_another_server_and_its_model():
-    assert LLMSettings(local_url="  ").local_url is None
+def test_small_model_url_must_name_another_server_and_its_model():
+    assert LLMSettings(small_model_url="  ").small_model_url is None
     assert LLMSettings(
-        small_model="gemma4:e4b", local_url="http://localhost:11434/v1/"
-    ).local_url == "http://localhost:11434/v1"
+        small_model="gemma4:e4b", small_model_url="http://localhost:11434/v1/"
+    ).small_model_url == "http://localhost:11434/v1"
 
     with pytest.raises(ValueError, match="needs small_model"):
-        LLMSettings(local_url="http://localhost:11434/v1")
+        LLMSettings(small_model_url="http://localhost:11434/v1")
     with pytest.raises(ValueError, match="other than OpenRouter"):
-        LLMSettings(small_model="x", local_url="https://openrouter.ai/api/v1")
+        LLMSettings(small_model="x", small_model_url="https://openrouter.ai/api/v1")
     with pytest.raises(ValueError, match="http:// or https://"):
-        LLMSettings(small_model="x", local_url="localhost:11434")
+        LLMSettings(small_model="x", small_model_url="localhost:11434")
 

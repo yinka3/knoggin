@@ -5,7 +5,7 @@ When the model answers in plain text instead, the executor keeps that text as
 the answer (it has already streamed to the user), but nothing is cited: its
 sources, the tool track record and the Brain lines it followed all go
 uncredited. One short call to the small model (llm.small_model, at
-llm.local_url when set), with thinking off, recovers the citations for the
+llm.small_model_url when set), with thinking off, recovers the citations for the
 text as it is.
 """
 

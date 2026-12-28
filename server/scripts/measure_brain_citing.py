@@ -445,7 +445,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         agent_model=llm_config.agent_model,
         extraction_model=llm_config.extraction_model,
         merge_model=llm_config.merge_model,
-        small_model=llm_config.small_model, local_url=llm_config.local_url,
+        small_model=llm_config.small_model, small_model_url=llm_config.small_model_url,
         spending_budget=llm_config.spending_budget,
         base_url=llm_config.base_url,
         request_timeout_seconds=llm_config.request_timeout_seconds,

@@ -2,25 +2,64 @@
 
 Answers, in order: can Knoggin reach the server, does the server accept the
 key, are the chosen models there, and how much context do they serve. Only
-read-only requests are made, so a check costs nothing on OpenRouter.
+read-only requests are made, so a check costs nothing on OpenRouter. It also
+warns when a key would cross the internet in plain http.
 """
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
-from common.api_keys import is_openrouter_url, llm_api_key, llm_api_key_variable
+from common.api_keys import (
+    SMALL_MODEL_API_KEY_ENV,
+    is_openrouter_url,
+    llm_api_key,
+    llm_api_key_variable,
+    small_model_api_key,
+)
 from common.schema.settings import LLMSettings
 from infrastructure.llm_client import base_url_override, effective_base_url
 
 # small_model is checked only when set (empty, it is the extraction model),
-# and on local_url's server when that is set.
+# and on small_model_url's server when that is set.
 ROLES = ("agent_model", "extraction_model", "merge_model", "small_model")
 # Knoggin's prompts often need more than this; Ollama's default is about 2K.
 SMALL_CONTEXT_TOKENS = 16_384
+# Names that only resolve on the user's own network: a Compose service name
+# ("ollama"), mDNS, home routers, Docker's host name, and Tailscale, whose
+# traffic is encrypted anyway.
+_OWN_NETWORK_SUFFIXES = (".localhost", ".local", ".lan", ".home.arpa", ".internal", ".ts.net")
+# Carrier-grade NAT space, which Tailscale addresses come from.
+_SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _on_own_network(host: str) -> bool:
+    host = host.lower().rstrip(".")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or "." not in host or host.endswith(_OWN_NETWORK_SUFFIXES)
+    return (
+        address.is_private or address.is_loopback or address.is_link_local
+        or address in _SHARED_ADDRESS_SPACE
+    )
+
+
+def _plain_http_warning(base_url: str, key: str, variable: str) -> str | None:
+    """A key sent over plain http to a host outside the user's network can be
+    read on the way; one inside it is the usual home lab, so only warn."""
+
+    parsed = urlsplit(base_url)
+    if not key or parsed.scheme != "http" or _on_own_network(parsed.hostname or ""):
+        return None
+    return (
+        f"{variable} would be sent unencrypted to {parsed.hostname}; "
+        "use an https:// address for a server outside your network"
+    )
 
 
 def _listed_window(row: dict) -> int | None:
@@ -66,28 +105,32 @@ async def check_model_server(
     timeout: float = 10.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict:
-    """Check base_url's server for its models, and local_url's, when set, for
-    the small model. The small model's server is reported under
-    small_model_server; None means it shares base_url."""
+    """Check base_url's server for its models, and small_model_url's, when set,
+    for the small model. That server is reported under small_model_server,
+    None when the small model shares base_url; warnings collects both."""
 
     base_url = effective_base_url(settings.base_url)
     roles = [
         (role, getattr(settings, role)) for role in ROLES
-        if getattr(settings, role) and not (role == "small_model" and settings.local_url)
+        if getattr(settings, role) and not (role == "small_model" and settings.small_model_url)
     ]
     result = await _check_server(
-        base_url, roles, from_environment=base_url_override() is not None,
+        base_url, roles,
+        variable=llm_api_key_variable(base_url), key=llm_api_key(base_url),
+        from_environment=base_url_override() is not None,
         timeout=timeout, transport=transport,
     )
     result["small_model_server"] = None
-    if settings.local_url and settings.small_model:
+    if settings.small_model_url and settings.small_model:
         small = await _check_server(
-            settings.local_url, [("small_model", settings.small_model)],
+            settings.small_model_url, [("small_model", settings.small_model)],
+            variable=SMALL_MODEL_API_KEY_ENV, key=small_model_api_key(),
             from_environment=False, timeout=timeout, transport=transport,
         )
         result["small_model_server"] = small
+        result["warnings"] += small["warnings"]
         if not small["ok"]:
-            problem = f"Small model server ({settings.local_url}): {small['message']}"
+            problem = f"Small model server ({settings.small_model_url}): {small['message']}"
             result["message"] = (
                 f"{result['message']}; {problem}" if not result["ok"] else problem
             )
@@ -99,13 +142,13 @@ async def _check_server(
     base_url: str,
     roles: list[tuple[str, str]],
     *,
+    variable: str,
+    key: str,
     from_environment: bool,
     timeout: float,
     transport: httpx.AsyncBaseTransport | None,
 ) -> dict:
     openrouter = is_openrouter_url(base_url)
-    variable = llm_api_key_variable(base_url)
-    key = llm_api_key(base_url)
     result: dict[str, Any] = {
         "ok": False,
         "message": "",
@@ -115,11 +158,15 @@ async def _check_server(
         "reachable": False,
         "key": {"variable": variable, "configured": bool(key), "refused": None},
         "models": [],
+        # Problems that don't stop the server from working.
+        "warnings": [],
     }
     parsed = urlsplit(base_url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         result["message"] = "The model server address must be an http:// or https:// URL"
         return result
+    if warning := _plain_http_warning(base_url, key, variable):
+        result["warnings"].append(warning)
 
     root = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {key}"} if key else {}

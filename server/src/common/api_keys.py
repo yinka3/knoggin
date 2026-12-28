@@ -12,6 +12,8 @@ from common import credential_store
 LLM_API_KEY_ENV = "OPENROUTER_API_KEY"
 # For a model server other than OpenRouter (llm.base_url), if it needs a key.
 MODEL_SERVER_API_KEY_ENV = "LLM_SERVER_API_KEY"
+# For the small model's own server (llm.small_model_url), if it needs one.
+SMALL_MODEL_API_KEY_ENV = "SMALL_MODEL_API_KEY"
 JEV_API_KEY_ENV = "JEV_API_KEY"
 BRAVE_API_KEY_ENV = "BRAVE_API_KEY"
 TAVILY_API_KEY_ENV = "TAVILY_API_KEY"
@@ -42,6 +44,13 @@ def llm_api_key(base_url: str) -> str:
     OpenRouter; any other server gets LLM_SERVER_API_KEY, often unset."""
 
     return _env(llm_api_key_variable(base_url))
+
+
+def small_model_api_key() -> str:
+    """The key for small_model_url's server. Only its own variable: falling
+    back to LLM_SERVER_API_KEY would send base_url's key to another server."""
+
+    return _env(SMALL_MODEL_API_KEY_ENV)
 
 
 def jev_api_key(endpoint: str = "") -> str:

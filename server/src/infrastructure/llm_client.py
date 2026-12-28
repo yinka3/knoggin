@@ -30,7 +30,7 @@ from openai import (
     RateLimitError,
 )
 
-from common.api_keys import is_openrouter_url, llm_api_key
+from common.api_keys import is_openrouter_url, llm_api_key, small_model_api_key
 from common.exceptions import (
     ConfigurationError,
     LLMBudgetExceededError,
@@ -237,7 +237,7 @@ class LLMService:
         extraction_model: str = "anthropic/claude-haiku-5.5",
         merge_model: str = "anthropic/claude-haiku-5.5",
         small_model: str | None = None,
-        local_url: str | None = None,
+        small_model_url: str | None = None,
         spending_budget: LLMSpendingBudgetSettings | None = None,
         postgres_client=None,
         request_timeout_seconds: float = 300.0,
@@ -268,7 +268,7 @@ class LLMService:
             self._openrouter_balance.configure(self._base_url, self._api_key)
         self._client = None
         self._raw_client = None
-        # small_model's own server, when llm.local_url names one.
+        # small_model's own server, when llm.small_model_url names one.
         self._small_url: str | None = None
         self._small_key = ""
         self._small_timeout = request_timeout_seconds
@@ -313,13 +313,13 @@ class LLMService:
             )
         else:
             logger.warning("LLMService initialized without API key")
-        self._connect_small_model(local_url, request_timeout_seconds)
+        self._connect_small_model(small_model_url, request_timeout_seconds)
 
-    def _connect_small_model(self, local_url: str | None, timeout_seconds: float) -> None:
-        """Point small-model calls at local_url's server, or back at base_url."""
+    def _connect_small_model(self, small_model_url: str | None, timeout_seconds: float) -> None:
+        """Point small-model calls at small_model_url's server, or back at base_url."""
 
-        url = local_url or None
-        key = llm_api_key(url) if url else ""
+        url = small_model_url or None
+        key = small_model_api_key() if url else ""
         if (url, key, timeout_seconds) == (self._small_url, self._small_key, self._small_timeout):
             return
         previous = self._small_raw
@@ -403,12 +403,12 @@ class LLMService:
     def is_configured(self) -> bool:
         return bool(not self._closed and self._client and self._raw_client)
 
-    def _get_clients(self, local: bool = False) -> tuple[AsyncOpenAI, AsyncInstructor]:
+    def _get_clients(self, small_server: bool = False) -> tuple[AsyncOpenAI, AsyncInstructor]:
         if self._closed:
             raise ConfigurationError("LLM service has been closed")
-        if local:
+        if small_server:
             if self._small_raw is None or self._small_client is None:
-                raise ConfigurationError("llm.local_url is not set")
+                raise ConfigurationError("llm.small_model_url is not set")
             return self._small_raw, self._small_client
         if not self.is_configured:
             raise ConfigurationError(
@@ -454,8 +454,8 @@ class LLMService:
             self._retired_clients.discard(client)
 
     @asynccontextmanager
-    async def _client_snapshot(self, local: bool = False):
-        raw_client, instructor_client = self._get_clients(local)
+    async def _client_snapshot(self, small_server: bool = False):
+        raw_client, instructor_client = self._get_clients(small_server)
         self._client_usage[raw_client] = self._client_usage.get(raw_client, 0) + 1
         request_task = asyncio.current_task()
         if request_task is not None:
@@ -551,7 +551,7 @@ class LLMService:
                 f"{settings.small_model or settings.extraction_model}"
             )
             self._small_model = settings.small_model
-        self._connect_small_model(settings.local_url, settings.request_timeout_seconds)
+        self._connect_small_model(settings.small_model_url, settings.request_timeout_seconds)
 
         self._schedule_budget_settings_update(settings.spending_budget)
 
@@ -580,7 +580,9 @@ class LLMService:
                 "Could not apply the new LLM spending budget"
             )
 
-    def _system_message(self, system: SystemPrompt, *, local: bool = False) -> Dict[str, Any]:
+    def _system_message(
+        self, system: SystemPrompt, *, small_server: bool = False
+    ) -> Dict[str, Any]:
         """Mark reusable system text for provider prompt caching.
 
         OpenRouter forwards explicit cache markers to providers that need them
@@ -591,7 +593,7 @@ class LLMService:
         """
 
         parts = [system] if isinstance(system, str) else [part for part in system if part]
-        if not self._is_openrouter or local:
+        if not self._is_openrouter or small_server:
             return {"role": "system", "content": "".join(parts)}
         return {
             "role": "system",
@@ -614,17 +616,17 @@ class LLMService:
         temperature: float,
         reasoning: Optional[str],
         max_completion_tokens: int | None = None,
-        local: bool = False,
+        small_server: bool = False,
     ) -> Dict[str, Any]:
         """Sampling and provider fields this model accepts.
 
         OpenRouter is asked to require every sent parameter, so one the model
         rejects (newer Anthropic models take no temperature) leaves no
         provider at all. A model the list does not describe gets them all, as
-        does one on local_url's server, which that list does not cover.
+        does one on small_model_url's server, which that list does not cover.
         """
 
-        supported = None if local else (self._listed_parameters or {}).get(model)
+        supported = None if small_server else (self._listed_parameters or {}).get(model)
         options: Dict[str, Any] = {}
         if supported is None or "temperature" in supported:
             options["temperature"] = temperature
@@ -635,7 +637,7 @@ class LLMService:
             reasoning = None
         if extra_body := self._provider_extra_body(
             reasoning, max_completion_tokens,
-            model=model if takes_reasoning else None, local=local,
+            model=model if takes_reasoning else None, small_server=small_server,
         ):
             options["extra_body"] = extra_body
         return options
@@ -646,11 +648,11 @@ class LLMService:
         max_completion_tokens: int | None = None,
         *,
         model: str | None = None,
-        local: bool = False,
+        small_server: bool = False,
     ) -> Dict[str, Any] | None:
         """Provider-specific request fields, including thinking control."""
 
-        if self._is_openrouter and not local:
+        if self._is_openrouter and not small_server:
             return self._openrouter_extra_body(
                 reasoning, max_completion_tokens, model=model
             )
@@ -793,9 +795,9 @@ class LLMService:
         system: str,
         user: str,
         additional_prompt_tokens: int = 0,
-        local: bool = False,
+        small_server: bool = False,
     ) -> _BudgetReservation:
-        openrouter = self._is_openrouter and not local
+        openrouter = self._is_openrouter and not small_server
         if openrouter:
             await self._load_model_list()
         reservation = await self._spending_ledger.reserve(
@@ -842,14 +844,14 @@ class LLMService:
     }
 
     def _credit_refusal(
-        self, exc: BaseException, *, local: bool = False
+        self, exc: BaseException, *, small_server: bool = False
     ) -> LLMBudgetExceededError | None:
         """OpenRouter answers 402 when credits or a spending limit ran out;
         no retry can succeed, so it ends the call as a spent budget."""
 
         if not (
             self._is_openrouter
-            and not local
+            and not small_server
             and isinstance(exc, APIStatusError)
             and exc.status_code == 402
         ):
@@ -1151,7 +1153,7 @@ class LLMService:
         return await self._structured(
             response_model=response_model, system=system, user=user,
             model=model or self._extraction_model, temperature=temperature,
-            reasoning=reasoning, aac_budget=aac_budget, local=False,
+            reasoning=reasoning, aac_budget=aac_budget, small_server=False,
         )
 
     async def generate_small(
@@ -1164,11 +1166,11 @@ class LLMService:
         aac_budget: Any = None,
     ) -> ResponseT:
         """A structured call to the small model with thinking off, sent to
-        local_url when one is set."""
+        small_model_url when one is set."""
         return await self._structured(
             response_model=response_model, system=system, user=user,
             model=self.small_model, temperature=temperature, reasoning="off",
-            aac_budget=aac_budget, local=self._small_raw is not None,
+            aac_budget=aac_budget, small_server=self._small_raw is not None,
         )
 
     async def _structured(
@@ -1181,12 +1183,12 @@ class LLMService:
         temperature: float,
         reasoning: Optional[str],
         aac_budget: Any,
-        local: bool,
+        small_server: bool,
     ) -> ResponseT:
-        """One structured completion. local sends it to local_url's server."""
-        system_message = self._system_message(system, local=local)
+        """One structured completion. small_server sends it to small_model_url's server."""
+        system_message = self._system_message(system, small_server=small_server)
         system = system_text(system)
-        if self._is_openrouter and not local:
+        if self._is_openrouter and not small_server:
             # The options below depend on what the listing says the model takes.
             await self._load_model_list()
         create_kwargs: Dict[str, Any] = {
@@ -1200,11 +1202,12 @@ class LLMService:
             # receives its own budget reservation and usage record.
             "max_retries": 0,
             **self._request_options(
-                model, temperature=temperature, reasoning=reasoning, local=local
+                model, temperature=temperature, reasoning=reasoning,
+                small_server=small_server,
             ),
         }
 
-        async with self._client_snapshot(local=local) as (_, instructor_client):
+        async with self._client_snapshot(small_server=small_server) as (_, instructor_client):
             response = None
             validation_failures = 0
             transport_failures = 0
@@ -1214,7 +1217,7 @@ class LLMService:
                     model=model,
                     system=system,
                     user=user,
-                    local=local,
+                    small_server=small_server,
                 )
                 recorded = False
                 completion = None
@@ -1265,7 +1268,8 @@ class LLMService:
                         )
                         recorded = True
                     if provider_exc is not None:
-                        if (refusal := self._credit_refusal(provider_exc, local=local)) is not None:
+                        refusal = self._credit_refusal(provider_exc, small_server=small_server)
+                        if refusal is not None:
                             raise refusal from exc
                         if (
                             self._is_transient_provider_error(provider_exc)
@@ -1332,7 +1336,8 @@ class LLMService:
                             aac_budget=aac_budget,
                         )
                         recorded = True
-                    if (refusal := self._credit_refusal(exc, local=local)) is not None:
+                    refusal = self._credit_refusal(exc, small_server=small_server)
+                    if refusal is not None:
                         raise refusal from exc
                     if (
                         self._is_transient_provider_error(exc)

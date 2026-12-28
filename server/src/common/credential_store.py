@@ -32,6 +32,10 @@ SERVICES: dict[str, Service] = {
     for service in (
         Service("openrouter", "OpenRouter", ("OPENROUTER_API_KEY",), sandbox=False),
         Service("model_server", "Model server", ("LLM_SERVER_API_KEY",), sandbox=False),
+        Service(
+            "small_model_server", "Small model server", ("SMALL_MODEL_API_KEY",),
+            sandbox=False,
+        ),
         Service("jev", "JEV", ("JEV_API_KEY",), sandbox=False),
         Service("brave", "Brave Search", ("BRAVE_API_KEY",), sandbox=False),
         Service("tavily", "Tavily", ("TAVILY_API_KEY",), sandbox=False),

@@ -120,18 +120,18 @@ def test_settings_http_round_trip_redacts_secrets_and_reports_restart(
                     "small_model"
                 ] == "gemma4:e4b"
                 local = await client.patch(
-                    "/v1/settings/llm", json={"local_url": "http://localhost:11434/v1"}
+                    "/v1/settings/llm", json={"small_model_url": "http://localhost:11434/v1"}
                 )
                 assert local.status_code == 200
                 assert (await client.get("/v1/settings")).json()["settings"]["llm"][
-                    "local_url"
+                    "small_model_url"
                 ] == "http://localhost:11434/v1"
-                # Without a small model, local_url names no model to run there.
+                # Without a small model, small_model_url names no model to run there.
                 orphaned = await client.patch("/v1/settings/llm", json={"small_model": ""})
                 assert orphaned.status_code == 422
-                await client.patch("/v1/settings/llm", json={"small_model": "", "local_url": ""})
+                await client.patch("/v1/settings/llm", json={"small_model": "", "small_model_url": ""})
                 assert manager.config.llm.small_model is None
-                assert manager.config.llm.local_url is None
+                assert manager.config.llm.small_model_url is None
                 jev = await client.patch(
                     "/v1/settings/jev", json={"shutdown_timeout_seconds": 8}
                 )

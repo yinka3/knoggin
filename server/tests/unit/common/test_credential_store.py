@@ -88,3 +88,8 @@ def test_the_openrouter_key_goes_only_to_openrouter(store, monkeypatch):
     assert api_keys.llm_api_key("http://10.0.0.5:8000/v1") == "vm-key"
     assert api_keys.llm_api_key_variable("http://10.0.0.5:8000/v1") == "LLM_SERVER_API_KEY"
     assert api_keys.llm_api_key("https://openrouter.ai/api/v1") == "sk-openrouter"
+    # The small model's server has its own key and never gets this one.
+    assert api_keys.small_model_api_key() == ""
+    credential_store.save("small_model_server", {"SMALL_MODEL_API_KEY": "small-key"})
+    assert api_keys.small_model_api_key() == "small-key"
+    assert api_keys.llm_api_key("http://10.0.0.5:8000/v1") == "vm-key"

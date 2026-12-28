@@ -14,7 +14,9 @@ MODELS = {"agent_model": "qwen3:14b", "extraction_model": "qwen3:8b", "merge_mod
 
 @pytest.fixture(autouse=True)
 def keys(monkeypatch):
-    for name in ("OPENROUTER_API_KEY", "LLM_SERVER_API_KEY", "KNOGGIN_LLM_BASE_URL"):
+    for name in (
+        "OPENROUTER_API_KEY", "LLM_SERVER_API_KEY", "SMALL_MODEL_API_KEY", "KNOGGIN_LLM_BASE_URL",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("common.credential_store._path", lambda: None)
 
@@ -121,7 +123,7 @@ async def test_a_chosen_small_model_is_checked_and_an_empty_one_is_not():
     assert "Not on this server: gemma4:e4b" in result["message"]
 
 
-async def test_a_small_model_at_local_url_is_checked_on_that_server(monkeypatch):
+async def test_a_small_model_at_small_model_url_is_checked_on_that_server(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter")
     hosted = LLMSettings()
     names = (hosted.agent_model, hosted.extraction_model, hosted.merge_model)
@@ -134,7 +136,7 @@ async def test_a_small_model_at_local_url_is_checked_on_that_server(monkeypatch)
 
     async def check(small_model):
         return await check_model_server(
-            LLMSettings(small_model=small_model, local_url=local),
+            LLMSettings(small_model=small_model, small_model_url=local),
             transport=httpx.MockTransport(either),
         )
 
@@ -143,6 +145,7 @@ async def test_a_small_model_at_local_url_is_checked_on_that_server(monkeypatch)
     assert [m["role"] for m in result["models"]] == ["agent_model", "extraction_model", "merge_model"]
     small = result["small_model_server"]
     assert small["server"] == "ollama" and small["base_url"] == local
+    assert small["key"] == {"variable": "SMALL_MODEL_API_KEY", "configured": False, "refused": None}
     assert small["models"][0]["context_tokens"] == 32_768
 
     missing = await check("qwen4:4b")
@@ -200,3 +203,35 @@ async def test_a_server_without_a_model_list_is_reported():
     assert result["reachable"] is True and result["ok"] is False
     assert "did not return an OpenAI-style model list" in result["message"]
     json.dumps(result)  # the API returns it as JSON
+
+
+async def test_a_key_over_plain_http_outside_the_network_is_warned_about(monkeypatch):
+    async def warnings(base_url, **settings):
+        return (await check_model_server(
+            LLMSettings(base_url=base_url, **MODELS, **settings), transport=server(ollama=False)
+        ))["warnings"]
+
+    # No key, nothing to read on the way.
+    assert await warnings("http://gpu.example.com/v1") == []
+    monkeypatch.setenv("LLM_SERVER_API_KEY", "vm-key")
+    assert await warnings("http://gpu.example.com/v1") == [
+        "LLM_SERVER_API_KEY would be sent unencrypted to gpu.example.com; "
+        "use an https:// address for a server outside your network"
+    ]
+    assert await warnings("https://gpu.example.com/v1") == []
+    for home in (
+        "http://localhost:8000/v1", "http://192.168.1.20:8000/v1", "http://10.0.0.5:8000/v1",
+        "http://100.101.102.103:8000/v1", "http://[fd00::5]:8000/v1", "http://ollama:11434/v1",
+        "http://gpu-box.local:8000/v1", "http://gpu.tail1234.ts.net:8000/v1",
+    ):
+        assert await warnings(home) == [], home
+
+    # The small model's server is warned about with its own key.
+    monkeypatch.setenv("SMALL_MODEL_API_KEY", "small-key")
+    assert await warnings(
+        "http://10.0.0.5:8000/v1", small_model="qwen3:8b",
+        small_model_url="http://34.120.5.9:8000/v1",
+    ) == [
+        "SMALL_MODEL_API_KEY would be sent unencrypted to 34.120.5.9; "
+        "use an https:// address for a server outside your network"
+    ]

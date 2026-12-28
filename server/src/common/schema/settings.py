@@ -247,8 +247,8 @@ class LLMSettings(ConfigModel):
     small_model: Optional[str] = None
     # Where small_model runs when that isn't base_url, such as a local Ollama
     # while the other models stay on OpenRouter. Its key, if it needs one, is
-    # LLM_SERVER_API_KEY. KNOGGIN_LLM_BASE_URL does not change it.
-    local_url: Optional[str] = None
+    # SMALL_MODEL_API_KEY. KNOGGIN_LLM_BASE_URL does not change it.
+    small_model_url: Optional[str] = None
     # Long windows and local models can take minutes for one completion.
     request_timeout_seconds: float = Field(300.0, gt=0, le=3_600, allow_inf_nan=False)
     # Thinking control. With planning_only (fast default), agent steps think:
@@ -271,30 +271,30 @@ class LLMSettings(ConfigModel):
         default_factory=LLMSpendingBudgetSettings
     )
 
-    @field_validator("small_model", "local_url")
+    @field_validator("small_model", "small_model_url")
     @classmethod
     def _blank_is_unset(cls, value: Optional[str]) -> Optional[str]:
-        # "" clears small_model back to the extraction model, and local_url
+        # "" clears small_model back to the extraction model, and small_model_url
         # back to base_url.
         return (value or "").strip() or None
 
-    @field_validator("local_url")
+    @field_validator("small_model_url")
     @classmethod
-    def _local_url_is_another_server(cls, value: Optional[str]) -> Optional[str]:
+    def _small_model_url_is_another_server(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return None
         parsed = urlsplit(value)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError("local_url must be an http:// or https:// URL")
+            raise ValueError("small_model_url must be an http:// or https:// URL")
         if is_openrouter_url(value):
-            raise ValueError("local_url is for a server other than OpenRouter; leave it empty")
+            raise ValueError("small_model_url is for a server other than OpenRouter; leave it empty")
         return value.rstrip("/")
 
     @model_validator(mode="after")
-    def _local_url_names_its_model(self):
+    def _small_model_url_names_its_model(self):
         # The extraction model's name means nothing on another server.
-        if self.local_url and not self.small_model:
-            raise ValueError("local_url needs small_model: the model to use on that server")
+        if self.small_model_url and not self.small_model:
+            raise ValueError("small_model_url needs small_model: the model to use on that server")
         return self
 
 
