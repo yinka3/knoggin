@@ -8,7 +8,7 @@ from starlette.routing import Route
 
 from contracts.context_notes import DiscardLocalEdits, NoteCreate, NoteDelete, NoteReplace
 from core.knowledge.context.models import (
-    ContextProjectionConflictError, ContextRevisionConflictError,
+    ContextProjectionConflictError, ContextRevisionConflictError, ContextWindowActiveError,
 )
 from project_lease import project_runtime
 from routes.project_settings import _error, _json, _project_error
@@ -70,6 +70,10 @@ async def _change(request, *, operation, model):
             )
         except ContextRevisionConflictError:
             return _error("context_conflict", "Context has changed", 409)
+        except ContextWindowActiveError:
+            return _error(
+                "memory_update_running", "Memory is being updated; try again when it finishes", 409
+            )
         except ContextProjectionConflictError:
             return _error("context_projection_conflict", "Context file has unimported changes", 409)
         except FileNotFoundError:

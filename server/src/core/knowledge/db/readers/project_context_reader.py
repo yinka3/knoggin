@@ -16,7 +16,18 @@ from common.schema.context import (
 )
 from common.scoping import require_scope_value
 from core.knowledge.context.models import ContextMaintenanceState
+from core.knowledge.db.context_history_sql import (
+    FORGOTTEN_CONTEXT_BLOCKS_SQL,
+    forgotten_blocks_params,
+)
 from infrastructure.postgres_client import PostgresClient
+
+_REVISION_CHANGES = {
+    "context_user_note": "user_note",
+    "context_forget": "forget",
+    "context_file_import": "file_edit",
+    "context_restore": "restore",
+}
 
 
 class ProjectContextReader:
@@ -86,6 +97,95 @@ class ProjectContextReader:
             (user_name, project_id),
         )
         return None if row is None else ContextRevisionRecord.model_validate(row)
+
+    async def list_revisions(
+        self,
+        *,
+        user_name: str,
+        project_id: str,
+        limit: int = 50,
+        before_number: int | None = None,
+    ) -> list[dict]:
+        """Context's revisions, newest first, each with its block count.
+
+        ``change`` names what made the revision: a conversation, a user note,
+        a forget, an edit of CONTEXT.md or a restore.
+        """
+
+        user_name, project_id = self._scope(user_name, project_id, "list_revisions")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500:
+            raise ValueError("limit must be an integer from 1 to 500")
+        if before_number is not None and (
+            not isinstance(before_number, int) or isinstance(before_number, bool)
+        ):
+            raise ValueError("before_number must be an integer")
+        rows = await self._fetch_all(
+            "list_revisions",
+            """
+            SELECT
+                revision.revision_id,
+                revision.revision_number,
+                revision.parent_revision_id,
+                revision.origin,
+                revision.domain_version,
+                revision.edit_summary,
+                revision.maintained,
+                revision.created_at,
+                semantic_window.policy_snapshot ->> 'kind' AS window_kind,
+                (SELECT count(*) FROM public.project_context_revision_blocks AS membership
+                 WHERE membership.revision_id = revision.revision_id
+                   AND membership.project_id = revision.project_id) AS block_count,
+                revision.revision_id = context.current_revision_id AS is_current
+            FROM public.project_context_revisions AS revision
+            JOIN public.project_contexts AS context
+              ON context.project_id = revision.project_id
+            LEFT JOIN public.project_semantic_windows AS semantic_window
+              ON semantic_window.window_id = revision.window_id
+             AND semantic_window.project_id = revision.project_id
+            WHERE revision.project_id = %s
+              AND context.user_name = %s
+              AND (%s::integer IS NULL OR revision.revision_number < %s::integer)
+            ORDER BY revision.revision_number DESC
+            LIMIT %s
+            """,
+            (project_id, user_name, before_number, before_number, limit),
+        )
+        return [
+            {
+                **{key: value for key, value in row.items() if key != "window_kind"},
+                "change": _REVISION_CHANGES.get(row["window_kind"], row["origin"]),
+            }
+            for row in rows
+        ]
+
+    async def get_forgotten_block_reasons(
+        self,
+        block_ids,
+        *,
+        user_name: str,
+        project_id: str,
+    ) -> dict[UUID, str]:
+        """For each given block a forget covers, ``erased`` or ``forgotten``."""
+
+        user_name, project_id = self._scope(
+            user_name, project_id, "get_forgotten_block_reasons"
+        )
+        block_ids = [self._uuid(block_id, "block_id") for block_id in block_ids]
+        if not block_ids:
+            return {}
+        owned = await self._fetch_one(
+            "get_forgotten_block_reasons",
+            "SELECT 1 FROM public.projects WHERE project_id = %s AND user_name = %s",
+            (project_id, user_name),
+        )
+        if owned is None:
+            return {}
+        rows = await self._fetch_all(
+            "get_forgotten_block_reasons",
+            FORGOTTEN_CONTEXT_BLOCKS_SQL,
+            forgotten_blocks_params(project_id, block_ids),
+        )
+        return {UUID(str(row["block_id"])): str(row["reason"]) for row in rows}
 
     async def get_projection_state(
         self,

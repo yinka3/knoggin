@@ -191,6 +191,24 @@ asked for it (shown in `/follow-ups`):
   `domain_version_conflict`; entities are shared, so a chat open in any
   project returns `projects_busy` with `active_project_ids`. Archived
   projects can preview but not apply.
+- **Context history:** `GET /v1/projects/{id}/context/revisions` lists
+  Context's revisions, newest first (`limit` up to 200; pass `next_before` as
+  `before` for the next page). Each says what made it in `change`:
+  `conversation`, `user_note`, `forget`, `file_edit` or `restore`.
+  `GET .../context/revisions/{revision_id}` shows one revision's blocks. A
+  block a forget covers has `markdown` null and `hidden` set to `forgotten`
+  or `erased`, also before erasure replaces its words.
+- **Restoring Context:** `GET .../context/revisions/{revision_id}/restore`
+  previews going back to that revision: the blocks that come back
+  (`restored`), the current ones that go (`removed`), how many stay (`kept`),
+  and the ones left out with a `reason`: `forgotten` or `erased`, or
+  `section_removed` when the active domain dropped its section. `POST` the
+  same path with the preview's `current_revision_id` as
+  `expected_revision_id` to apply it. The restore is a new revision, so
+  history stays and the next memory update builds on it. Blocks come back
+  unchanged, with their sources. Context changed since the preview returns
+  `context_conflict`, and a memory update in progress `memory_update_running`
+  (409). Archived projects can read history but not restore.
 
 ## Database upgrades
 

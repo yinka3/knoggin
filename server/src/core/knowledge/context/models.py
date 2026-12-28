@@ -22,6 +22,10 @@ class ContextProjectionConflictError(RuntimeError):
     """Raised when a local Context file cannot safely be imported or replaced."""
 
 
+class ContextWindowActiveError(ContextProjectionConflictError):
+    """A memory update is in progress, so a human edit has to wait for it."""
+
+
 class ContextUserEditSynchronizationError(RuntimeError):
     """Raised when detected human Context steering cannot be safely imported."""
 
@@ -60,6 +64,9 @@ class ContextMaterialization:
     # Request-local metadata only: it lets the updater attach validated support
     # to the exact new block created by each ADD or REPLACE.
     operation_new_block_ids: tuple[UUID | None, ...] = ()
+    # Stored blocks from an earlier revision that a restore brings back as
+    # they are, with their sources. They are not current and are not new.
+    reinstated_block_ids: frozenset[UUID] = frozenset()
 
     def __post_init__(self) -> None:
         block_ids = [block.block_id for block in self.blocks]
@@ -67,6 +74,10 @@ class ContextMaterialization:
             raise ValueError("Context materialization cannot repeat a block")
         if not self.new_block_ids.issubset(set(block_ids)):
             raise ValueError("new Context blocks must appear in the materialized snapshot")
+        if not self.reinstated_block_ids.issubset(set(block_ids)):
+            raise ValueError("reinstated Context blocks must appear in the materialized snapshot")
+        if self.reinstated_block_ids & self.new_block_ids:
+            raise ValueError("a Context block cannot be both new and reinstated")
         if len(self.content_hash) != 64 or any(char not in "0123456789abcdef" for char in self.content_hash):
             raise ValueError("Context materialization content_hash must be a SHA-256 hex digest")
         for support in self.supports:

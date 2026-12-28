@@ -26,6 +26,11 @@ from core.knowledge.context.models import (
     ContextMaterialization,
     ContextProjectionConflictError,
     ContextRevisionConflictError,
+    ContextWindowActiveError,
+)
+from core.knowledge.db.context_history_sql import (
+    FORGOTTEN_CONTEXT_BLOCKS_SQL,
+    forgotten_blocks_params,
 )
 from infrastructure.postgres_client import PostgresClient
 
@@ -190,7 +195,10 @@ class ProjectContextWriter:
                 )
                 current_ids = set(prior_blocks)
                 desired_ids = {block.block_id for block in materialization.blocks}
-                new_ids = desired_ids - current_ids
+                reinstated_ids = set(materialization.reinstated_block_ids)
+                if reinstated_ids & current_ids:
+                    raise ValueError("a reinstated Context block is already current")
+                new_ids = desired_ids - current_ids - reinstated_ids
                 if not materialization.impacted_block_ids.issubset(
                     current_ids | desired_ids
                 ):
@@ -233,6 +241,15 @@ class ProjectContextWriter:
                         project_id=project_id,
                     )
 
+                if reinstated_ids:
+                    await self._require_reinstatable(
+                        cur,
+                        blocks=[
+                            block for block in materialization.blocks
+                            if block.block_id in reinstated_ids
+                        ],
+                        project_id=project_id,
+                    )
                 await self._validate_supports(
                     cur,
                     supports=materialization.supports,
@@ -672,6 +689,43 @@ class ProjectContextWriter:
             for block in (ContextBlockRecord.model_validate(row) for row in await cur.fetchall())
         }
 
+    async def _require_reinstatable(
+        self, cur, *, blocks: list, project_id: str
+    ) -> None:
+        """Each block is stored unchanged in this project and no forget covers it.
+
+        This runs under the project lock that erasure also takes, so a restore
+        planned before a forget or an erasure cannot bring the words back.
+        """
+
+        block_ids = [block.block_id for block in blocks]
+        await cur.execute(
+            """
+            SELECT block_id, project_id, section_key, markdown, content_hash,
+                   assertion_kind, supersedes_block_id, source_time_ms
+            FROM public.project_context_blocks
+            WHERE project_id = %s AND block_id = ANY(%s::uuid[])
+            """,
+            (project_id, [str(block_id) for block_id in block_ids]),
+        )
+        from common.schema.context import ContextBlockRecord
+
+        stored = {
+            block.block_id: block
+            for block in (ContextBlockRecord.model_validate(row) for row in await cur.fetchall())
+        }
+        if any(stored.get(block.block_id) != block for block in blocks):
+            raise ContextRevisionConflictError(
+                "Context history changed before the restore could be committed"
+            )
+        await cur.execute(
+            FORGOTTEN_CONTEXT_BLOCKS_SQL, forgotten_blocks_params(project_id, block_ids)
+        )
+        if await cur.fetchone() is not None:
+            raise ContextRevisionConflictError(
+                "A forget now covers part of the revision being restored"
+            )
+
     async def _current_content_hash(self, cur, revision_id: UUID | None, project_id: str) -> str | None:
         if revision_id is None:
             return None
@@ -743,7 +797,7 @@ class ProjectContextWriter:
         active_window = await cur.fetchone()
         if active_window is not None:
             if UUID(str(active_window["window_id"])) != window.window_id:
-                raise ContextProjectionConflictError(
+                raise ContextWindowActiveError(
                     "Context reconciliation is already active for this project"
                 )
             return

@@ -497,6 +497,34 @@ class KnowledgeStore:
             project_id=project_id,
         )
 
+    async def list_project_context_revisions(
+        self,
+        *,
+        user_name: str,
+        project_id: str,
+        limit: int = 50,
+        before_number: int | None = None,
+    ) -> list[dict]:
+        return await self._project_context_reader.list_revisions(
+            user_name=user_name,
+            project_id=project_id,
+            limit=limit,
+            before_number=before_number,
+        )
+
+    async def get_project_context_forgotten_block_reasons(
+        self,
+        block_ids,
+        *,
+        user_name: str,
+        project_id: str,
+    ) -> dict:
+        return await self._project_context_reader.get_forgotten_block_reasons(
+            block_ids,
+            user_name=user_name,
+            project_id=project_id,
+        )
+
     async def get_project_context_revision_impact_block_ids(
         self,
         revision_id: str,

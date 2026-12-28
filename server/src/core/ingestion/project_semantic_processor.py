@@ -596,6 +596,20 @@ class ProjectSemanticProcessor(BaseJob):
             ingestion_policy=policy, **change,
         )
 
+    async def preview_context_restore(self, *, user_name: str, project_id: str, revision_id):
+        policy = await self._capture_semantic_policy()
+        return await self._context_projection.plan_restore(
+            user_name=user_name, project_id=project_id,
+            domain=policy.domain, revision_id=revision_id,
+        )
+
+    async def restore_context_revision(self, *, user_name: str, project_id: str, **restore):
+        policy = await self._capture_semantic_policy()
+        return await self._context_projection.restore_revision(
+            user_name=user_name, project_id=project_id,
+            ingestion_policy=policy, **restore,
+        )
+
     async def _execute_episode_stage(
         self, window: SemanticWindowRecord, ctx: JobContext
     ) -> JobResult:

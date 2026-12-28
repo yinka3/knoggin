@@ -16,6 +16,7 @@ from common.schema.context import (
     AssertionKind,
     ContextBlockRecord,
     ContextRevisionOrigin,
+    ContextRevisionRecord,
     ContextSnapshot,
 )
 from common.schema.semantic_window import (
@@ -88,6 +89,30 @@ class _ParsedBlock:
     section_key: str
     markdown: str
     marker_block_id: UUID | None
+
+
+@dataclass(frozen=True, slots=True)
+class ContextRestorePlan:
+    """What restoring an earlier Context revision would change.
+
+    ``restored`` are the target's blocks that come back, ``removed`` the
+    current blocks the target lacks, and ``kept`` how many target blocks are
+    current already. ``left_out`` are target blocks that stay out, each with
+    why: ``forgotten`` or ``erased`` (a forget covers it) or
+    ``section_removed`` (the active domain no longer has its section).
+    """
+
+    current_revision_id: UUID | None
+    target: ContextRevisionRecord
+    blocks: tuple[ContextBlockRecord, ...]
+    restored: tuple[ContextBlockRecord, ...]
+    removed: tuple[ContextBlockRecord, ...]
+    kept: int
+    left_out: tuple[tuple[ContextBlockRecord, str], ...]
+
+    @property
+    def changes(self) -> bool:
+        return bool(self.restored or self.removed)
 
 
 class ContextProjection:
@@ -205,6 +230,140 @@ class ContextProjection:
             user_name=user_name, project_id=project_id, domain=domain
         )
         return committed
+
+    async def plan_restore(
+        self,
+        *,
+        user_name: str,
+        project_id: str,
+        domain: CompiledDomain,
+        revision_id: UUID,
+    ) -> ContextRestorePlan:
+        """How current Context would change if it went back to one revision.
+
+        Raises FileNotFoundError when the project has no such revision.
+        """
+
+        target = await self._reader.get_snapshot(
+            revision_id, user_name=user_name, project_id=project_id
+        )
+        if target is None:
+            raise FileNotFoundError("Context revision not found")
+        current_revision = await self._reader.get_current_revision(
+            user_name=user_name, project_id=project_id
+        )
+        current = (
+            await self._reader.get_snapshot(
+                current_revision.revision_id, user_name=user_name, project_id=project_id
+            ) if current_revision else None
+        )
+        current_ids = {block.block_id for block in current.blocks} if current else set()
+        candidates = [block for block in target.blocks if block.block_id not in current_ids]
+        reasons = await self._reader.get_forgotten_block_reasons(
+            [block.block_id for block in candidates],
+            user_name=user_name, project_id=project_id,
+        )
+        for block in candidates:
+            if block.block_id not in reasons and (
+                block.section_key not in domain.context_section_by_key
+            ):
+                reasons[block.block_id] = "section_removed"
+        blocks = tuple(block for block in target.blocks if block.block_id not in reasons)
+        target_ids = {block.block_id for block in blocks}
+        return ContextRestorePlan(
+            current_revision_id=current_revision.revision_id if current_revision else None,
+            target=ContextRevisionRecord.model_validate(
+                target.model_dump(exclude={"blocks"})
+            ),
+            blocks=blocks,
+            restored=tuple(block for block in blocks if block.block_id not in current_ids),
+            removed=tuple(
+                block for block in (current.blocks if current else ())
+                if block.block_id not in target_ids
+            ),
+            kept=sum(1 for block in blocks if block.block_id in current_ids),
+            left_out=tuple(
+                (block, reasons[block.block_id])
+                for block in target.blocks if block.block_id in reasons
+            ),
+        )
+
+    async def restore_revision(
+        self,
+        *,
+        user_name: str,
+        project_id: str,
+        ingestion_policy: IngestionPolicy,
+        revision_id: UUID,
+        expected_revision_id: UUID | None,
+    ) -> tuple[ContextSnapshot | None, ContextRestorePlan]:
+        """Make an earlier revision's blocks current again, as a new revision.
+
+        History is not rewritten: the restore is one more human edit, so the
+        next memory update builds on it and it can itself be restored away.
+        Blocks come back unchanged, with their sources. Forgotten blocks and
+        blocks of a section the domain dropped stay out. Returns no snapshot
+        when Context already matches.
+        """
+
+        domain = ingestion_policy.domain
+        await self._writer.ensure_context(user_name=user_name, project_id=project_id)
+        plan = await self.plan_restore(
+            user_name=user_name, project_id=project_id, domain=domain,
+            revision_id=revision_id,
+        )
+        if plan.current_revision_id != expected_revision_id:
+            raise ContextRevisionConflictError("Context changed before the restore")
+        # Resolve a known stale projection and reject unimported CONTEXT.md
+        # edits before committing another authoritative revision.
+        await self.reconcile(user_name=user_name, project_id=project_id, domain=domain)
+        if not plan.changes:
+            return None, plan
+        current = await self._reader.get_snapshot(
+            plan.current_revision_id, user_name=user_name, project_id=project_id
+        ) if plan.current_revision_id else None
+        previous = tuple(current.blocks) if current else ()
+        removed_ids = {block.block_id for block in plan.removed}
+        restored_ids = {block.block_id for block in plan.restored}
+        materialization = ContextMaterialization(
+            blocks=plan.blocks,
+            content_hash=context_document_hash(plan.blocks, domain),
+            new_block_ids=frozenset(),
+            reinstated_block_ids=frozenset(restored_ids),
+            impacted_block_ids=_impact_with_current_neighbors(
+                plan.blocks,
+                removed_ids | restored_ids,
+                domain,
+                absent_neighbors=_deleted_neighbors(previous, removed_ids, domain),
+            ),
+        )
+        window = SemanticWindowRecord(
+            window_id=uuid4(), user_name=user_name, project_id=project_id,
+            origin=SemanticWindowOrigin.HUMAN_EDIT,
+            stage=SemanticWindowStage.CONTEXT_COMMITTED,
+            domain_version=domain.version,
+            policy_snapshot={
+                "kind": "context_restore",
+                "restored_revision_id": str(plan.target.revision_id),
+                "compiled_domain": domain.to_dict(),
+                "ingestion_policy": ingestion_policy.semantic_window_snapshot(),
+            },
+            source_token_count=0,
+            token_estimator="context-restore",
+            token_estimator_version="1",
+        )
+        committed = await self._writer.commit_revision(
+            user_name=user_name, project_id=project_id,
+            expected_parent_revision_id=plan.current_revision_id,
+            window_id=window.window_id,
+            origin=ContextRevisionOrigin.HUMAN_EDIT,
+            domain_version=domain.version,
+            edit_summary=f"Restored revision {plan.target.revision_number}",
+            materialization=materialization,
+            new_human_edit_window=window,
+        )
+        await self.reconcile(user_name=user_name, project_id=project_id, domain=domain)
+        return committed, plan
 
     async def remove_forgotten_blocks(
         self,
@@ -843,14 +1002,35 @@ def _materialize_human_edit(
         and not new_ids
     ):
         return None
+    deleted_neighbors = _deleted_neighbors(previous, deleted_ids, domain)
+    return ContextMaterialization(
+        blocks=tuple(blocks),
+        content_hash=context_document_hash(blocks, domain),
+        new_block_ids=frozenset(new_ids),
+        impacted_block_ids=_impact_with_current_neighbors(
+            blocks,
+            impact,
+            domain,
+            absent_neighbors=deleted_neighbors,
+        ),
+    )
+
+
+def _deleted_neighbors(
+    previous: tuple[ContextBlockRecord, ...],
+    deleted_ids: set[UUID],
+    domain: CompiledDomain,
+) -> list[tuple[UUID | None, UUID | None]]:
+    """For each deleted block, its same-section neighbors before deletion."""
+
     ordered_previous = _ordered_blocks(previous, domain)
     prior_positions = {
         block.block_id: index for index, block in enumerate(ordered_previous)
     }
     deleted_neighbors: list[tuple[UUID | None, UUID | None]] = []
     for deleted_id in deleted_ids:
-        original = prior[deleted_id]
         index = prior_positions[deleted_id]
+        original = ordered_previous[index]
         before_id = (
             ordered_previous[index - 1].block_id
             if index > 0
@@ -864,17 +1044,7 @@ def _materialize_human_edit(
             else None
         )
         deleted_neighbors.append((before_id, after_id))
-    return ContextMaterialization(
-        blocks=tuple(blocks),
-        content_hash=context_document_hash(blocks, domain),
-        new_block_ids=frozenset(new_ids),
-        impacted_block_ids=_impact_with_current_neighbors(
-            blocks,
-            impact,
-            domain,
-            absent_neighbors=deleted_neighbors,
-        ),
-    )
+    return deleted_neighbors
 
 
 def _hash(content: bytes) -> str:
