@@ -36,7 +36,7 @@ from common.schema.source.references import SourceReferenceCandidate
 from common.utils.diagnostic_context import diagnostic_scope
 from common.utils.events import emit
 from common.utils.json_utils import safe_json_loads
-from common.utils.time_utils import get_now
+from common.utils.time_utils import get_now, user_zone, zone_name
 from core.agent.answer_citations import recover_citations
 from core.agent.brain_outcomes import derive_outcome
 from core.agent.brain_store import BrainStore
@@ -355,7 +355,8 @@ class AgentExecutor:
         """Runs the reasoning loop and yields events."""
 
         # Prepare environment
-        tz = ZoneInfo(user_timezone) if user_timezone else ZoneInfo("UTC")
+        tz = ZoneInfo(user_timezone) if user_timezone else user_zone()
+        self.ctx.time_zone = tz
         current_time = get_now().astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
 
         document_focus_context = format_document_focus_context(
@@ -368,7 +369,7 @@ class AgentExecutor:
         await self._load_open_loops()
         await self._load_project_focus()
         await self._load_working_memory()
-        await self._start_capture(current_time, user_timezone, document_focus_context)
+        await self._start_capture(current_time, zone_name(tz), document_focus_context)
 
         last_result = None
 

@@ -344,3 +344,23 @@ def test_malformed_event_is_dropped_without_losing_the_episode():
     episodes = build.create_episodes()
 
     assert len(episodes) == 1 and episodes[0].events == []
+
+
+def test_evidence_brief_shows_sent_times_on_the_users_clock():
+    from zoneinfo import ZoneInfo
+
+    # 02:30 UTC on May 23 is 22:30 on May 22 in New York: "today" is the 22nd.
+    build = ProjectEpisodeBuild(
+        project_id="project-1",
+        policy=EpisodeGenerationPolicy.capture(settings=EpisodeSettings()),
+        messages=[
+            {"message_id": 1, "session_id": "s", "role": "user",
+             "content": "I went today", "timestamp_ms": 1684809000000},
+        ],
+        zone=ZoneInfo("America/New_York"),
+    )
+    build.prepare_local_references()
+    brief = build.evidence_brief()
+
+    assert "sent=2023-05-22 22:30:00 USER: I went today" in brief
+    assert "Sent times are the user's local time (America/New_York)." in brief

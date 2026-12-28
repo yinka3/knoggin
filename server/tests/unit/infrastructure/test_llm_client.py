@@ -949,6 +949,121 @@ def test_request_omits_parameters_the_listed_model_does_not_take():
     assert unknown["temperature"] == 0.2
 
 
+def _listed_row(model_id: str, reasoning: dict | None) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=model_id, context_length=1_000_000,
+        supported_parameters=["tools", "reasoning", "max_tokens"],
+        reasoning=reasoning, pricing={"prompt": "0.0000001", "completion": "0.0000005"},
+    )
+
+
+def _hosted_service(thinking: str = "planning_only") -> LLMService:
+    with (
+        patch("infrastructure.llm_client.instructor.from_openai"),
+        patch("infrastructure.llm_client.AsyncOpenAI"),
+    ):
+        service = LLMService(api_key="key", thinking=thinking)
+    service._store_model_list(SimpleNamespace(data=[
+        _listed_row("anthropic/claude-haiku-5.5", {
+            "mandatory": False, "default_effort": "medium",
+            "supported_efforts": ["max", "xhigh", "high", "medium", "low", "none"],
+        }),
+        _listed_row("google/gemini-3.1-pro-preview", {
+            "mandatory": True, "default_effort": "medium",
+            "supported_efforts": ["high", "medium", "low"],
+        }),
+        _listed_row("any/effort", {"mandatory": False, "supported_efforts": None}),
+        _listed_row("google/gemma-4-26b-a4b-it", {"mandatory": False, "default_enabled": False}),
+        _listed_row("off/by-default", {
+            "mandatory": False, "default_enabled": False, "supported_efforts": ["high", "low"],
+        }),
+        _listed_row("plain/model", None),
+    ]))
+    return service
+
+
+def _sent_reasoning(service: LLMService, model: str, reasoning: str | None, **kwargs):
+    options = service._request_options(model, temperature=0.2, reasoning=reasoning, **kwargs)
+    return options["extra_body"].get("reasoning")
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_openrouter_asks_a_listed_reasoning_model_not_to_think():
+    service = _hosted_service()
+
+    # Memory building and other small calls send no level; without an effort
+    # most reasoning models think at their default.
+    assert _sent_reasoning(service, "anthropic/claude-haiku-5.5", None) == {"effort": "none"}
+    assert _sent_reasoning(service, "anthropic/claude-haiku-5.5", "low") == {"effort": "none"}
+    assert _sent_reasoning(service, "any/effort", None) == {"effort": "none"}
+    # Mandatory thinking rejects "none", so the lowest listed effort is sent.
+    assert _sent_reasoning(service, "google/gemini-3.1-pro-preview", None) == {"effort": "low"}
+    # A model with no effort choice, or that does not think by default, is left alone.
+    assert _sent_reasoning(service, "google/gemma-4-26b-a4b-it", None) is None
+    assert _sent_reasoning(service, "off/by-default", None) is None
+    assert _sent_reasoning(service, "plain/model", None) is None
+    assert _sent_reasoning(service, "unlisted/model", None) is None
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_openrouter_agent_steps_keep_their_budgets_and_off_means_off():
+    service = _hosted_service()
+    assert _sent_reasoning(
+        service, "anthropic/claude-haiku-5.5", "high", max_completion_tokens=8_000
+    ) == {"max_tokens": 4_096}
+    # A step budget too small to think turns thinking off instead of leaving
+    # the model at its default.
+    assert _sent_reasoning(
+        service, "anthropic/claude-haiku-5.5", "medium", max_completion_tokens=1_200
+    ) == {"effort": "none"}
+
+    off = _hosted_service("off")
+    assert _sent_reasoning(
+        off, "anthropic/claude-haiku-5.5", "high", max_completion_tokens=8_000
+    ) == {"effort": "none"}
+
+    full = _hosted_service("provider_default")
+    assert _sent_reasoning(full, "anthropic/claude-haiku-5.5", None) is None
+    assert _sent_reasoning(
+        full, "anthropic/claude-haiku-5.5", "high", max_completion_tokens=8_000
+    ) == {"max_tokens": 4_096}
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+async def test_openrouter_request_carries_the_no_thinking_effort(monkeypatch):
+    import json as jsonlib
+
+    bodies = []
+
+    def respond(request):
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(200, json={"object": "list", "data": [
+                {"id": "anthropic/claude-haiku-5.5", "object": "model", "created": 0,
+                 "owned_by": "anthropic", "context_length": 1_000_000,
+                 "supported_parameters": ["reasoning", "max_tokens"],
+                 "reasoning": {"mandatory": False,
+                               "supported_efforts": ["high", "medium", "low", "none"]},
+                 "pricing": {"prompt": "0.0000001", "completion": "0.0000005"}},
+            ]})
+        bodies.append(jsonlib.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "c", "object": "chat.completion", "created": 0, "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        })
+
+    service = _service_over(monkeypatch, "https://openrouter.ai/api/v1", respond)
+    assert await service.generate_text(
+        system="s", user="u", model="anthropic/claude-haiku-5.5"
+    ) == "ok"
+    assert bodies[-1]["reasoning"] == {"effort": "none"}
+    assert "temperature" not in bodies[-1]
+
+
 @pytest.mark.unit
 @pytest.mark.no_network
 def test_local_models_are_fast_by_default_and_full_thinking_is_warned():

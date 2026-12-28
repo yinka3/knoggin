@@ -57,6 +57,10 @@ This README covers the rules the route list cannot show.
 - **Settings** are edited with `PATCH /v1/settings/{section}`. Check
   `fully_applied` and `restart_required_fields` in the response. Every limit
   mentioned below lives under `developer_settings`.
+- **Timezone**: `PATCH /v1/settings/timezone` takes a JSON string, an IANA
+  name such as `"America/New_York"`, or `""` to clear it. `GET /v1/settings`
+  returns the saved `timezone` and the `effective_timezone` in use, which is
+  the machine's zone when none is saved.
 - **Model server check**: `POST /v1/settings/llm/check` tests the saved `llm`
   settings, or unsaved `base_url` and model names given in the body, without
   generating text. It reports `reachable`, whether the server refused the key

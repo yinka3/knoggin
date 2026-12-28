@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import tzinfo
 from typing import Any
 
 from common.schema.episode.generation import (
@@ -22,6 +22,7 @@ from common.schema.episode.models import (
     MessageEpisode,
 )
 from common.utils.local_references import resolve_local_id
+from common.utils.time_utils import local_time, user_zone, zone_name
 from core.knowledge.episodes.policy import (
     EpisodeGenerationPolicy,
     estimate_source_tokens,
@@ -42,6 +43,8 @@ class ProjectEpisodeBuild:
     final_episodes: list[Episode] = field(default_factory=list)
     # Reasons for model proposals that failed validation and were dropped.
     rejected_proposals: list[str] = field(default_factory=list)
+    # The user's clock: sent times are shown on it, so "today" is their day.
+    zone: tzinfo = field(default_factory=user_zone)
 
     @property
     def message_ids(self) -> list[int]:
@@ -71,6 +74,7 @@ class ProjectEpisodeBuild:
             "PROJECT EPISODE EVIDENCE CATALOG",
             "Use only catalog handles that appear below. Group only genuinely coherent material.",
             "A paired user/assistant turn is one conversational unit.",
+            f"Sent times are the user's local time ({zone_name(self.zone)}).",
             "",
             "SOURCE MESSAGES:",
         ]
@@ -190,12 +194,11 @@ class ProjectEpisodeBuild:
                 "episode proposal exceeds the configured source token limit"
             )
 
-    @staticmethod
-    def _sent_at(message: dict[str, Any]) -> str:
+    def _sent_at(self, message: dict[str, Any]) -> str:
         timestamp_ms = message.get("timestamp_ms")
         if timestamp_ms is None:
             return ""
-        sent = datetime.fromtimestamp(int(timestamp_ms) / 1000, tz=timezone.utc)
+        sent = local_time(int(timestamp_ms), self.zone)
         return f" sent={sent:%Y-%m-%d %H:%M:%S}"
 
     @staticmethod

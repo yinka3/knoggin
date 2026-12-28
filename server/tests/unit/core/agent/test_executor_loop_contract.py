@@ -2925,3 +2925,27 @@ async def test_a_community_run_is_not_captured():
     )
 
     assert executor._capture is None
+
+
+@pytest.mark.no_network
+async def test_a_run_without_a_timezone_tells_time_on_the_users_clock(monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    llm = ScriptedLLM(
+        [[tool_call_event("submit_answer", '{"content": "Hi."}', "submit-1"), completed_event()]]
+    )
+    run = make_run(user_query="Hey")
+    executor = AgentExecutor(run, llm, SimpleNamespace(document_service=None))
+    install_counted_project_briefing(monkeypatch, executor)
+    monkeypatch.setattr(
+        "core.agent.executor.user_zone", lambda: ZoneInfo("America/New_York")
+    )
+
+    events = [event async for event in executor._execute_run()]
+
+    assert events[-1]["event"] == "response"
+    assert run.time_zone == ZoneInfo("America/New_York")
+    assert any(
+        marker in llm.calls[0]["user"] + system_text(llm.calls[0]["system"])
+        for marker in (" EST", " EDT")
+    )

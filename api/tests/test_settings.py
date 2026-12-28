@@ -235,3 +235,40 @@ def test_model_server_check_tests_saved_or_unsaved_settings(settings_app, monkey
                     assert rejected.status_code == 422
 
     asyncio.run(exercise())
+
+
+def test_timezone_is_editable_and_reports_the_zone_in_use(settings_app, monkeypatch):
+    from common.utils.time_utils import machine_zone
+
+    app, manager = settings_app
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    machine_zone.cache_clear()
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                initial = (await client.get("/v1/settings")).json()["settings"]
+                assert initial["timezone"] is None
+                assert initial["effective_timezone"] == "Asia/Tokyo"
+
+                saved = await client.patch("/v1/settings/timezone", json="America/New_York")
+                assert saved.status_code == 200
+                settings = (await client.get("/v1/settings")).json()["settings"]
+                assert settings["timezone"] == settings["effective_timezone"] == "America/New_York"
+                assert yaml.safe_load(manager.config_file.read_text())["timezone"] == "America/New_York"
+
+                unknown = await client.patch("/v1/settings/timezone", json="Mars/Olympus_Mons")
+                assert unknown.status_code == 422
+                not_a_name = await client.patch("/v1/settings/timezone", json={"zone": "UTC"})
+                assert not_a_name.status_code == 422
+
+                cleared = await client.patch("/v1/settings/timezone", json="")
+                assert cleared.status_code == 200
+                assert (await client.get("/v1/settings")).json()["settings"]["timezone"] is None
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        machine_zone.cache_clear()

@@ -15,6 +15,7 @@ from common.schema.settings import (
     LLMSpendingBudgetSettings,
     RootConfig,
 )
+from common.utils.time_utils import machine_zone, zone_name
 from infrastructure.llm_client import (
     base_url_override,
     effective_base_url,
@@ -58,6 +59,9 @@ class JevSettingsView(JevPolicy):
 
 class SettingsView(APIModel):
     user_aliases: list[str]
+    # The saved IANA zone, and the zone in use: unset falls back to the machine's.
+    timezone: str | None
+    effective_timezone: str
     llm: LLMSettingsView
     search: SearchSettingsView
     jev: JevSettingsView
@@ -67,6 +71,8 @@ class SettingsView(APIModel):
     def from_config(cls, config: RootConfig) -> "SettingsView":
         return cls(
             user_aliases=config.user_aliases,
+            timezone=config.timezone,
+            effective_timezone=config.timezone or zone_name(machine_zone()),
             llm=LLMSettingsView(
                 agent_model=config.llm.agent_model,
                 extraction_model=config.llm.extraction_model,

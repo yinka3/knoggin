@@ -636,3 +636,33 @@ def test_separate_forget_requests_keep_their_own_values_and_evidence():
     assert [(r.values, r.message_ids) for r in result.forget_requests] == [
         (('local-only',), (11,)), (('pottery',), (12,)),
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_sent_times_and_episode_dates_are_on_the_users_clock():
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    messages = _messages()
+    # 02:30 UTC on May 23 is 22:30 on May 22 in New York.
+    messages[0]["timestamp_ms"] = 1684809000000
+    source_id = uuid4()
+    episode = _earlier_episode().model_copy(update={
+        "last_message_at": datetime(2023, 5, 20, 3, 0, tzinfo=timezone.utc),
+    })
+    build = ContextUpdateBuild(
+        project_id="project-1",
+        domain=_domain(),
+        snapshot=_snapshot(),
+        messages=messages,
+        assistant_source_refs=_source_refs(source_id),
+        earlier_episodes=[episode],
+        budget_tokens=40_000,
+        zone=ZoneInfo("America/New_York"),
+    )
+    brief = build.evidence_brief()
+
+    assert "TIMEZONE: sent times and dates are the user's local time (America/New_York)" in brief
+    assert "role=user kind=message session=session-1 sent=2023-05-22 22:30:00" in brief
+    assert "- 2023-05-19: Ada chose Postgres" in brief

@@ -1,6 +1,9 @@
+import os
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
+from functools import lru_cache
 from typing import Generator, Optional, Protocol, Union
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 class Clock(Protocol):
@@ -123,3 +126,47 @@ def parse_iso_time(timestamp: Union[str, float, int]) -> Optional[datetime]:
 def parse_iso_time_or_now(timestamp: Union[str, float, int]) -> datetime:
     """Lenient wrapper — returns now() if parsing fails. Use for display-only contexts."""
     return parse_iso_time(timestamp) or get_now()
+
+
+@lru_cache(maxsize=1)
+def machine_zone() -> tzinfo:
+    """This machine's zone, from TZ or /etc/localtime; UTC when neither names one."""
+    name = os.environ.get("TZ", "").strip().lstrip(":")
+    if name:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    try:
+        target = os.path.realpath("/etc/localtime")
+    except OSError:  # pragma: no cover - realpath does not raise on Linux
+        target = ""
+    if "/zoneinfo/" in target:
+        try:
+            return ZoneInfo(target.split("/zoneinfo/", 1)[1])
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    return timezone.utc
+
+
+def user_zone() -> tzinfo:
+    """The zone the user's dates are read in: the timezone setting, else this
+    machine's zone. UTC when no configuration is loaded, so tests and tools
+    that run without one stay deterministic."""
+    from common.conf.manager import ConfigManager
+
+    try:
+        name = ConfigManager.get().config.timezone
+    except RuntimeError:
+        return timezone.utc
+    return ZoneInfo(name) if name else machine_zone()
+
+
+def zone_name(zone: tzinfo) -> str:
+    """An IANA name such as America/New_York, or UTC."""
+    return getattr(zone, "key", None) or str(zone)
+
+
+def local_time(timestamp_ms: int | float, zone: tzinfo) -> datetime:
+    """A stored epoch-milliseconds time on the user's clock."""
+    return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).astimezone(zone)

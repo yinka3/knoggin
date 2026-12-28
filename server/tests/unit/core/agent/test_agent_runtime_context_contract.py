@@ -928,3 +928,18 @@ def test_a_failed_rollover_leaves_the_notebook_as_it_was(monkeypatch):
         ctx.rollover_notebook("too much")
 
     assert (ctx.notebook.generation, ctx.notebook.fingerprint()) == before
+
+
+@pytest.mark.no_network
+def test_history_times_are_on_the_runs_clock():
+    from zoneinfo import ZoneInfo
+
+    from core.agent.prompt_context import format_conversation_history
+
+    history = [{"role": "user", "content": "hi", "timestamp": "2026-01-01T03:15:00+00:00"}]
+    utc = make_ctx(history=history)
+    local = make_ctx(history=history)
+    local.time_zone = ZoneInfo("America/New_York")
+
+    assert format_conversation_history(utc) == "[03:15] USER: hi\n"
+    assert format_conversation_history(local) == "[22:15] USER: hi\n"

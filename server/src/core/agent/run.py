@@ -10,7 +10,7 @@ import json
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, tzinfo
 from typing import Any, Dict, List, Optional, Set, Tuple, cast
 from uuid import uuid4
 
@@ -485,6 +485,8 @@ class AgentRun:
     is_community: bool = False
     current_participants: List[str] = field(default_factory=list)
     last_turn_at: Optional[datetime] = None
+    # The user's clock for this run; history times are shown on it.
+    time_zone: Optional[tzinfo] = None
     initial_source_candidates: List[SourceReferenceCandidate] = field(
         default_factory=list
     )

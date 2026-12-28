@@ -1,6 +1,7 @@
 from typing import Dict, List, Literal, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from common.schema.agent.settings import AgentLimitSettings, PromptMemorySettings
 from common.schema.config import ConfigModel
@@ -228,15 +229,18 @@ class LLMSettings(ConfigModel):
     # The API key is read from OPENROUTER_API_KEY (common.api_keys), never saved.
     base_url: Optional[str] = None
     agent_model: str = Field("google/gemini-3-flash-preview")
-    extraction_model: str = Field("google/gemini-2.5-flash")
-    merge_model: str = Field("google/gemini-2.5-pro")
+    extraction_model: str = Field("anthropic/claude-haiku-5.5")
+    merge_model: str = Field("anthropic/claude-haiku-5.5")
     # Long windows and local models can take minutes for one completion.
     request_timeout_seconds: float = Field(300.0, gt=0, le=3_600, allow_inf_nan=False)
-    # Thinking control for non-OpenRouter servers (Ollama, vLLM), which can
-    # only switch it on or off. planning_only (fast default) thinks on the
-    # planning and final answer steps; off disables it everywhere;
-    # provider_default lets the server think on every step, which is much
-    # slower. OpenRouter uses the thinking-token budgets below instead.
+    # Thinking control. With planning_only (fast default), agent steps think:
+    # on local servers (Ollama, vLLM), which can only switch it on or off, just
+    # the planning and final answer steps; on OpenRouter, every agent step
+    # within the token budgets below. Every other call, such as memory
+    # building, is asked not to think. off turns thinking off for every call.
+    # provider_default leaves those other calls to the server's default, which
+    # for most reasoning models is to think, and is much slower. An OpenRouter
+    # model whose thinking cannot be turned off runs at its lowest effort.
     thinking: Literal["provider_default", "planning_only", "off"] = "planning_only"
     # OpenRouter thinking-token caps for agent steps. Planning, replanning and
     # the final answer use planning_thinking_tokens; tool steps use
@@ -417,6 +421,22 @@ class DeveloperSettings(ConfigModel):
 
 class RootConfig(ConfigModel):
     user_aliases: List[str] = Field(default_factory=list)
+    # The user's IANA timezone, such as America/New_York. Memory building reads
+    # each message's sent time on this clock, so "today" in a message is the
+    # user's day, and the agent tells time in it. Unset means this machine's
+    # zone; in Docker that is usually UTC, so set it there.
+    timezone: Optional[str] = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        try:
+            ZoneInfo(value.strip())
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"unknown timezone {value!r}; use an IANA name such as America/New_York") from exc
+        return value.strip()
     llm: LLMSettings = Field(default_factory=LLMSettings)
     jev: JevSettings = Field(default_factory=JevSettings)
     search: SearchAPIKeySettings = Field(default_factory=SearchAPIKeySettings)

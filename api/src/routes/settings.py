@@ -8,7 +8,7 @@ from common.schema.settings import LLMSettings
 from contracts.settings import SettingsView, settings_status
 from infrastructure.model_server_check import check_model_server
 
-SECTIONS = frozenset({"user_aliases", "llm", "search", "jev", "developer_settings"})
+SECTIONS = frozenset({"user_aliases", "timezone", "llm", "search", "jev", "developer_settings"})
 
 
 def _error(code: str, message: str, status: int) -> JSONResponse:
@@ -91,6 +91,9 @@ async def patch_section(request):
     changes = await _json(request)
     if section == "user_aliases":
         valid_shape = isinstance(changes, list)
+    elif section == "timezone":
+        # An IANA name such as "America/New_York"; "" clears it.
+        valid_shape = isinstance(changes, str)
     else:
         valid_shape = isinstance(changes, dict) and bool(changes)
     if not valid_shape:

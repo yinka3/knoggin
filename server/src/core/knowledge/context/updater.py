@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import tzinfo
 from typing import Any, Protocol, TypeVar
 from uuid import UUID
 
@@ -24,6 +24,7 @@ from common.schema.context import (
     LLMContextUpdate,
 )
 from common.schema.episode.models import EpisodeCard
+from common.utils.time_utils import local_time, user_zone, zone_name
 from core.agent.prompt_budget import token_count
 from core.knowledge.context.models import ContextBlockSupport, ContextMaterialization
 from core.knowledge.context.prompts import get_context_update_prompt
@@ -136,6 +137,8 @@ class ContextUpdateBuild:
     # what is recent or repeated. They cannot be cited.
     earlier_episodes: list[EpisodeCard] = field(default_factory=list)
     count_tokens: Callable[[str], int] | None = None
+    # The user's clock: sent times and Episode dates are shown on it.
+    zone: tzinfo = field(default_factory=user_zone)
     _message_by_handle: dict[str, _MessageEvidence] = field(
         init=False, default_factory=dict
     )
@@ -223,13 +226,14 @@ class ContextUpdateBuild:
             *(f"- {section.key}: {section.title}" for section in self.domain.context_sections),
             "",
             f"CONTEXT SIZE: about {self._context_tokens()} of {self.budget_tokens} tokens",
+            f"TIMEZONE: sent times and dates are the user's local time ({zone_name(self.zone)})",
             "",
             "CURRENT CONTEXT:",
             self._current_context_text(),
             "",
             "EARLIER EPISODES (background, oldest first; cannot be cited):",
             *(
-                f"- {_episode_date(episode)}{' '.join(episode.summary.split())}"
+                f"- {_episode_date(episode, self.zone)}{' '.join(episode.summary.split())}"
                 for episode in self.earlier_episodes
             ),
             *(() if self.earlier_episodes else ("(none)",)),
@@ -241,9 +245,9 @@ class ContextUpdateBuild:
             source_time = (
                 "unknown"
                 if message.timestamp_ms is None
-                else datetime.fromtimestamp(
-                    message.timestamp_ms / 1000, tz=timezone.utc
-                ).strftime("%Y-%m-%d %H:%M:%S")
+                else local_time(message.timestamp_ms, self.zone).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
             )
             content = str(raw.get("content") or "").strip()
             kind = "clarification_question" if message.is_clarification else "message"
@@ -523,9 +527,9 @@ class ContextUpdateBuild:
         return list(dict.fromkeys(selected))
 
 
-def _episode_date(episode: EpisodeCard) -> str:
+def _episode_date(episode: EpisodeCard, zone: tzinfo) -> str:
     when = episode.last_message_at or episode.first_message_at
-    return f"{when.date().isoformat()}: " if when else ""
+    return f"{when.astimezone(zone).date().isoformat()}: " if when else ""
 
 
 class ContextUpdater:

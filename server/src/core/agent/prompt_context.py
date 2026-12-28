@@ -217,6 +217,9 @@ def format_conversation_history(ctx: AgentRun) -> str:
         if ts:
             try:
                 dt = parse_iso_time_or_now(ts)
+                zone = getattr(ctx, "time_zone", None)
+                if zone is not None and dt.tzinfo is not None:
+                    dt = dt.astimezone(zone)
                 lines.append(f"[{dt.strftime('%H:%M')}] {role}: {turn['content']}\n")
                 continue
             except Exception:

@@ -111,6 +111,31 @@ def _listed_parameters(row: Any) -> frozenset[str] | None:
     return frozenset(str(value) for value in values)
 
 
+def _quiet_effort(row: Any) -> str | None:
+    """The reasoning effort that keeps a listed model from thinking, or None
+    to send no effort.
+
+    OpenRouter lists a reasoning model's efforts highest first. Most models
+    think at a default effort unless told otherwise. A model whose thinking is
+    mandatory rejects "none", so it gets its lowest effort instead. A model
+    that exposes no effort choice, or does not think by default, is left alone.
+    """
+    reasoning = getattr(row, "reasoning", None)
+    if not isinstance(reasoning, dict) or "supported_efforts" not in reasoning:
+        return None
+    efforts = reasoning["supported_efforts"]
+    mandatory = reasoning.get("mandatory") is True
+    if efforts is None:  # every gateway effort is accepted
+        return None if mandatory else "none"
+    if not isinstance(efforts, list) or not efforts:
+        return None
+    if "none" in efforts and not mandatory:
+        return "none"
+    if mandatory or reasoning.get("default_enabled") is not False:
+        return str(efforts[-1])
+    return None
+
+
 def _listed_price(row: Any) -> LLMModelPricing | None:
     # OpenRouter lists USD per token as strings; -1 means priced per request.
     pricing = getattr(row, "pricing", None)
@@ -209,8 +234,8 @@ class LLMService:
         base_url: str = None,
         trace_logger: Optional[Any] = None,
         agent_model: str = "google/gemini-3-flash-preview",
-        extraction_model: str = "google/gemini-2.5-flash",
-        merge_model: str = "google/gemini-2.5-pro",
+        extraction_model: str = "anthropic/claude-haiku-5.5",
+        merge_model: str = "anthropic/claude-haiku-5.5",
         spending_budget: LLMSpendingBudgetSettings | None = None,
         postgres_client=None,
         request_timeout_seconds: float = 300.0,
@@ -256,6 +281,7 @@ class LLMService:
         self._model_list_lock = asyncio.Lock()
         self._model_list_retry_at = 0.0
         self._listed_parameters: dict[str, frozenset[str]] | None = None
+        self._quiet_efforts: dict[str, str] = {}
         self._serves_ollama_ps: bool | None = None
         self._active_requests: set[asyncio.Task] = set()
         self._closed = False
@@ -556,19 +582,28 @@ class LLMService:
             options["temperature"] = temperature
         if max_completion_tokens is not None:
             options["max_completion_tokens"] = max_completion_tokens
-        if supported is not None and "reasoning" not in supported:
+        takes_reasoning = supported is None or "reasoning" in supported
+        if not takes_reasoning:
             reasoning = None
-        if extra_body := self._provider_extra_body(reasoning, max_completion_tokens):
+        if extra_body := self._provider_extra_body(
+            reasoning, max_completion_tokens, model=model if takes_reasoning else None
+        ):
             options["extra_body"] = extra_body
         return options
 
     def _provider_extra_body(
-        self, reasoning: Optional[str], max_completion_tokens: int | None = None
+        self,
+        reasoning: Optional[str],
+        max_completion_tokens: int | None = None,
+        *,
+        model: str | None = None,
     ) -> Dict[str, Any] | None:
         """Provider-specific request fields, including thinking control."""
 
         if self._is_openrouter:
-            return self._openrouter_extra_body(reasoning, max_completion_tokens)
+            return self._openrouter_extra_body(
+                reasoning, max_completion_tokens, model=model
+            )
         # Local servers expose thinking only as on/off via reasoning_effort.
         if self._thinking == "off" or (
             self._thinking == "planning_only" and reasoning != "high"
@@ -580,22 +615,33 @@ class LLMService:
         self,
         reasoning: Optional[str] = "low",
         max_completion_tokens: int | None = None,
+        *,
+        model: str | None = None,
     ) -> Dict[str, Any]:
-        """Extra body parameters for OpenRouter."""
+        """Extra body parameters for OpenRouter.
+
+        "high" and "medium" think within their token budgets. Every other call,
+        and every call when thinking is off, asks a listed reasoning model not
+        to think, because a model sent no effort usually thinks at its default.
+        provider_default leaves those calls to the provider's default.
+        """
         body: Dict[str, Any] = {
             "provider": {"require_parameters": True},
         }
-        if reasoning in (None, "low"):
-            return body
-        if reasoning not in self._thinking_tokens:
-            raise ValueError(f"Unsupported reasoning level: {reasoning}")
-        budget = self._thinking_tokens[reasoning]
-        # Thinking counts against the reply cap; a budget over it is rejected.
-        # Leave room for the answer, and skip thinking below the 1024 minimum.
-        if max_completion_tokens is not None:
-            budget = min(budget, max_completion_tokens - _MIN_ANSWER_TOKENS)
-        if budget >= _MIN_THINKING_TOKENS:
-            body["reasoning"] = {"max_tokens": budget}
+        if reasoning not in (None, "low"):
+            if reasoning not in self._thinking_tokens:
+                raise ValueError(f"Unsupported reasoning level: {reasoning}")
+            budget = self._thinking_tokens[reasoning]
+            # Thinking counts against the reply cap; a budget over it is rejected.
+            # Leave room for the answer, and skip thinking below the 1024 minimum.
+            if max_completion_tokens is not None:
+                budget = min(budget, max_completion_tokens - _MIN_ANSWER_TOKENS)
+            if self._thinking != "off" and budget >= _MIN_THINKING_TOKENS:
+                body["reasoning"] = {"max_tokens": budget}
+                return body
+        if self._thinking != "provider_default" and model is not None:
+            if effort := self._quiet_efforts.get(model):
+                body["reasoning"] = {"effort": effort}
         return body
 
     async def context_window(self, model: str) -> int | None:
@@ -642,6 +688,9 @@ class LLMService:
             str(row.id): params
             for row in page.data
             if (params := _listed_parameters(row)) is not None
+        }
+        self._quiet_efforts = {
+            str(row.id): effort for row in page.data if (effort := _quiet_effort(row))
         }
         prices = {str(row.id): price for row in page.data if (price := _listed_price(row))}
         self._spending_ledger.set_listed_prices(prices)
