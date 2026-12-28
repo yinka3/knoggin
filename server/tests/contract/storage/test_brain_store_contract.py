@@ -274,6 +274,16 @@ async def test_shown_items_are_recorded_against_the_message_and_forgotten_with_i
     view = await store.consolidation_view(project_id="p1", user_message_ids=[101])
     assert [str(row["item_id"]) for row in view["shown"]] == [item_id]
 
+    # Suspended since: it is re-checked on its evidence, not listed as followed.
+    await client.execute(
+        "UPDATE public.brain_items SET status = 'suspended' WHERE item_key = 'brief'"
+    )
+    view = await store.consolidation_view(project_id="p1", user_message_ids=[101])
+    assert view["shown"] == []
+    await client.execute(
+        "UPDATE public.brain_items SET status = 'active' WHERE item_key = 'brief'"
+    )
+
     async with client.transaction() as cursor:
         await forget_messages_in_brain(cursor, project_id="p1", message_ids=[101])
     assert await client.fetch_one(

@@ -675,7 +675,9 @@ class BrainStore:
               AND exposure.user_message_id = ANY(%(message_ids)s)
               AND NOT exposure.judged AND exposure.used
               AND item.user_name = %(user_name)s AND item.agent_id = %(agent_id)s
-              AND item.status <> 'retired'
+              -- A suspended item is re-checked against its changed evidence
+              -- in its own section; a held_up here would restore it unread.
+              AND item.status IN ('active', 'candidate')
             ORDER BY item.item_id, exposure.user_message_id
             """,
             params,

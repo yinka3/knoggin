@@ -1,6 +1,7 @@
 """The brain stage: one model call per semantic window and agent.
 
-After a window completes, each agent that talked in it gets one pass. The
+After a window completes, each agent that talked in it gets one pass, or
+one per part of at most 80 messages when it said more than that. The
 model reads the window and returns small updates: user-model statements
 and domain lessons it proposes; judgments on items that were
 shown, suspended, or current; and open loops the agent missed. Only items
@@ -106,10 +107,32 @@ class AgentWindow:
 
     @property
     def user_message_ids(self) -> List[int]:
-        return [m["message_id"] for m in self.messages if m["role"] == "user"]
+        """The user's messages the model is shown; only their exposures are judged."""
+        return [m["message_id"] for m in self.handles.values() if m["role"] == "user"]
 
     def evidence(self, handles: Sequence[str]) -> List[Dict[str, Any]]:
         return [self.handles[h] for h in dict.fromkeys(handles) if h in self.handles]
+
+
+def window_parts(messages: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Split a window's messages into parts the model can be shown whole.
+
+    A part holds at most ``_MAX_MESSAGES`` and, where it can, starts at a
+    user message, so an exchange is not split from its reply.
+    """
+    parts: List[List[Dict[str, Any]]] = []
+    rest = list(messages)
+    while len(rest) > _MAX_MESSAGES:
+        cut = _MAX_MESSAGES
+        while cut > 1 and rest[cut]["role"] != "user":
+            cut -= 1
+        if cut == 1:
+            cut = _MAX_MESSAGES
+        parts.append(rest[:cut])
+        rest = rest[cut:]
+    if rest:
+        parts.append(rest)
+    return parts
 
 
 def _describe(item: Dict[str, Any]) -> str:
@@ -252,12 +275,18 @@ class BrainConsolidator:
                 by_agent.setdefault(row["agent_id"], []).append(dict(row))
         applied = 0
         for agent_id, messages in by_agent.items():
-            try:
-                applied += await self._consolidate_agent(
-                    AgentWindow(agent_id, messages), user_name=user_name, project_id=project_id
-                )
-            except Exception:
-                logger.exception("Brain pass failed for agent {} in window {}", agent_id, window_id)
+            # A long window gets one pass per part, oldest first, so every
+            # message is seen by the pass that judges it.
+            for part in window_parts(messages):
+                try:
+                    applied += await self._consolidate_agent(
+                        AgentWindow(agent_id, part), user_name=user_name,
+                        project_id=project_id,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Brain pass failed for agent {} in window {}", agent_id, window_id
+                    )
         return {"agents": len(by_agent), "applied": applied}
 
     async def _consolidate_agent(
