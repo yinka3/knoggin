@@ -565,6 +565,13 @@ class ProjectManager(ProjectWorkspaces, ProjectDomainConfig):
             )
         )
 
+    def project_filesystem(self, project_id: str):
+        """The confined folder of one project, whatever its status, for
+        copying a whole project's files in or out."""
+        if self._filesystem_factory is None:
+            raise RuntimeError("Project filesystem is not configured")
+        return self._filesystem_factory.for_project(project_id)
+
     async def get_document_scan_settings(self, project_id: str) -> FolderScanSettings:
         async with self.maintenance_service.lock:
             service = await self._scan_settings_service(project_id, write=False)

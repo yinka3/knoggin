@@ -596,6 +596,13 @@ class ProjectSemanticProcessor(BaseJob):
             ingestion_policy=policy, **change,
         )
 
+    async def add_user_notes(self, *, user_name: str, project_id: str, notes):
+        policy = await self._capture_semantic_policy()
+        return await self._context_projection.add_user_notes(
+            user_name=user_name, project_id=project_id,
+            ingestion_policy=policy, notes=notes,
+        )
+
     async def preview_context_restore(self, *, user_name: str, project_id: str, revision_id):
         policy = await self._capture_semantic_policy()
         return await self._context_projection.plan_restore(

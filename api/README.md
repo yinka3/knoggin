@@ -231,6 +231,29 @@ asked for it (shown in `/follow-ups`):
   `context_conflict`, and a memory update in progress `memory_update_running`
   (409). Archived projects can read history but not restore.
 
+## Moving a project
+
+`GET /v1/projects/{id}/export` downloads one project as a zip: its open chats
+with their times, the project's files (not `CONTEXT.md`), Context user notes,
+saved links, the domain, workspaces and project settings. Forgotten messages,
+messages an edit replaced and turns still being answered stay out. Archived
+projects can be exported too. More than `documents.max_reconciled_files`
+files or `documents.max_staged_folder_bytes` bytes of them returns
+`export_too_large` (413).
+
+`POST /v1/projects/import` with the zip as the request body creates a new
+project from it and returns `{"project", "imported"}` with what it added
+(201). The export is checked before anything is made; a file that is not an
+export, or one with unsafe paths or sizes that do not match, returns
+`invalid_export` (422). The chats go through chat import, so the new project
+builds its memory again: Episodes, Context and the graph, at about what
+building them cost the first time. Hand edits to Episodes, merges and
+conflict resolutions are not carried over. A chat's model or tools this
+install does not accept fall back to the defaults. If the import fails
+partway, the new project is removed.
+
+For a copy of a whole install, use backup and restore below.
+
 ## Database upgrades
 
 The API brings the database up to date when it starts: it runs each file in

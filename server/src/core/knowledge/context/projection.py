@@ -231,6 +231,75 @@ class ContextProjection:
         )
         return committed
 
+    async def add_user_notes(
+        self,
+        *,
+        user_name: str,
+        project_id: str,
+        ingestion_policy: IngestionPolicy,
+        notes: list[tuple[str, str]],
+    ) -> ContextSnapshot | None:
+        """Add several user notes, each ``(section_key, markdown)``, as one
+        revision, as an import does. Returns None when there are none."""
+
+        domain = ingestion_policy.domain
+        new = []
+        for section_key, markdown in notes:
+            if section_key not in domain.context_section_by_key:
+                raise ValueError("user note section is not configured")
+            new.append(_ParsedBlock(section_key, normalize_block_markdown(markdown), None))
+        if not new:
+            return None
+        await self._writer.ensure_context(user_name=user_name, project_id=project_id)
+        await self.reconcile(user_name=user_name, project_id=project_id, domain=domain)
+        revision = await self._reader.get_current_revision(
+            user_name=user_name, project_id=project_id
+        )
+        snapshot = (
+            await self._reader.get_snapshot(
+                revision.revision_id, user_name=user_name, project_id=project_id
+            ) if revision else None
+        )
+        if revision is None and self._read_file_or_none() is not None:
+            raise ContextProjectionConflictError(
+                "CONTEXT.md must be synchronized before adding user notes"
+            )
+        kept = [
+            _ParsedBlock(
+                block.section_key, normalize_block_markdown(block.markdown), block.block_id
+            )
+            for block in (snapshot.blocks if snapshot else ())
+        ]
+        materialization = _materialize_human_edit(snapshot, kept + new, domain, project_id)
+        if materialization is None:
+            return snapshot
+        window = SemanticWindowRecord(
+            window_id=uuid4(), user_name=user_name, project_id=project_id,
+            origin=SemanticWindowOrigin.HUMAN_EDIT,
+            stage=SemanticWindowStage.CONTEXT_COMMITTED,
+            domain_version=domain.version,
+            policy_snapshot={
+                "kind": "context_user_note",
+                "compiled_domain": domain.to_dict(),
+                "ingestion_policy": ingestion_policy.semantic_window_snapshot(),
+            },
+            source_token_count=0,
+            token_estimator="context-user-note",
+            token_estimator_version="1",
+        )
+        committed = await self._writer.commit_revision(
+            user_name=user_name, project_id=project_id,
+            expected_parent_revision_id=revision.revision_id if revision else None,
+            window_id=window.window_id,
+            origin=ContextRevisionOrigin.HUMAN_EDIT,
+            domain_version=domain.version,
+            edit_summary=f"Imported {len(new)} user notes",
+            materialization=materialization,
+            new_human_edit_window=window,
+        )
+        await self.reconcile(user_name=user_name, project_id=project_id, domain=domain)
+        return committed
+
     async def plan_restore(
         self,
         *,
