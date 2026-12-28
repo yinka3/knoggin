@@ -33,7 +33,6 @@ from infrastructure.llm_client import system_text
 class StreamingLLM:
     agent_model = "architect-model"
     extraction_model = "librarian-model"
-    small_model = "clerk"
 
     def __init__(self, chunks=None, *, raises=None):
         self.chunks = chunks or []

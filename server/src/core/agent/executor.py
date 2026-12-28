@@ -880,7 +880,7 @@ class AgentExecutor(PromptContext, CaptureRecording, ToolExecution):
             found = await recover_citations(
                 self.llm, query=self.ctx.user_query, answer=content,
                 evidence=evidence, working_memory=memory,
-                model=self.llm.small_model, aac_budget=self._aac_budget,
+                aac_budget=self._aac_budget,
             )
         except Exception as exc:  # noqa: BLE001 - the answer goes out regardless
             logger.info(

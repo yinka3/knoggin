@@ -229,6 +229,7 @@ class RuntimeResources:
             extraction_model=llm_config.extraction_model,
             merge_model=llm_config.merge_model,
             small_model=llm_config.small_model,
+            local_url=llm_config.local_url,
             spending_budget=llm_config.spending_budget,
             base_url=llm_config.base_url,
             request_timeout_seconds=llm_config.request_timeout_seconds,

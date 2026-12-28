@@ -33,6 +33,8 @@ class LLMSettingsView(APIModel):
     merge_model: str
     # None means the extraction model does the small model's jobs.
     small_model: str | None
+    # Where the small model runs; None means base_url.
+    local_url: str | None
     base_url: str | None
     # KNOGGIN_LLM_BASE_URL, which the server uses instead of base_url when set.
     base_url_override: str | None
@@ -80,6 +82,7 @@ class SettingsView(APIModel):
                 extraction_model=config.llm.extraction_model,
                 merge_model=config.llm.merge_model,
                 small_model=config.llm.small_model,
+                local_url=config.llm.local_url,
                 base_url=config.llm.base_url,
                 base_url_override=base_url_override(),
                 request_timeout_seconds=config.llm.request_timeout_seconds,

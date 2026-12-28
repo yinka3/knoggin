@@ -16,7 +16,8 @@ from common.api_keys import is_openrouter_url, llm_api_key, llm_api_key_variable
 from common.schema.settings import LLMSettings
 from infrastructure.llm_client import base_url_override, effective_base_url
 
-# small_model is checked only when set; empty, it is the extraction model.
+# small_model is checked only when set (empty, it is the extraction model),
+# and on local_url's server when that is set.
 ROLES = ("agent_model", "extraction_model", "merge_model", "small_model")
 # Knoggin's prompts often need more than this; Ollama's default is about 2K.
 SMALL_CONTEXT_TOKENS = 16_384
@@ -65,7 +66,43 @@ async def check_model_server(
     timeout: float = 10.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict:
+    """Check base_url's server for its models, and local_url's, when set, for
+    the small model. The small model's server is reported under
+    small_model_server; None means it shares base_url."""
+
     base_url = effective_base_url(settings.base_url)
+    roles = [
+        (role, getattr(settings, role)) for role in ROLES
+        if getattr(settings, role) and not (role == "small_model" and settings.local_url)
+    ]
+    result = await _check_server(
+        base_url, roles, from_environment=base_url_override() is not None,
+        timeout=timeout, transport=transport,
+    )
+    result["small_model_server"] = None
+    if settings.local_url and settings.small_model:
+        small = await _check_server(
+            settings.local_url, [("small_model", settings.small_model)],
+            from_environment=False, timeout=timeout, transport=transport,
+        )
+        result["small_model_server"] = small
+        if not small["ok"]:
+            problem = f"Small model server ({settings.local_url}): {small['message']}"
+            result["message"] = (
+                f"{result['message']}; {problem}" if not result["ok"] else problem
+            )
+            result["ok"] = False
+    return result
+
+
+async def _check_server(
+    base_url: str,
+    roles: list[tuple[str, str]],
+    *,
+    from_environment: bool,
+    timeout: float,
+    transport: httpx.AsyncBaseTransport | None,
+) -> dict:
     openrouter = is_openrouter_url(base_url)
     variable = llm_api_key_variable(base_url)
     key = llm_api_key(base_url)
@@ -73,7 +110,7 @@ async def check_model_server(
         "ok": False,
         "message": "",
         "base_url": base_url,
-        "base_url_from_environment": base_url_override() is not None,
+        "base_url_from_environment": from_environment,
         "server": "openrouter" if openrouter else "openai_compatible",
         "reachable": False,
         "key": {"variable": variable, "configured": bool(key), "refused": None},
@@ -138,10 +175,7 @@ async def check_model_server(
             result["server"] = "ollama"
 
     missing = []
-    for role in ROLES:
-        name = getattr(settings, role)
-        if not name:
-            continue
+    for role, name in roles:
         found = _find(name, listed)
         entry: dict[str, Any] = {
             "role": role, "name": name, "found": found is not None,

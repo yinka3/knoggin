@@ -120,6 +120,37 @@ async def test_a_chosen_small_model_is_checked_and_an_empty_one_is_not():
     assert result["ok"] is False
     assert "Not on this server: gemma4:e4b" in result["message"]
 
+
+async def test_a_small_model_at_local_url_is_checked_on_that_server(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter")
+    hosted = LLMSettings()
+    names = (hosted.agent_model, hosted.extraction_model, hosted.merge_model)
+    local = "http://localhost:11434/v1"
+    openrouter = server(models=names, ollama=False)
+    ollama = server(models=("gemma4:e4b",), loaded={"gemma4:e4b": 32_768})
+
+    def either(request):
+        return (ollama if request.url.host == "localhost" else openrouter).handle_request(request)
+
+    async def check(small_model):
+        return await check_model_server(
+            LLMSettings(small_model=small_model, local_url=local),
+            transport=httpx.MockTransport(either),
+        )
+
+    result = await check("gemma4:e4b")
+    assert result["ok"] is True
+    assert [m["role"] for m in result["models"]] == ["agent_model", "extraction_model", "merge_model"]
+    small = result["small_model_server"]
+    assert small["server"] == "ollama" and small["base_url"] == local
+    assert small["models"][0]["context_tokens"] == 32_768
+
+    missing = await check("qwen4:4b")
+    assert missing["ok"] is False
+    assert missing["message"] == (
+        f"Small model server ({local}): Not on this server: qwen4:4b. Pull it with `ollama pull`."
+    )
+
 async def test_the_openrouter_key_never_reaches_another_server(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter")
     monkeypatch.setenv("LLM_SERVER_API_KEY", "vm-key")

@@ -588,7 +588,7 @@ async def _main(args) -> int:
     service = LLMService(
         api_key=llm_api_key(effective_base_url(llm.base_url)),
         agent_model=llm.agent_model, extraction_model=llm.extraction_model,
-        merge_model=llm.merge_model, small_model=llm.small_model,
+        merge_model=llm.merge_model, small_model=llm.small_model, local_url=llm.local_url,
         spending_budget=llm.spending_budget,
         base_url=llm.base_url, request_timeout_seconds=llm.request_timeout_seconds,
         thinking=llm.thinking, planning_thinking_tokens=llm.planning_thinking_tokens,
