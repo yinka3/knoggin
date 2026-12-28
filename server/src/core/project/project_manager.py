@@ -3,7 +3,6 @@ import json
 import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from enum import Enum
 from typing import Dict, List, Optional
 
 from loguru import logger
@@ -15,8 +14,10 @@ from common.schema.document import FolderScanSettings
 from common.scoping import build_readable_project_ids
 from common.utils.lifecycle import settle_owned_task
 from core.agent.brain_store import upkeep_brain
+from core.knowledge.db.readers.project_reader import ProjectReader
 from core.knowledge.db.writers.artifact_retention_writer import ArtifactRetentionWriter
 from core.knowledge.db.writers.project_deletion_writer import ProjectDeletionWriter
+from core.knowledge.db.writers.project_writer import ProjectWriter
 from core.knowledge.documents import DocumentService, ProjectFilesystemFactory
 from core.knowledge.documents.read_service import DocumentReadService
 from core.knowledge.entity.maintenance_service import EntityMaintenanceService
@@ -25,32 +26,20 @@ from core.knowledge.jobs.application_maintenance_scheduler import (
 )
 from core.knowledge.web_page_cache import purge_web_page_cache
 from core.project.domain_config_operations import (
-    DomainCandidate,
-    DomainPreview,
-    DomainValidation,
     parse_candidate,
-)
-from core.project.domain_config_operations import (
-    preview_domain_config as build_domain_preview,
-)
-from core.project.domain_config_operations import (
-    validate_domain_config as validate_domain_candidate,
-)
-from core.project.domain_config_store import (
-    DomainActivation,
-    DomainConfigStore,
 )
 from core.project.evidence_board_service import EvidenceBoardService
 from core.project.maintenance_service import ProjectMaintenanceService
 from core.project.notebook_store import ProjectNotebookStore
+from core.project.project_domain_config import ProjectDomainConfig
 from core.project.project_files import (
     PROJECT_FILE_PATH,
-    WorkspaceSettings,
     build_project_markdown,
     parse_workspaces,
-    workspace_name,
 )
+from core.project.project_workspaces import ProjectWorkspaces
 from core.project.run_defaults import RunDepth, read_default_depth, save_default_depth
+from core.project.status import ProjectStatus
 from core.sandbox.manager import SandboxManager
 from runtime.project_factory import ProjectRuntimeFactory
 from runtime.project_runtime import ProjectRuntime
@@ -64,12 +53,6 @@ def _workspace_dicts(stored) -> dict[str, dict]:
 
 # How long to wait before trying again to stop an idle runtime that failed to.
 IDLE_SHUTDOWN_RETRY_SECONDS = 60.0
-
-
-class ProjectStatus(str, Enum):
-    ACTIVE = "active"
-    ARCHIVED = "archived"
-    DELETED = "deleted"
 
 
 def _parse_initial_domain(
@@ -104,7 +87,7 @@ def _parse_initial_domain(
     return config.with_version(1)
 
 
-class ProjectManager:
+class ProjectManager(ProjectWorkspaces, ProjectDomainConfig):
     """Manages the lifecycle and storage of Projects."""
 
     def __init__(
@@ -175,6 +158,15 @@ class ProjectManager:
             config_manager=config_manager,
         )
         self._closed = False
+
+    # Built on use, from whichever client the manager holds now.
+    @property
+    def _project_reader(self) -> ProjectReader:
+        return ProjectReader(self.pg)
+
+    @property
+    def _project_writer(self) -> ProjectWriter:
+        return ProjectWriter(self.pg)
 
     def attach_sandbox_manager(self, manager: SandboxManager) -> None:
         self._sandbox_manager = manager
@@ -456,21 +448,6 @@ class ProjectManager:
         sandbox_profile = _sandbox_profile(sandbox_profile)
         if self._filesystem_factory is None:
             raise RuntimeError("Project filesystem is not configured")
-        project_query = """
-            INSERT INTO public.projects (
-                project_id, user_name, name, description, status,
-                domain_config, connections, sandbox_profile
-            ) VALUES (
-                %(project_id)s, %(user_name)s, %(name)s, %(description)s,
-                %(status)s, %(domain_config)s, %(connections)s, %(sandbox_profile)s
-            )
-        """
-        scope_query = """
-            INSERT INTO public.project_read_scopes (
-                user_name, project_id, readable_project_id
-            )
-            VALUES (%(user_name)s, %(project_id)s, %(readable)s)
-        """
         project_file_content = build_project_markdown(name, description).encode("utf-8")
         filesystem = self._filesystem_factory.for_project(project_id)
         write_task = asyncio.create_task(
@@ -491,29 +468,17 @@ class ProjectManager:
             raise
 
         async def persist_project() -> None:
-            async with self.pg.transaction() as cur:
-                await cur.execute(
-                    project_query,
-                    {
-                        "project_id": project_id,
-                        "user_name": self.user_name,
-                        "name": name,
-                        "description": description,
-                        "status": ProjectStatus.ACTIVE.value,
-                        "domain_config": json.dumps(active_domain.to_dict()),
-                        "connections": connections,
-                        "sandbox_profile": sandbox_profile,
-                    },
-                )
-                for allowed_id in allowed_projects:
-                    await cur.execute(
-                        scope_query,
-                        {
-                            "user_name": self.user_name,
-                            "project_id": project_id,
-                            "readable": allowed_id,
-                        },
-                    )
+            await self._project_writer.insert_project(
+                user_name=self.user_name,
+                project_id=project_id,
+                name=name,
+                description=description,
+                status=ProjectStatus.ACTIVE.value,
+                domain_config=json.dumps(active_domain.to_dict()),
+                connections=connections,
+                sandbox_profile=sandbox_profile,
+                readable_project_ids=allowed_projects,
+            )
 
         insert_task = asyncio.create_task(persist_project())
         try:
@@ -533,15 +498,7 @@ class ProjectManager:
 
     async def list_projects(self) -> List[dict]:
         """List all projects and enrich with session counts."""
-        query = """
-            SELECT p.*,
-                   (SELECT COUNT(*) FROM public.sessions s WHERE s.project_id = p.project_id AND s.status <> 'deleted') as session_count,
-                   (SELECT array_agg(readable_project_id) FROM public.project_read_scopes rs WHERE rs.project_id = p.project_id) as allowed_projects
-            FROM public.projects p
-            WHERE p.user_name = %(user_name)s
-            ORDER BY p.updated_at DESC
-        """
-        rows = await self.pg.fetch_all(query, {"user_name": self.user_name})
+        rows = await self._project_reader.list_projects(user_name=self.user_name)
 
         projects = []
         for row in rows:
@@ -557,116 +514,19 @@ class ProjectManager:
 
     async def get_project(self, project_id: str) -> Optional[dict]:
         """Get project metadata."""
-        query = """
-            SELECT p.*,
-                   (SELECT COUNT(*) FROM public.sessions s WHERE s.project_id = p.project_id AND s.status <> 'deleted') as session_count,
-                   (SELECT array_agg(readable_project_id) FROM public.project_read_scopes rs WHERE rs.project_id = p.project_id) as allowed_projects
-            FROM public.projects p
-            WHERE p.user_name = %(user_name)s AND p.project_id = %(project_id)s
-        """
-        rows = await self.pg.fetch_all(
-            query, {"user_name": self.user_name, "project_id": project_id}
+        row = await self._project_reader.get_project(
+            user_name=self.user_name, project_id=project_id
         )
-        if not rows:
+        if row is None:
             return None
 
-        meta = dict(rows[0])
+        meta = dict(row)
         meta["id"] = meta.pop("project_id")
         meta["allowed_projects"] = meta["allowed_projects"] or []
         meta["workspaces"] = _workspace_dicts(meta.get("workspaces"))
         meta["connections"] = list(meta.get("connections") or [])
         meta.pop("domain_config", None)
         return meta
-
-    def validate_domain_config(self, candidate: DomainCandidate) -> DomainValidation:
-        """Validate a complete candidate without touching project state."""
-
-        return validate_domain_candidate(candidate)
-
-    async def get_domain_config(self, project_id: str) -> DomainConfig:
-        """Read the durable active domain configuration for one project."""
-
-        await self._require_domain_project(project_id, allow_archived=True)
-        return await DomainConfigStore(self.pg).load(self.user_name, project_id)
-
-    async def preview_domain_config(
-        self,
-        project_id: str,
-        candidate: DomainCandidate,
-    ) -> DomainPreview:
-        """Compare a complete candidate with the project's active revision."""
-
-        await self._require_domain_project(project_id, allow_archived=True)
-        current = await DomainConfigStore(self.pg).load(
-            self.user_name,
-            project_id,
-        )
-        return build_domain_preview(current, candidate)
-
-    async def _require_domain_project(
-        self,
-        project_id: str,
-        *,
-        allow_archived: bool,
-    ) -> dict:
-        project = await self.get_project(project_id)
-        if project is None:
-            raise ValueError(f"Project '{project_id}' does not exist")
-        allowed_statuses = {ProjectStatus.ACTIVE.value}
-        if allow_archived:
-            allowed_statuses.add(ProjectStatus.ARCHIVED.value)
-        if project["status"] not in allowed_statuses:
-            raise ValueError(
-                f"Project '{project_id}' is {project['status']} and cannot use "
-                "domain configuration operations"
-            )
-        return project
-
-    async def activate_domain_config(
-        self,
-        project_id: str,
-        candidate: DomainCandidate,
-        *,
-        expected_version: int,
-    ) -> DomainActivation:
-        """Validate and optimistically activate a project's domain candidate.
-
-        Active runtimes receive the new immutable snapshot through
-        ``ProjectRuntime``.  Projects without a loaded runtime update durable
-        storage directly; their next runtime bootstrap reads the new revision.
-        """
-
-        if (
-            not isinstance(expected_version, int)
-            or isinstance(expected_version, bool)
-            or expected_version < 0
-        ):
-            raise ValueError("expected_version must be a non-negative integer")
-        if self._closed:
-            raise RuntimeError("ProjectManager is shutting down")
-        parsed = parse_candidate(candidate)
-        await self._require_domain_project(project_id, allow_archived=False)
-        async with self.maintenance_service.lock:
-            if self._closed:
-                raise RuntimeError("ProjectManager is shutting down")
-            if project_id in self._project_shutdown_tasks:
-                raise WorkspaceConflictError(
-                    f"Project '{project_id}' is finishing runtime shutdown"
-                )
-            await self._require_domain_project(project_id, allow_archived=False)
-            active_state = self.active_projects.get(project_id)
-            if active_state is not None:
-                return await active_state.activate_domain_config(
-                    parsed,
-                    expected_version=expected_version,
-                )
-
-            return await DomainConfigStore(self.pg).activate(
-                user_name=self.user_name,
-                project_id=project_id,
-                candidate=parsed,
-                expected_version=expected_version,
-            )
 
     async def _scan_settings_service(
         self, project_id: str, *, write: bool = True
@@ -748,47 +608,23 @@ class ProjectManager:
         allowed = meta.get("allowed_projects", [])
         if allowed:
             # Filter allowed to only ACTIVE or ARCHIVED projects
-            valid_query = """
-                SELECT project_id FROM public.projects
-                WHERE user_name = %(user_name)s AND project_id = ANY(%(allowed)s)
-                AND status IN ('active', 'archived')
-            """
-            rows = await self.pg.fetch_all(
-                valid_query, {"user_name": self.user_name, "allowed": allowed}
+            allowed = await self._project_reader.readable_project_ids(
+                user_name=self.user_name, project_ids=allowed
             )
-            allowed = [r["project_id"] for r in rows]
 
         return build_readable_project_ids(project_id, allowed)
 
     async def get_session_ids(self, project_id: str) -> List[str]:
         """Return durable session IDs currently associated with a project."""
-        rows = await self.pg.fetch_all(
-            """
-            SELECT session_id
-            FROM public.sessions
-            WHERE user_name = %(user_name)s
-              AND project_id = %(project_id)s
-              AND status <> 'deleted'
-            ORDER BY created_at ASC
-            """,
-            {"user_name": self.user_name, "project_id": project_id},
+        return await self._project_reader.session_ids(
+            user_name=self.user_name, project_id=project_id
         )
-        return [row["session_id"] for row in rows]
 
     async def list_session_semantic_participation(self, project_id: str) -> List[dict]:
         """List each open session's boundary for future semantic work."""
 
-        rows = await self.pg.fetch_all(
-            """
-            SELECT session_id, semantic_participation_enabled,
-                   semantic_participation_after_message_id
-            FROM public.sessions
-            WHERE user_name = %(user_name)s
-              AND project_id = %(project_id)s
-              AND status <> 'deleted'
-            ORDER BY created_at ASC
-            """,
-            {"user_name": self.user_name, "project_id": project_id},
+        rows = await self._project_reader.session_participation(
+            user_name=self.user_name, project_id=project_id
         )
         return [
             {
@@ -814,31 +650,16 @@ class ProjectManager:
         """
 
         selected = {session_id for session_id in session_ids if session_id}
+        writer = self._project_writer
         async with self.pg.transaction() as cur:
-            await cur.execute(
-                """
-                SELECT status FROM public.projects
-                WHERE user_name = %s AND project_id = %s
-                FOR UPDATE
-                """,
-                (self.user_name, project_id),
+            status = await writer.lock_project_status(
+                cur, user_name=self.user_name, project_id=project_id
             )
-            project = await cur.fetchone()
-            if project is None or project["status"] != ProjectStatus.ACTIVE.value:
+            if status != ProjectStatus.ACTIVE.value:
                 raise ValueError("Semantic participation requires an active project")
-            await cur.execute(
-                """
-                SELECT session_id, semantic_participation_enabled
-                FROM public.sessions
-                WHERE user_name = %s
-                  AND project_id = %s
-                  AND status <> 'deleted'
-                ORDER BY session_id
-                FOR UPDATE
-                """,
-                (self.user_name, project_id),
+            rows = await writer.lock_session_participation(
+                cur, user_name=self.user_name, project_id=project_id
             )
-            rows = await cur.fetchall()
             available = {str(row["session_id"]) for row in rows}
             unknown = selected.difference(available)
             if unknown:
@@ -851,33 +672,12 @@ class ProjectManager:
                 enabled = session_id in selected
                 if enabled == bool(row["semantic_participation_enabled"]):
                     continue
-                await cur.execute(
-                    """
-                    UPDATE public.sessions
-                    SET semantic_participation_enabled = %s,
-                        semantic_participation_after_message_id = COALESCE(
-                            (
-                                SELECT MAX(message_id)
-                                FROM public.messages
-                                WHERE user_name = %s
-                                  AND project_id = %s
-                                  AND session_id = %s
-                            ),
-                            0
-                        )
-                    WHERE user_name = %s
-                      AND project_id = %s
-                      AND session_id = %s
-                    """,
-                    (
-                        enabled,
-                        self.user_name,
-                        project_id,
-                        session_id,
-                        self.user_name,
-                        project_id,
-                        session_id,
-                    ),
+                await writer.set_session_participation(
+                    cur,
+                    user_name=self.user_name,
+                    project_id=project_id,
+                    session_id=session_id,
+                    enabled=enabled,
                 )
 
         return await self.list_session_semantic_participation(project_id)
@@ -895,14 +695,9 @@ class ProjectManager:
         if not requested:
             return requested
 
-        query = """
-            SELECT project_id, status FROM public.projects
-            WHERE user_name = %(user_name)s AND project_id = ANY(%(requested)s)
-        """
-        rows = await self.pg.fetch_all(
-            query, {"user_name": self.user_name, "requested": requested}
+        stored_projects = await self._project_reader.project_statuses(
+            user_name=self.user_name, project_ids=requested
         )
-        stored_projects = {r["project_id"]: r["status"] for r in rows}
 
         readable_statuses = {ProjectStatus.ACTIVE.value, ProjectStatus.ARCHIVED.value}
         unavailable = []
@@ -934,129 +729,6 @@ class ProjectManager:
             connections=connections, sandbox_profile=sandbox_profile,
             clear_sandbox_profile=clear_sandbox_profile,
         )
-
-    async def add_workspace(
-        self, project_id: str, name: str, *, read_only: bool = False
-    ) -> dict[str, WorkspaceSettings]:
-        """Name a top-level folder as a workspace; raises ValueError for a bad
-        name, a duplicate, a project already at the workspace limit, or a
-        project that is not active."""
-        return await self._mutate_project(
-            self._add_workspace_locked, project_id, name, read_only=read_only,
-        )
-
-    async def update_workspace(
-        self, project_id: str, name: str, changes: dict
-    ) -> dict[str, WorkspaceSettings] | None:
-        """Change some of a workspace's settings; None when it does not exist
-        or the project is not active. Raises ValueError for an unknown setting
-        or a bad value."""
-        return await self._mutate_project(
-            self._update_workspace_locked, project_id, name, changes,
-        )
-
-    async def remove_workspace(
-        self, project_id: str, name: str
-    ) -> dict[str, WorkspaceSettings] | None:
-        """Forget a workspace whose folder holds no documents; None when the
-        project has no workspace by that name or is not active. The folder
-        itself stays."""
-        return await self._mutate_project(self._remove_workspace_locked, project_id, name)
-
-    # The three run under the project mutation lock, so they cannot race a
-    # delete, archive or each other; the updates also require an active project.
-    async def _add_workspace_locked(
-        self, project_id: str, name: str, *, read_only: bool = False
-    ) -> dict[str, WorkspaceSettings]:
-        name = workspace_name(name)
-        settings = WorkspaceSettings(read_only=read_only)
-        limit = (
-            self._config_manager or ConfigManager.get()
-        ).config.developer_settings.documents.max_workspaces_per_project
-        row = await self.pg.fetch_one(
-            """UPDATE public.projects
-               SET workspaces = workspaces || jsonb_build_object(%(name)s, %(settings)s::jsonb),
-                   updated_at = now()
-               WHERE user_name = %(user_name)s AND project_id = %(project_id)s
-                 AND status = 'active'
-                 AND NOT workspaces ? %(name)s
-                 AND (SELECT count(*) FROM jsonb_object_keys(workspaces)) < %(limit)s
-               RETURNING workspaces""",
-            {"user_name": self.user_name, "project_id": project_id, "name": name,
-             "settings": settings.model_dump_json(), "limit": limit},
-        )
-        if row is None:
-            raise ValueError(
-                f"Workspace exists, the project has {limit} already, or it is not active"
-            )
-        return parse_workspaces(row["workspaces"])
-
-    async def _update_workspace_locked(
-        self, project_id: str, name: str, changes: dict
-    ) -> dict[str, WorkspaceSettings] | None:
-        current = (await self._workspaces(project_id)).get(name)
-        if current is None:
-            return None
-        settings = WorkspaceSettings.model_validate({**current.model_dump(), **changes})
-        row = await self.pg.fetch_one(
-            """UPDATE public.projects
-               SET workspaces = jsonb_set(workspaces, ARRAY[%(name)s], %(settings)s::jsonb),
-                   updated_at = now()
-               WHERE user_name = %(user_name)s AND project_id = %(project_id)s
-                 AND status = 'active'
-                 AND workspaces ? %(name)s
-               RETURNING workspaces""",
-            {"user_name": self.user_name, "project_id": project_id, "name": name,
-             "settings": settings.model_dump_json()},
-        )
-        return None if row is None else parse_workspaces(row["workspaces"])
-
-    async def _workspaces(self, project_id: str) -> dict[str, WorkspaceSettings]:
-        row = await self.pg.fetch_one(
-            "SELECT workspaces FROM public.projects WHERE user_name = %s AND project_id = %s",
-            (self.user_name, project_id),
-        )
-        return {} if row is None else parse_workspaces(row["workspaces"])
-
-    async def _remove_workspace_locked(
-        self, project_id: str, name: str
-    ) -> dict[str, WorkspaceSettings] | None:
-        params = {"user_name": self.user_name, "project_id": project_id, "name": name}
-        async with self.pg.transaction() as cur:
-            # Locking the project row first waits out any document insert
-            # still in progress (its foreign key check holds a share lock on
-            # the row) and holds new ones until this commits, so the check
-            # below sees every document. A check in the same statement as the
-            # update would not: it misses an insert not yet committed.
-            await cur.execute(
-                """SELECT workspaces ? %(name)s AS present FROM public.projects
-                   WHERE user_name = %(user_name)s AND project_id = %(project_id)s
-                     AND status = 'active'
-                   FOR UPDATE""",
-                params,
-            )
-            project = await cur.fetchone()
-            if project is None or not project["present"]:
-                return None
-            await cur.execute(
-                """SELECT EXISTS (
-                       SELECT 1 FROM public.project_documents
-                       WHERE project_id = %(project_id)s AND status <> 'deleted'
-                         AND starts_with(relative_path, %(name)s || '/')
-                   ) AS has_documents""",
-                params,
-            )
-            if (await cur.fetchone())["has_documents"]:
-                raise WorkspaceConflictError(f"Workspace '{name}' still has documents")
-            await cur.execute(
-                """UPDATE public.projects
-                   SET workspaces = workspaces - %(name)s, updated_at = now()
-                   WHERE user_name = %(user_name)s AND project_id = %(project_id)s
-                   RETURNING workspaces""",
-                params,
-            )
-            row = await cur.fetchone()
-        return parse_workspaces(row["workspaces"])
 
     async def _mutate_project(self, operation, *args, **kwargs):
         """Keep admission excluded until an already-started mutation settles."""
@@ -1120,35 +792,18 @@ class ProjectManager:
                 del self.active_projects[project_id]
 
         if allowed_projects is not None or col_values:
+            writer = self._project_writer
             async with self.pg.transaction() as cur:
                 if allowed_projects is not None:
-                    await cur.execute(
-                        "DELETE FROM public.project_read_scopes "
-                        "WHERE user_name = %(user_name)s "
-                        "AND project_id = %(project_id)s",
-                        {"user_name": self.user_name, "project_id": project_id},
+                    await writer.replace_read_scopes(
+                        cur,
+                        user_name=self.user_name,
+                        project_id=project_id,
+                        readable_project_ids=validated_allowed,
                     )
-                    for allowed_id in validated_allowed:
-                        await cur.execute(
-                            """
-                            INSERT INTO public.project_read_scopes (
-                                user_name, project_id, readable_project_id
-                            )
-                            VALUES (%(user_name)s, %(project_id)s, %(readable)s)
-                            """,
-                            {
-                                "user_name": self.user_name,
-                                "project_id": project_id,
-                                "readable": allowed_id,
-                            },
-                        )
-
                 if col_values:
-                    fields = ", ".join(f"{column} = %s" for column in col_values)
-                    await cur.execute(
-                        f"UPDATE public.projects SET {fields}, updated_at = now()"
-                        " WHERE user_name = %s AND project_id = %s",
-                        [*col_values.values(), self.user_name, project_id],
+                    await writer.update_columns(
+                        cur, user_name=self.user_name, project_id=project_id, values=col_values
                     )
 
         return await self.get_project(project_id)
@@ -1176,14 +831,10 @@ class ProjectManager:
             await active_state.shutdown()
             del self.active_projects[project_id]
 
-        query = "UPDATE public.projects SET status = %(status)s, archived_at = now(), updated_at = now() WHERE user_name = %(user_name)s AND project_id = %(project_id)s"
-        await self.pg.execute(
-            query,
-            {
-                "status": ProjectStatus.ARCHIVED.value,
-                "user_name": self.user_name,
-                "project_id": project_id,
-            },
+        await self._project_writer.archive(
+            user_name=self.user_name,
+            project_id=project_id,
+            status=ProjectStatus.ARCHIVED.value,
         )
         await self._stop_project_services(project_id)
         logger.info(f"Archived project {project_id} with knowledge retained")
@@ -1202,14 +853,10 @@ class ProjectManager:
         if meta["status"] == ProjectStatus.ACTIVE.value:
             return meta
 
-        query = "UPDATE public.projects SET status = %(status)s, archived_at = NULL, updated_at = now() WHERE user_name = %(user_name)s AND project_id = %(project_id)s"
-        await self.pg.execute(
-            query,
-            {
-                "status": ProjectStatus.ACTIVE.value,
-                "user_name": self.user_name,
-                "project_id": project_id,
-            },
+        await self._project_writer.reactivate(
+            user_name=self.user_name,
+            project_id=project_id,
+            status=ProjectStatus.ACTIVE.value,
         )
         logger.info(f"Reactivated project {project_id}")
         return await self.get_project(project_id)
