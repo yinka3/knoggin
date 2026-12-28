@@ -340,6 +340,9 @@ async def _person(pg, entity_id, name, entity_type="Person"):
     )
 
 
+@pytest.mark.storage
+@pytest.mark.requires_postgres
+@pytest.mark.no_network
 async def test_a_shorter_form_of_a_name_is_a_duplicate_candidate(real_postgres_client):
     pg = real_postgres_client
     await _person(pg, 2, "Priya Raman")
