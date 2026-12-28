@@ -27,14 +27,16 @@ from core.knowledge.documents.constants import (
 )
 from core.knowledge.documents.extraction import (
     DocumentChunk,
-    code_chunking_fingerprints,
-    embedding_text,
     extract_and_split_docling_document,
     extract_and_split_document,
     locator_repair_fingerprints,
 )
 from core.knowledge.documents.filesystem import ProjectFilesystem
 from core.knowledge.documents.policy import DocumentIndexPolicy
+from core.knowledge.documents.splitting import (
+    code_chunking_fingerprints,
+    embedding_text,
+)
 from core.knowledge.embedding_service import EmbeddingService
 from infrastructure.background_work import (
     BackgroundWorkCoordinator,

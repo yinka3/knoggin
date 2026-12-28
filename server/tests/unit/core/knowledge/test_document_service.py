@@ -30,6 +30,9 @@ from core.knowledge.documents import (
 from core.knowledge.documents import (
     extraction as extraction_module,
 )
+from core.knowledge.documents import (
+    splitting as splitting_module,
+)
 from core.knowledge.documents.constants import document_extension
 from core.knowledge.documents.filesystem import (
     ProjectFilesystem,
@@ -3028,7 +3031,7 @@ async def test_delete_document_tombstones_metadata_and_removes_chunks_and_bytes(
         def split_text(self, text):
             return [text]
 
-    monkeypatch.setattr(extraction_module, "SentenceSplitter", OneChunkSplitter)
+    monkeypatch.setattr(splitting_module, "SentenceSplitter", OneChunkSplitter)
     first = await service.add_document(
         content=b"same content",
         original_name="notes.txt",
@@ -4912,7 +4915,7 @@ def test_a_long_comment_block_stays_out_of_the_method_below_it():
 
 
 def test_code_snapshots_carry_the_chunking_revision_only_where_it_applies():
-    fingerprints = extraction_module.code_chunking_fingerprints()
+    fingerprints = splitting_module.code_chunking_fingerprints()
     assert {".ts", ".tsx", ".js", ".jsx", ".java", ".cs", ".cpp", ".hpp", ".rs"} <= set(fingerprints)
     assert not {".py", ".go", ".c", ".h", ".zig", ".md"} & set(fingerprints)
     ts = extraction_module._exact_text_snapshot("class A {}\n", ".ts")

@@ -73,10 +73,7 @@ from .constants import (
     SENSITIVE_FILE_PATTERNS,
     document_extension,
 )
-from .extraction import (
-    csv_data_rows,
-    is_code_extension,
-)
+from .extraction import is_code_extension
 from .filesystem import ProjectFilesystem, ProjectFilesystemFactory, _MutationLease
 from .indexer import DocumentIndexer
 from .policy import DocumentIndexPolicy
@@ -86,6 +83,7 @@ from .scanning import (
     matches_pattern,
     normalize_relative_path,
 )
+from .splitting import csv_data_rows
 
 BlockingRunner = Callable[..., Awaitable[Any]]
 _RECONCILIATION_MAX_FILES = 10_000

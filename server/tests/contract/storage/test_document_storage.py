@@ -8,9 +8,9 @@ from core.knowledge.db.readers.document_reader import DocumentReader
 from core.knowledge.db.writers.document_writer import DocumentWriter
 from core.knowledge.documents.extraction import (
     DocumentParseSnapshot,
-    code_chunking_fingerprints,
     locator_repair_fingerprints,
 )
+from core.knowledge.documents.splitting import code_chunking_fingerprints
 
 
 def _snapshot(

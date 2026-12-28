@@ -9,6 +9,7 @@ from pypdf import PdfReader, PdfWriter
 
 from common.exceptions import DependencyError
 from core.knowledge.documents import extraction as extraction_module
+from core.knowledge.documents import splitting as splitting_module
 from core.knowledge.documents.extraction import (
     DocumentChunk,
     DocumentParseSnapshot,
@@ -74,7 +75,7 @@ def test_document_index_ignores_malformed_parser_regions_and_keeps_new_ocr_cells
 )
 def test_notebook_split_rejects_incomplete_serialized_cells(serialized, message):
     with pytest.raises(ValueError, match=message):
-        extraction_module._split_notebook(serialized)
+        splitting_module._split_notebook(serialized)
 
 
 @pytest.mark.unit
