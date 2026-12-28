@@ -10,6 +10,7 @@ from common.exceptions import EpisodeEditConflictError
 from common.utils.lifecycle import settle_owned_task
 
 from contracts.episodes import EditEpisode
+from core.knowledge.episodes.policy import EpisodeGenerationPolicy
 from project_lease import project_runtime
 from routes.project_settings import _error, _json, _project_error
 
@@ -152,9 +153,60 @@ async def edit_episode(request):
                          "user_modified": True, "updated_at": updated_at.isoformat()})
 
 
+async def regenerate_episode(request):
+    """Write an Episode's narrative again from its source messages.
+
+    One model call, and nothing is saved: the reply is a draft with the
+    Episode's ``updated_at``, which the user can save through the edit route.
+    """
+
+    runtime = request.app.state.runtime
+    project_id = request.path_params["project_id"]
+    # A draft is for an edit, which an archived project refuses.
+    if error := await _project_error(runtime, project_id, write=True):
+        return error
+    settings = runtime.config_manager.config.developer_settings.jobs.episode
+    policy = EpisodeGenerationPolicy.capture(settings=settings)
+    async with project_runtime(runtime, project_id) as project:
+        episode = await _episode(runtime, project_id, request.path_params["episode_id"])
+        if episode is None:
+            return _error("episode_not_found", "Episode not found", 404)
+        sources = await runtime.resources.knowledge_store.get_project_episode_source_messages(
+            episode.episode_id, user_name=runtime.sessions.user_name,
+            project_id=project_id, visible_project_ids=[project_id],
+        )
+        if not sources:
+            return _error(
+                "episode_has_no_sources",
+                "Every source message of this Episode was forgotten",
+                409,
+            )
+        draft = await project.project_semantic_processor.episode_generator.regenerate(
+            user_name=runtime.sessions.user_name, project_id=project_id,
+            messages=[dict(row) for row in sources], policy=policy,
+        )
+    # Blank list items would fail the edit route, so they are dropped here.
+    fields = {"summary": draft.summary.strip()} | {
+        name: [item.strip() for item in getattr(draft, name) if item.strip()]
+        for name in ("new_developments", "updates", "unresolved")
+    }
+    return JSONResponse({
+        "episode_id": episode.episode_id,
+        "expected_updated_at": episode.updated_at.isoformat(),
+        "draft": fields,
+        "narrative_chars": sum(map(len, (
+            fields["summary"], *fields["new_developments"], *fields["updates"],
+            *fields["unresolved"],
+        ))),
+        "max_narrative_chars": settings.max_narrative_chars,
+        "source_count": len(sources),
+    })
+
+
 routes = [
     Route("/v1/projects/{project_id}/episodes", list_episodes, methods=["GET"]),
     Route("/v1/projects/{project_id}/episodes/{episode_id}", get_episode, methods=["GET"]),
     Route("/v1/projects/{project_id}/episodes/{episode_id}", edit_episode, methods=["PUT"]),
     Route("/v1/projects/{project_id}/episodes/{episode_id}/sources", episode_sources, methods=["GET"]),
+    Route("/v1/projects/{project_id}/episodes/{episode_id}/regenerate", regenerate_episode, methods=["POST"]),
 ]

@@ -153,3 +153,109 @@ def test_episode_browse_and_source_expansion_are_project_scoped(monkeypatch, tmp
         "user_name": "ada", "project_id": "p1",
         "visible_project_ids": ["p1"], "limit": 20,
     }
+
+
+def test_episode_regeneration_returns_a_draft_and_saves_nothing(monkeypatch, tmp_path):
+    from common.schema.episode.generation import LLMEpisodeRegeneration
+    from common.schema.settings import EpisodeSettings
+
+    updated_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    episode = SimpleNamespace(
+        episode_id="episode-1", project_id="project-1", summary="Before",
+        new_developments=[], updates=[], unresolved=[], user_modified=False,
+        created_at=updated_at, updated_at=updated_at,
+    )
+    sources = {"episode-1": [
+        {"message_id": 1, "session_id": "chat-1", "role": "user",
+         "content": "I moved to Denver.", "timestamp_ms": 1000},
+    ], "episode-2": []}
+    calls = []
+    leases = set()
+
+    class Generator:
+        async def regenerate(self, **request):
+            assert leases
+            calls.append(request)
+            return LLMEpisodeRegeneration(
+                summary=" Ada moved to Denver. ", new_developments=["Moved", " "],
+                updates=[], unresolved=["Find a dentist"],
+            )
+
+    class Projects:
+        status = "active"
+
+        async def get_project(self, project_id):
+            return {"status": self.status} if project_id == "project-1" else None
+
+        async def acquire_project_for_session(self, project_id, lease_id):
+            leases.add(lease_id)
+            return SimpleNamespace(
+                project_semantic_processor=SimpleNamespace(episode_generator=Generator())
+            )
+
+        async def release_project_for_session(self, project_id, lease_id, **_options):
+            leases.remove(lease_id)
+
+    class Store:
+        async def get_project_episode(self, episode_id, **kwargs):
+            return (
+                SimpleNamespace(**{**vars(episode), "episode_id": episode_id})
+                if episode_id in sources else None
+            )
+
+        async def get_project_episode_source_messages(self, episode_id, **kwargs):
+            return sources[episode_id]
+
+        async def edit_episode(self, **kwargs):
+            raise AssertionError("regeneration must not save")
+
+    projects = Projects()
+
+    async def start(**_kwargs):
+        async def shutdown():
+            pass
+
+        return SimpleNamespace(
+            projects=projects, resources=SimpleNamespace(knowledge_store=Store()),
+            sessions=SimpleNamespace(user_name="ada"),
+            config_manager=SimpleNamespace(config=SimpleNamespace(
+                developer_settings=SimpleNamespace(jobs=SimpleNamespace(
+                    episode=EpisodeSettings()
+                ))
+            )), shutdown=shutdown,
+        )
+
+    monkeypatch.setattr("app.ApplicationRuntime.start", start)
+    app = create_app(user_name="ada", config_dir=tmp_path)
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                base = "/v1/projects/project-1/episodes"
+                drafted = await client.post(f"{base}/episode-1/regenerate")
+                assert drafted.status_code == 200
+                body = drafted.json()
+                assert body["draft"] == {
+                    "summary": "Ada moved to Denver.", "new_developments": ["Moved"],
+                    "updates": [], "unresolved": ["Find a dentist"],
+                }
+                assert body["expected_updated_at"] == updated_at.isoformat()
+                assert body["narrative_chars"] == len("Ada moved to Denver.MovedFind a dentist")
+                assert body["max_narrative_chars"] == EpisodeSettings().max_narrative_chars
+                assert body["source_count"] == 1
+                assert calls[0]["messages"][0]["content"] == "I moved to Denver."
+                assert calls[0]["policy"].max_narrative_chars == body["max_narrative_chars"]
+
+                empty = await client.post(f"{base}/episode-2/regenerate")
+                assert empty.status_code == 409
+                assert empty.json()["error"]["code"] == "episode_has_no_sources"
+                missing = await client.post(f"{base}/episode-9/regenerate")
+                assert missing.status_code == 404
+                projects.status = "archived"
+                archived = await client.post(f"{base}/episode-1/regenerate")
+                assert archived.json()["error"]["code"] == "project_archived"
+                assert len(calls) == 1 and not leases
+
+    asyncio.run(exercise())

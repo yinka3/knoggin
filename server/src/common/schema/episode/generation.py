@@ -180,6 +180,15 @@ _EVENT = TypeAdapter(LLMEpisodeEvent)
 _PROPOSAL = TypeAdapter(LLMEpisodeDecision)
 
 
+class LLMEpisodeRegeneration(StructuredLLMOutput):
+    """One Episode narrative written again from its source messages."""
+
+    summary: str = Field(..., min_length=1)
+    new_developments: List[str] = Field(default_factory=list)
+    updates: List[str] = Field(default_factory=list)
+    unresolved: List[str] = Field(default_factory=list)
+
+
 class LLMEpisodeForgetRewrite(StructuredLLMOutput):
     """One Episode narrative rewritten without what the user asked to forget."""
 

@@ -55,6 +55,11 @@ PIPELINE_PROMPTS: Dict[str, PromptDefinition] = {
         "Repair Episode Narrative",
         frozenset({"user_name", "max_narrative_chars"}),
     ),
+    "regenerate_episode": PromptDefinition(
+        "prompts/episode.md",
+        "Regenerate Episode",
+        frozenset({"user_name", "prompt_narrative_chars"}),
+    ),
     "forget_episode_content": PromptDefinition(
         "prompts/episode.md",
         "Forget Episode Content",

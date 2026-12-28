@@ -363,3 +363,36 @@ async def test_narrative_repair_keeps_the_original_events_unchanged():
     episode = build.final_episodes[0]
     assert episode.summary == "Repaired prose."
     assert [event.what for event in episode.events] == ["Ada bought a smoker"]
+
+
+@pytest.mark.no_network
+async def test_regeneration_writes_one_record_from_the_sources_and_embeds_nothing():
+    from common.schema.episode.generation import LLMEpisodeRegeneration
+
+    draft = LLMEpisodeRegeneration(summary="Ada moved to Denver.", updates=["Moved"])
+    llm = _ScriptedLLM([draft])
+    embeddings = _RecordingEmbeddingService()
+    generator = EpisodeGenerator(llm=llm, embedding_service=embeddings)
+    policy = EpisodeGenerationPolicy.capture(settings=EpisodeSettings())
+
+    result = await generator.regenerate(
+        user_name="Ada",
+        project_id="project-1",
+        messages=[
+            {"message_id": 7, "session_id": "s", "role": "assistant",
+             "content": "Noted.", "timestamp_ms": 2, "user_msg_id": 6},
+            {"message_id": 6, "session_id": "s", "role": "user",
+             "content": "I moved to Denver.", "timestamp_ms": 1},
+        ],
+        policy=policy,
+    )
+
+    assert result is draft
+    [call] = llm.calls
+    assert call["response_model"] is LLMEpisodeRegeneration
+    assert call["temperature"] == 0.0
+    assert "write one episodic-memory record for Ada again" in call["system"]
+    assert str(policy.prompt_narrative_chars) in call["system"]
+    # The same catalog the Episode was built from, in sent order.
+    assert call["user"].index("I moved to Denver.") < call["user"].index("Noted.")
+    assert embeddings.calls == []

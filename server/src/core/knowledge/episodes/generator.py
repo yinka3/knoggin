@@ -13,6 +13,7 @@ from loguru import logger
 
 from common.schema.episode.generation import (
     LLMEpisodeForgetRewrite,
+    LLMEpisodeRegeneration,
     LLMEpisodeWindowDecision,
 )
 from common.schema.episode.models import EpisodeNarrativeLimitError
@@ -29,6 +30,7 @@ from core.knowledge.episodes.prompts import (
     get_episode_forget_prompt,
     get_episode_generation_prompt,
     get_episode_narrative_repair_prompt,
+    get_episode_regeneration_prompt,
 )
 
 ResponseT = TypeVar("ResponseT")
@@ -170,6 +172,37 @@ class EpisodeGenerator:
                     )
                 )
         return build
+
+    async def regenerate(
+        self,
+        *,
+        user_name: str,
+        project_id: str,
+        messages: list[dict[str, object]],
+        policy: EpisodeGenerationPolicy,
+    ) -> LLMEpisodeRegeneration:
+        """Write one Episode's narrative again from its source messages.
+
+        One model call, nothing saved: the caller shows the draft, and the
+        user saves it as an Episode edit, which embeds it.
+        """
+
+        if self.llm is None:
+            raise RuntimeError("EpisodeGenerator requires an LLM")
+        build = self.build_for_messages(
+            project_id=project_id, messages=messages, policy=policy
+        )
+        with diagnostic_scope(
+            user_name=user_name, project_id=project_id, episode_build_id=build.build_id,
+        ):
+            return await self.llm.generate_structured(
+                response_model=LLMEpisodeRegeneration,
+                system=get_episode_regeneration_prompt(
+                    user_name, prompt_narrative_chars=policy.prompt_narrative_chars,
+                ),
+                user=build.evidence_brief(),
+                temperature=0.0,
+            )
 
     async def rewrite_without(
         self,

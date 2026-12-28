@@ -202,6 +202,16 @@ asked for it (shown in `/follow-ups`):
   `domain_version_conflict`; entities are shared, so a chat open in any
   project returns `projects_busy` with `active_project_ids`. Archived
   projects can preview but not apply.
+- **Regenerating an Episode:** `POST /v1/projects/{id}/episodes/{episode_id}/regenerate`
+  writes the Episode's narrative again from its source messages, in one
+  extraction-model call, and saves nothing. The reply has the `draft`
+  (`summary`, `new_developments`, `updates`, `unresolved`), its
+  `narrative_chars` against `max_narrative_chars`, and the Episode's
+  `updated_at` as `expected_updated_at`. To keep it, `PUT` the Episode with
+  the draft and that `expected_updated_at`, as for any edit; trim it first if
+  it is over the limit. Forgotten messages are left out; an Episode with none
+  left returns `episode_has_no_sources` (409). Events and the graph are not
+  rebuilt.
 - **Context history:** `GET /v1/projects/{id}/context/revisions` lists
   Context's revisions, newest first (`limit` up to 200; pass `next_before` as
   `before` for the next page). Each says what made it in `change`:
