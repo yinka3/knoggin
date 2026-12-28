@@ -65,6 +65,11 @@ PIPELINE_PROMPTS: Dict[str, PromptDefinition] = {
         "Update Context",
         frozenset({"user_name"}),
     ),
+    "check_context_additions": PromptDefinition(
+        "prompts/context.md",
+        "Check Context Additions",
+        frozenset({"user_name"}),
+    ),
     "maintain_context": PromptDefinition(
         "prompts/context.md",
         "Maintain Context",

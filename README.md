@@ -136,7 +136,7 @@ Knoggin works with any OpenAI-compatible server, such as Ollama, LM Studio, or v
 2. Choose models in the `llm` settings, either through `PATCH /v1/settings/llm` or in `knoggin.yml`. Knoggin uses a separate model for each kind of work, so you can match each one to the job:
 
    - `agent_model` answers your questions and calls tools. It needs tool-calling support (for example Qwen 2.5/3 or Llama 3.1 and later), and a stronger model gives better answers.
-   - `extraction_model` builds memory in the background: Episodes, Context updates, and relationships. It runs often, so a smaller, faster model is usually a good trade.
+   - `extraction_model` builds memory in the background: Episodes, Context updates, and relationships. It runs often, so a smaller, faster model is usually a good trade. After each Context update it also checks every new block against the blocks already in its section. When the new block is a newer state of one ("Moved to Denver" beside "Lives in Boston"), the old block is replaced instead of kept beside it. That costs one small call for each update that adds such a block; set `developer_settings.ingestion.context.check_additions: false` to turn it off, or `check_model` to use another model.
    - `merge_model` gives advice when you review possible duplicate entities. It runs rarely, so a stronger model costs little.
 
    ```yaml

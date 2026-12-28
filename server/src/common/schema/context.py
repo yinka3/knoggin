@@ -478,3 +478,52 @@ class LLMContextMaintenance(StructuredLLMOutput):
     @classmethod
     def normalize_summary(cls, value: object) -> object:
         return value[:2_000] if isinstance(value, str) else value
+
+
+_NEW_BLOCK_REF = re.compile(r"N[1-9][0-9]*$")
+
+
+class ContextAdditionCheck(ConfigModel):
+    """Whether one newly added block is a newer state of an existing one."""
+
+    new: str
+    replaces: LocalContextBlockReference | None = None
+    markdown: str | None = Field(default=None, max_length=50_000)
+
+    @field_validator("new", mode="before")
+    @classmethod
+    def require_new_handle(cls, value: object) -> object:
+        if isinstance(value, dict):  # some models wrap every handle
+            value = value.get("handle")
+        if not isinstance(value, str) or not _NEW_BLOCK_REF.fullmatch(value.strip()):
+            raise ValueError("new must be a handle of the form N1, N2, ...")
+        return value.strip()
+
+    @field_validator("markdown", mode="before")
+    @classmethod
+    def blank_is_none(cls, value: object) -> object:
+        return value if not isinstance(value, str) or value.strip() else None
+
+
+_ADDITION_CHECK = TypeAdapter(ContextAdditionCheck)
+
+
+class LLMContextAdditionChecks(StructuredLLMOutput):
+    """One decision per newly added block; a malformed one is dropped alone."""
+
+    checks: list[ContextAdditionCheck] = Field(default_factory=list, max_length=64)
+
+    @field_validator("checks", mode="before")
+    @classmethod
+    def keep_valid_checks(cls, values: object) -> object:
+        if not isinstance(values, list):
+            return values
+        kept = []
+        for value in values:
+            try:
+                kept.append(_ADDITION_CHECK.validate_python(value))
+            except ValidationError as exc:
+                logger.warning(
+                    "Dropped malformed Context addition check: {}", exc.errors()[0]["msg"]
+                )
+        return kept

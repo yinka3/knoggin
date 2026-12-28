@@ -65,6 +65,14 @@ class ContextSettings(ConfigModel):
     # user-stated rules a change triggers.
     update_model: str | None = None
     maintenance_model: str | None = None
+    # After each update, a block it added to a section that already has
+    # blocks is checked against them: when it is a newer state of one, the
+    # add becomes a replace, so the old fact does not stay beside the new.
+    # One small call per window that adds such a block; check_model defaults
+    # to the extraction model, and check_candidates caps the blocks shown.
+    check_additions: bool = True
+    check_model: str | None = None
+    check_candidates: int = Field(12, ge=1, le=100)
     # The size Context is kept under. The update is told how full it is.
     max_tokens: int = Field(40_000, ge=1_000, le=1_000_000)
     # Episodes from earlier windows the update reads as background.

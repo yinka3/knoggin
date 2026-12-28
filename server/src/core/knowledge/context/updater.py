@@ -26,6 +26,7 @@ from common.schema.context import (
 from common.schema.episode.models import EpisodeCard
 from common.utils.time_utils import local_time, user_zone, zone_name
 from core.agent.prompt_budget import token_count
+from core.knowledge.context.addition_check import ContextAdditionChecker
 from core.knowledge.context.models import ContextBlockSupport, ContextMaterialization
 from core.knowledge.context.prompts import get_context_update_prompt
 from core.knowledge.context.render import (
@@ -217,6 +218,12 @@ class ContextUpdateBuild:
                 raise ValueError("Context source evidence is outside its frozen assistant message")
             seen_sources.add(source_id)
             self._source_by_handle[f"S{index}"] = _SourceEvidence(source_id, parent)
+
+    @property
+    def context_blocks(self) -> dict[str, ContextBlockRecord]:
+        """Current Context blocks by the C handles the model sees."""
+
+        return dict(self._context_block_by_handle)
 
     def evidence_brief(self) -> str:
         """Render complete source catalogs without exposing durable identifiers."""
@@ -535,9 +542,16 @@ def _episode_date(episode: EpisodeCard, zone: tzinfo) -> str:
 class ContextUpdater:
     """Call the Context LLM once, then validate before any durable write."""
 
-    def __init__(self, *, llm: StructuredGenerator | None, model: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        llm: StructuredGenerator | None,
+        model: str | None = None,
+        addition_checker: ContextAdditionChecker | None = None,
+    ) -> None:
         self._llm = llm
         self._model = model
+        self._addition_checker = addition_checker
 
     async def update(
         self,
@@ -570,6 +584,10 @@ class ContextUpdater:
             temperature=0.0,
             model=self._model,
         )
+        if self._addition_checker is not None:
+            output, _replaced = await self._addition_checker.check(
+                user_name=user_name, output=output, blocks=build.context_blocks
+            )
         result = build.apply(output)
         for reason in result.rejected_operations:
             logger.warning("Dropped invalid Context operation: {}", reason)

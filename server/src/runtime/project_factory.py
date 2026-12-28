@@ -21,6 +21,7 @@ from core.ingestion.project_semantic_processor import ProjectSemanticProcessor
 from core.ingestion.relationship_extractor import RelationshipExtractor
 from core.ingestion.semantic_window_admission import SemanticWindowAdmission
 from core.ingestion.text_processor import TextProcessor
+from core.knowledge.context.addition_check import ContextAdditionChecker
 from core.knowledge.context.maintainer import ContextMaintainer
 from core.knowledge.context.projection import ContextProjection
 from core.knowledge.context.updater import ContextUpdater
@@ -325,6 +326,15 @@ class ProjectRuntimeFactory:
             context_updater=ContextUpdater(
                 llm=resources.llm_service,
                 model=developer_settings.ingestion.context.update_model,
+                addition_checker=(
+                    ContextAdditionChecker(
+                        llm=resources.llm_service,
+                        model=developer_settings.ingestion.context.check_model,
+                        max_candidates=developer_settings.ingestion.context.check_candidates,
+                    )
+                    if developer_settings.ingestion.context.check_additions
+                    else None
+                ),
             ),
             context_maintainer=ContextMaintainer(
                 llm=resources.llm_service,
