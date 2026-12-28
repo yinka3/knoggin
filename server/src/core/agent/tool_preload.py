@@ -75,8 +75,9 @@ TOOL_GROUPS: dict[str, tuple[str, frozenset[str]]] = {
         }),
     ),
     "activity": (
-        "what someone has been doing lately, or things the user did, by date: "
-        "trips, purchases, meetings, events",
+        "catching up on someone or something: what a person, group or project has "
+        "been up to or doing lately; or what the user did or what happened on given "
+        "dates: trips, purchases, meetings, events",
         frozenset({"get_entity_recent_activity", "list_events"}),
     ),
     "maintenance": (
