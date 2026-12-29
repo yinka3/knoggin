@@ -66,6 +66,7 @@ from core.knowledge.entity.identity_reassignment_writer import (
 from core.knowledge.evidence_service import EvidenceService
 from core.knowledge.maintenance.maintenance_impact import MaintenanceImpactPlanner
 from core.knowledge.maintenance.maintenance_reviews import (
+    CONTEXT_NOTE_CHANGE_KIND,
     EntityContextChangePlan,
     IdentityReassignmentPlan,
     MaintenanceReviewDetail,
@@ -399,6 +400,39 @@ class ProjectMaintenanceService:
         return await self._maintenance_reviews.list(
             user_name=self.user_name,
             project_id=project_id,
+        )
+
+    async def list_context_note_proposals(self, project_id: str):
+        """Open proposals to change the user's own Context notes, oldest first."""
+
+        reviews = await self.list_maintenance_reviews(project_id)
+        return sorted(
+            (
+                review for review in reviews
+                if review.kind == CONTEXT_NOTE_CHANGE_KIND and review.status == "open"
+            ),
+            key=lambda review: (review.created_at is None, review.created_at),
+        )
+
+    async def get_context_note_proposal(self, project_id: str, review_id: str):
+        await self._require_domain_project(project_id, allow_archived=True)
+        review = await self._maintenance_reviews.get(
+            review_id, user_name=self.user_name, project_id=project_id
+        )
+        if review is None or review.kind != CONTEXT_NOTE_CHANGE_KIND:
+            return None
+        return review
+
+    async def close_context_note_proposal(
+        self, project_id: str, review_id: str, *, status: str, reason: str
+    ):
+        """Record that the user accepted (applied) or declined (dismissed) a
+        proposal, or that its note changed first (stale)."""
+
+        await self._require_domain_project(project_id, allow_archived=status == "stale")
+        return await self._maintenance_reviews.transition(
+            review_id, user_name=self.user_name, project_id=project_id,
+            status=status, actor=self.user_name, reason=reason,
         )
 
     async def flag_jev_entity_context_decision(

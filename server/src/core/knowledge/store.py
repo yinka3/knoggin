@@ -12,7 +12,11 @@ from common.schema.context import (
     ContextSnapshot,
 )
 from common.schema.episode.models import Episode, EpisodeCard, EpisodeNarrative
-from common.schema.evidence import EvidenceBundle, EvidenceTraversalLimits
+from common.schema.evidence import (
+    EvidenceBundle,
+    EvidencePointer,
+    EvidenceTraversalLimits,
+)
 from common.schema.semantic_window import (
     SemanticWindowClaimResult,
     SemanticWindowMessage,
@@ -52,6 +56,7 @@ from core.knowledge.db.writers.entity_reclassification_writer import (
 from core.knowledge.db.writers.episode_writer import EpisodeWriter
 from core.knowledge.db.writers.forget_writer import ForgetWriter
 from core.knowledge.db.writers.graph_writer import GraphWriter
+from core.knowledge.db.writers.maintenance_review_writer import MaintenanceReviewWriter
 from core.knowledge.db.writers.message_lifecycle_writer import (
     ExchangeClosure,
     MessageAcceptance,
@@ -75,6 +80,11 @@ from core.knowledge.episodes.embedding import (
     encode_episode_embedding_texts,
 )
 from core.knowledge.evidence_service import EvidenceService
+from core.knowledge.maintenance.maintenance_reviews import (
+    CONTEXT_NOTE_CHANGE_KIND,
+    ContextNoteChangePlan,
+    MaintenanceReview,
+)
 from infrastructure.postgres_client import PostgresClient
 
 
@@ -117,6 +127,7 @@ class KnowledgeStore:
         self._semantic_commit_writer = SemanticCommitWriter(self._postgres_client)
         self._entity_reader = EntityReader(self._postgres_client)
         self._forget_reader = ForgetReader(self._postgres_client)
+        self._maintenance_review_writer = MaintenanceReviewWriter(self._postgres_client)
         self._evidence_service = EvidenceService(
             EvidenceTraversalReader(self._postgres_client)
         )
@@ -195,6 +206,60 @@ class KnowledgeStore:
 
     async def forget_on_request(self, **kwargs):
         return await self._message_lifecycle_writer.forget_on_request(**kwargs)
+
+    async def open_context_note_proposal(
+        self, *, user_name: str, project_id: str, proposal
+    ) -> MaintenanceReview:
+        """Ask the user about a chat's change to one of their notes.
+
+        An earlier open proposal for the same note gives way to this one.
+        Opening the same proposal again, as a retried window does, returns
+        the stored one.
+        """
+
+        plan = ContextNoteChangePlan(
+            block_id=proposal.block_id,
+            section_key=proposal.section_key,
+            markdown=proposal.markdown,
+        )
+        refs = [
+            EvidencePointer(kind="context_block", identifier=str(proposal.block_id)),
+            *(
+                EvidencePointer(kind="message", identifier=str(message_id))
+                for message_id in dict.fromkeys(item[0] for item in proposal.messages)
+            ),
+        ]
+        reasoning = (
+            "A newer chat suggests removing this note."
+            if proposal.markdown is None
+            else "A newer chat suggests changing this note."
+        )
+        async with self._postgres_client.transaction() as cur:
+            review = await self._maintenance_review_writer.open(
+                user_name=user_name, scope="project", project_id=project_id,
+                kind=CONTEXT_NOTE_CHANGE_KIND, reasoning=reasoning,
+                proposed_plan=plan, evidence_refs=refs,
+                expected_state={
+                    "block_id": str(proposal.block_id),
+                    "content_hash": proposal.current_hash,
+                    "current_markdown": proposal.current_markdown,
+                },
+                dedupe_key=str(proposal.block_id), cur=cur,
+            )
+            await cur.execute(
+                """SELECT review_id FROM public.maintenance_reviews
+                   WHERE user_name = %s AND project_id = %s AND kind = %s
+                     AND dedupe_key = %s AND status = 'open' AND review_id <> %s""",
+                (user_name, project_id, CONTEXT_NOTE_CHANGE_KIND,
+                 str(proposal.block_id), review.review_id),
+            )
+            for row in await cur.fetchall():
+                await self._maintenance_review_writer.transition(
+                    row["review_id"], user_name=user_name, project_id=project_id,
+                    status="stale", reason="A newer chat proposed another change",
+                    cur=cur,
+                )
+        return review
 
     async def get_forget_cleanup_work(self, **kwargs) -> dict:
         return await self._forget_reader.get_forget_cleanup_work(**kwargs)

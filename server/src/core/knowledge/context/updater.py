@@ -31,6 +31,7 @@ from core.knowledge.context.models import ContextBlockSupport, ContextMaterializ
 from core.knowledge.context.prompts import get_context_update_prompt
 from core.knowledge.context.render import (
     apply_context_edits,
+    normalize_block_markdown,
     render_context_model_input,
 )
 
@@ -68,6 +69,21 @@ class ContextUpdateResult:
     # Reasons for model operations that failed validation and were dropped.
     rejected_operations: tuple[str, ...] = ()
     forget_requests: tuple[ForgetRequest, ...] = ()
+    # Changes to the user's own notes, which wait for the user to accept.
+    note_proposals: tuple["NoteProposal", ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class NoteProposal:
+    """A chat's change to one of the user's own Context notes, for the user
+    to accept or decline. ``markdown`` is None when the chat removes it."""
+
+    block_id: UUID
+    section_key: str
+    markdown: str | None
+    current_markdown: str
+    current_hash: str
+    messages: tuple[tuple[int, str], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,13 +312,25 @@ class ContextUpdateBuild:
         resolved_operations: list[ContextEditBase] = []
         evidence_by_operation: list[_ResolvedEvidence] = []
         rejected: list[str] = []
+        forget_requests = self._resolve_forget(output, rejected)
+        forgotten_blocks = {
+            block_id for request in forget_requests for block_id in request.block_ids
+        }
+        proposals: dict[UUID, NoteProposal] = {}
         for operation in output.operations:
             # One invalid model operation must not discard the valid ones or
             # fail the whole window. Trial-apply with the kept operations so
             # the edit rules stay owned by apply_context_edits.
             try:
+                operation = self._replace_of_unknown_block_as_add(operation)
                 evidence = self._resolve_evidence(operation)
                 operation = _require_user_quote(operation, evidence)
+                routed = self._route_note_change(
+                    operation, evidence, forgotten_blocks, proposals
+                )
+                if routed is None:
+                    continue
+                operation = routed
                 self._reject_stale_target(operation, evidence)
                 resolved = self._with_derived_source_time(operation, evidence)
                 apply_context_edits(
@@ -316,9 +344,7 @@ class ContextUpdateBuild:
                 continue
             resolved_operations.append(resolved)
             evidence_by_operation.append(evidence)
-        forget_requests = self._resolve_forget(
-            output, rejected
-        )
+        note_proposals = tuple(proposals.values())
 
         materialization = apply_context_edits(
             self.snapshot,
@@ -333,6 +359,7 @@ class ContextUpdateBuild:
                 operation_count=len(output.operations),
                 rejected_operations=tuple(rejected),
                 forget_requests=forget_requests,
+                note_proposals=note_proposals,
             )
         if len(materialization.operation_new_block_ids) != len(resolved_operations):
             raise RuntimeError("Context edit application did not retain operation mapping")
@@ -353,7 +380,80 @@ class ContextUpdateBuild:
             operation_count=len(output.operations),
             rejected_operations=tuple(rejected),
             forget_requests=forget_requests,
+            note_proposals=note_proposals,
         )
+
+    def _replace_of_unknown_block_as_add(self, operation: ContextEditBase) -> ContextEditBase:
+        """A replace aimed at a block that does not exist, such as one this
+        same update adds, keeps its text as a new block instead of losing it."""
+
+        if (
+            isinstance(operation, ContextReplace)
+            and operation.target.handle not in self._context_block_by_handle
+        ):
+            logger.info(
+                "Context replace of unknown block {} kept as an addition",
+                operation.target.handle,
+            )
+            return ContextAdd.model_validate(
+                operation.model_dump(exclude={"operation", "target"})
+            )
+        return operation
+
+    def _route_note_change(
+        self,
+        operation: ContextEditBase,
+        evidence: _ResolvedEvidence,
+        forgotten_blocks: set[UUID],
+        proposals: dict[UUID, NoteProposal],
+    ) -> ContextEditBase | None:
+        """The user's own notes change only when the user accepts it.
+
+        A change backed by a chat newer than the note becomes a proposal for
+        the user. A replace backed only by older chats cannot be updating the
+        note, so its text is kept as a new block and the note stays. Returns
+        the operation to apply now, or None when nothing is applied.
+        """
+
+        if not isinstance(operation, (ContextReplace, ContextDelete)):
+            return operation
+        note = self._context_block_by_handle.get(operation.target.handle)
+        if note is None or note.assertion_kind is not AssertionKind.HUMAN_ASSERTED:
+            return operation
+        if isinstance(operation, ContextDelete) and note.block_id in forgotten_blocks:
+            return None  # the forget request removes it
+        evidence_time = self._evidence_source_time(evidence)
+        newer = evidence_time is not None and (
+            note.source_time_ms is None or evidence_time >= note.source_time_ms
+        )
+        if not newer:
+            if isinstance(operation, ContextDelete):
+                raise ValueError("older or untimed evidence cannot remove a user note")
+            logger.info("Context replace of a newer user note kept as an addition")
+            return ContextAdd.model_validate(
+                operation.model_dump(exclude={"operation", "target"})
+            )
+        markdown = (
+            normalize_block_markdown(operation.markdown)
+            if isinstance(operation, ContextReplace) else None
+        )
+        if markdown == normalize_block_markdown(note.markdown) and (
+            operation.section_key == note.section_key
+        ):
+            return None
+        if note.block_id in proposals:
+            raise ValueError("a user note can have one proposed change per update")
+        proposals[note.block_id] = NoteProposal(
+            block_id=note.block_id,
+            section_key=operation.section_key,
+            markdown=markdown,
+            current_markdown=note.markdown,
+            current_hash=note.content_hash,
+            messages=tuple(
+                (message.message_id, message.session_id) for message in evidence.messages
+            ),
+        )
+        return None
 
     def _resolve_forget(
         self, output: LLMContextUpdate, rejected: list[str]

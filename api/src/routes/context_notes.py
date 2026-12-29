@@ -34,12 +34,116 @@ async def _notes(runtime, project_id):
     }
 
 
+def _proposal(review) -> dict:
+    plan = review.proposed_plan
+    return {
+        "review_id": review.review_id,
+        "block_id": str(plan.block_id),
+        "change": "remove" if plan.markdown is None else "replace",
+        "section_key": plan.section_key,
+        "markdown": plan.markdown,
+        "current_markdown": review.expected_state.get("current_markdown"),
+        "message_ids": [int(ref.identifier) for ref in review.evidence_refs
+                        if ref.kind == "message"],
+        "created_at": review.created_at.isoformat() if review.created_at else None,
+    }
+
+
+async def _view(runtime, project_id):
+    """The notes, and open proposals to change one whose note is unchanged."""
+    view = await _notes(runtime, project_id)
+    current = {note["block_id"] for note in view["notes"]}
+    proposals = await runtime.projects.maintenance_service.list_context_note_proposals(project_id)
+    view["proposals"] = [
+        _proposal(review) for review in proposals
+        if str(review.proposed_plan.block_id) in current
+    ]
+    return view
+
+
 async def list_notes(request):
     runtime = request.app.state.runtime
     project_id = request.path_params["project_id"]
     if error := await _project_error(runtime, project_id, write=False):
         return error
-    return JSONResponse(await _notes(runtime, project_id))
+    return JSONResponse(await _view(runtime, project_id))
+
+
+async def _open_proposal(runtime, project_id, review_id):
+    review = await runtime.projects.maintenance_service.get_context_note_proposal(
+        project_id, review_id
+    )
+    if review is None:
+        return None, _error("proposal_not_found", "Note proposal not found", 404)
+    if review.status != "open":
+        return None, _error(
+            "proposal_closed", "Note proposal was already resolved", 409,
+            proposal_status=review.status,
+        )
+    return review, None
+
+
+async def accept_proposal(request):
+    """Apply a chat's proposed change to a user note as the user's own edit."""
+    runtime = request.app.state.runtime
+    project_id = request.path_params["project_id"]
+    review_id = request.path_params["review_id"]
+    if error := await _project_error(runtime, project_id, write=True):
+        return error
+    service = runtime.projects.maintenance_service
+    async with project_runtime(runtime, project_id) as project:
+        review, error = await _open_proposal(runtime, project_id, review_id)
+        if error is not None:
+            return error
+        plan = review.proposed_plan
+        notes = await _notes(runtime, project_id)
+        if str(plan.block_id) not in {note["block_id"] for note in notes["notes"]}:
+            # A note's block changes whenever its text does.
+            await service.close_context_note_proposal(
+                project_id, review_id, status="stale", reason="The note changed first",
+            )
+            return _error("note_changed", "The note changed since this was proposed", 409)
+        try:
+            await project.project_semantic_processor.change_user_note(
+                user_name=runtime.sessions.user_name,
+                project_id=project_id,
+                expected_revision_id=(
+                    UUID(notes["revision_id"]) if notes["revision_id"] else None
+                ),
+                operation="delete" if plan.markdown is None else "replace",
+                block_id=plan.block_id,
+                section_key=plan.section_key,
+                markdown=plan.markdown,
+            )
+        except ContextRevisionConflictError:
+            return _error("context_conflict", "Context has changed; try again", 409)
+        except ContextWindowActiveError:
+            return _error(
+                "memory_update_running", "Memory is being updated; try again when it finishes", 409
+            )
+        except ContextProjectionConflictError:
+            return _error("context_projection_conflict", "Context file has unimported changes", 409)
+        await service.close_context_note_proposal(
+            project_id, review_id, status="applied", reason="Accepted by the user",
+        )
+        project.signal_semantic_work()
+    return JSONResponse(await _view(runtime, project_id))
+
+
+async def decline_proposal(request):
+    """Keep the note as it is."""
+    runtime = request.app.state.runtime
+    project_id = request.path_params["project_id"]
+    review_id = request.path_params["review_id"]
+    if error := await _project_error(runtime, project_id, write=True):
+        return error
+    _review, error = await _open_proposal(runtime, project_id, review_id)
+    if error is not None:
+        return error
+    await runtime.projects.maintenance_service.close_context_note_proposal(
+        project_id, review_id, status="dismissed", reason="Declined by the user",
+    )
+    return JSONResponse(await _view(runtime, project_id))
 
 
 async def _change(request, *, operation, model):
@@ -81,7 +185,7 @@ async def _change(request, *, operation, model):
         except ValueError:
             return _error("invalid_user_note", "Invalid Context user note", 422)
         project.signal_semantic_work()
-    return JSONResponse(await _notes(runtime, project_id),
+    return JSONResponse(await _view(runtime, project_id),
                         status_code=201 if operation == "add" else 200)
 
 
@@ -147,4 +251,6 @@ routes = [
     Route("/v1/projects/{project_id}/context/user-notes", create_note, methods=["POST"]),
     Route("/v1/projects/{project_id}/context/user-notes/{block_id}", replace_note, methods=["PUT"]),
     Route("/v1/projects/{project_id}/context/user-notes/{block_id}", delete_note, methods=["DELETE"]),
+    Route("/v1/projects/{project_id}/context/note-proposals/{review_id}/accept", accept_proposal, methods=["POST"]),
+    Route("/v1/projects/{project_id}/context/note-proposals/{review_id}/decline", decline_proposal, methods=["POST"]),
 ]

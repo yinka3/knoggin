@@ -212,6 +212,18 @@ asked for it (shown in `/follow-ups`):
   it is over the limit. Forgotten messages are left out; an Episode with none
   left returns `episode_has_no_sources` (409). Events and the graph are not
   rebuilt.
+- **Changes to your notes:** memory building never changes a Context user
+  note on its own. When a chat newer than a note changes or removes it,
+  `GET /v1/projects/{id}/context/user-notes` lists the change under
+  `proposals`: the `change` (`replace` or `remove`), the proposed `markdown`,
+  the note's `current_markdown` and the `message_ids` behind it.
+  `POST .../context/note-proposals/{review_id}/accept` applies it as your own
+  edit; `.../decline` keeps the note. A note edited since returns
+  `note_changed` (409), and a proposal already resolved `proposal_closed`
+  (409). A newer proposal for the same note replaces an open one, and
+  forgetting removes any proposal holding the forgotten words. A replace
+  backed only by chats older than the note keeps its text as a new block.
+  Proposals are also maintenance reviews of kind `context_note_change`.
 - **Context history:** `GET /v1/projects/{id}/context/revisions` lists
   Context's revisions, newest first (`limit` up to 200; pass `next_before` as
   `before` for the next page). Each says what made it in `change`:

@@ -7,7 +7,13 @@ Markdown blocks, not extracted triples or a transcript.
 <authority>
 - CURRENT CONTEXT is the prior durable state. Its `C1`, `C2`, ... handles are
   local to this request and may be used only as replacement or dependency
-  targets. CONTEXT SIZE says how full it is against its token budget.
+  targets. They name only blocks already in CURRENT CONTEXT: a block you add
+  in this update has no handle, so write all it needs in that one ADD.
+  CONTEXT SIZE says how full it is against its token budget.
+- A `human_asserted` block is a note the user wrote themselves. Replace or
+  delete it only when this window changes that same fact; the user is asked
+  before it changes. Never fold other facts into it: give them their own
+  blocks.
 - FROZEN MESSAGES are current-window canonical evidence. `M1`, `M2`, ... are
   the only direct message handles.
 - ASSISTANT SOURCES are source references owned by one assistant message.

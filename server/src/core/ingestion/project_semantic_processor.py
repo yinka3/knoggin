@@ -801,6 +801,12 @@ class ProjectSemanticProcessor(BaseJob):
                     message_ids=request.message_ids,
                     block_ids=request.block_ids,
                 )
+            # Also before the commit: the user's own notes change only when
+            # they accept, so a chat's change to one waits as a review.
+            for proposal in result.note_proposals:
+                await self.knowledge_store.open_context_note_proposal(
+                    user_name=ctx.user_name, project_id=ctx.project_id, proposal=proposal,
+                )
             if result.materialization is not None:
                 result, maintained = await self._maintain_context(
                     ctx, domain, snapshot, result, episodes=episodes, earlier=earlier[::-1]

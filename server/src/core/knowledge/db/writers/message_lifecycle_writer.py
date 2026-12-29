@@ -241,6 +241,39 @@ class MessageLifecycleWriter:
             )
             if origin != "edit" else []
         )
+        # A proposed change to a user note holds a chat's words and the
+        # note's own, so it goes when either is forgotten, even when nothing
+        # else matched.
+        await cur.execute(
+            """
+            DELETE FROM public.maintenance_reviews AS review
+            WHERE review.user_name = %(user_name)s
+              AND review.project_id = %(project_id)s
+              AND review.kind = 'context_note_change'
+              AND (
+                  review.proposed_plan ->> 'block_id' = ANY(%(block_ids)s::text[])
+                  OR EXISTS (
+                      SELECT 1 FROM jsonb_array_elements(review.evidence_refs) AS ref
+                      WHERE ref ->> 'kind' = 'message'
+                        AND (ref ->> 'identifier')::bigint = ANY(%(message_ids)s::bigint[])
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM unnest(%(values)s::text[]) AS value
+                      WHERE strpos(lower(
+                          coalesce(review.proposed_plan ->> 'markdown', '') || ' '
+                          || coalesce(review.expected_state ->> 'current_markdown', '')
+                      ), lower(value)) > 0
+                  )
+              )
+            """,
+            {
+                "user_name": user_name,
+                "project_id": project_id,
+                "block_ids": [str(block_id) for block_id in block_ids],
+                "message_ids": sorted({*forgotten, *edited_away, *message_ids}),
+                "values": list(values),
+            },
+        )
         if origin == "user" and not forgotten and not edited_away:
             if not await self._names_new_blocks(
                 cur, project_id=project_id, forget_id=record["forget_id"],

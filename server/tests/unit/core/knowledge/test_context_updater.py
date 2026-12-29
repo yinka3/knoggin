@@ -8,6 +8,7 @@ from common.schema.context import (
     AssertionKind,
     ContextAdd,
     ContextBlockRecord,
+    ContextDelete,
     ContextReplace,
     ContextRevisionOrigin,
     ContextSnapshot,
@@ -384,14 +385,100 @@ def test_one_invalid_operation_does_not_discard_valid_operations():
     )
 
     assert result.materialization is not None
+    # A replace of a block that does not exist keeps its text as a new block.
     assert [block.markdown for block in result.materialization.blocks] == [
         "The prior state.",
+        "There is no ninth block.",
         "The user prefers a local-only project.",
     ]
-    assert [support.message_id for support in result.materialization.supports] == [11]
-    assert len(result.rejected_operations) == 2
+    assert [support.message_id for support in result.materialization.supports] == [11, 11]
+    assert len(result.rejected_operations) == 1
     assert "unknown evidence M99" in result.rejected_operations[0]
-    assert "unknown block C9" in result.rejected_operations[1]
+
+
+def _note_build(*, note_time_ms):
+    """C1 is a user note written at ``note_time_ms``; M1 is sent at 100."""
+
+    snapshot = _snapshot()
+    note = snapshot.blocks[0].model_copy(update={
+        "markdown": "I water the garden every morning.",
+        "assertion_kind": AssertionKind.HUMAN_ASSERTED,
+        "source_time_ms": note_time_ms,
+    })
+    snapshot.blocks[0] = note
+    return ContextUpdateBuild(
+        project_id="project-1",
+        domain=_domain(),
+        snapshot=snapshot,
+        messages=_messages(),
+        assistant_source_refs=[],
+        budget_tokens=40_000,
+    ), note
+
+
+def _replace_note(markdown="I water the garden in the evening now."):
+    return ContextReplace(
+        section_key="current_state",
+        target={"handle": "C1"},
+        markdown=markdown,
+        evidence=[{"handle": "M1"}],
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_newer_chat_proposes_a_change_to_a_user_note_instead_of_making_it():
+    build, note = _note_build(note_time_ms=50)
+
+    result = build.apply(LLMContextUpdate(operations=[
+        _replace_note(),
+        ContextDelete(section_key="current_state", target={"handle": "C1"},
+                      evidence=[{"handle": "M1"}]),
+    ]))
+
+    assert result.materialization is None  # the note is unchanged
+    [proposal] = result.note_proposals
+    assert (proposal.block_id, proposal.markdown) == (
+        note.block_id, "I water the garden in the evening now.")
+    assert proposal.current_markdown == note.markdown
+    assert proposal.messages == ((11, "session-1"),)
+    # One proposal per note per update.
+    assert "one proposed change" in result.rejected_operations[0]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_an_older_chat_cannot_change_a_user_note_but_its_facts_are_kept():
+    build, note = _note_build(note_time_ms=500)
+
+    result = build.apply(LLMContextUpdate(operations=[
+        _replace_note("The project is local-only."),
+        ContextDelete(section_key="current_state", target={"handle": "C1"},
+                      evidence=[{"handle": "M1"}]),
+    ]))
+
+    assert result.note_proposals == ()
+    assert result.materialization is not None
+    assert [block.markdown for block in result.materialization.blocks] == [
+        note.markdown, "The project is local-only.",
+    ]
+    assert "cannot remove a user note" in result.rejected_operations[0]
+
+
+@pytest.mark.unit
+@pytest.mark.no_network
+def test_a_note_named_in_a_forget_request_is_left_to_the_forget():
+    build, _note = _note_build(note_time_ms=50)
+
+    result = build.apply(LLMContextUpdate(
+        operations=[ContextDelete(section_key="current_state", target={"handle": "C1"},
+                                  evidence=[{"handle": "M1"}])],
+        forget=[{"values": ["garden"], "evidence": [{"handle": "M1"}],
+                 "blocks": [{"handle": "C1"}]}],
+    ))
+
+    assert result.note_proposals == () and result.rejected_operations == ()
+    assert result.forget_requests[0].block_ids == (_note.block_id,)
 
 
 @pytest.mark.unit

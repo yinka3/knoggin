@@ -234,8 +234,26 @@ class HypothesisEvaluationPlan(BaseModel):
     reconsider_if: str = Field(min_length=1, max_length=2000)
 
 
+class ContextNoteChangePlan(BaseModel):
+    """A chat's proposed change to one of the user's own Context notes.
+
+    Accepting it applies the change as the user's own edit; ``markdown`` is
+    None when the chat removes the note."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["context_note_change"] = "context_note_change"
+    block_id: UUID
+    section_key: str = Field(min_length=1, max_length=200)
+    markdown: str | None = Field(default=None, min_length=1, max_length=50_000)
+
+
+CONTEXT_NOTE_CHANGE_KIND = "context_note_change"
+
+
 MaintenancePlan = Annotated[
     Union[
+        ContextNoteChangePlan,
         RelationshipInterpretationPlan,
         RelationshipDomainChangePlan,
         EntityContextChangePlan,

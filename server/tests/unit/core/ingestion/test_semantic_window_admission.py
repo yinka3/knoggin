@@ -650,6 +650,7 @@ class _NoopContextUpdater:
         return SimpleNamespace(
             materialization=None, edit_summary="No Context change",
             forget_requests=(),
+            note_proposals=(),
         )
 
 
