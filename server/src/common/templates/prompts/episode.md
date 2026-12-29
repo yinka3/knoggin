@@ -134,6 +134,11 @@ combined text at or below {prompt_narrative_chars} characters.
   a clear description; never invent a name.
 - Do not phrase the summary as permanent atomic claims. Write a concise,
   contextual account grounded in the messages.
+- Write about the conversation, not the catalog: never mention `sent=`
+  times, message handles, or "these messages". A date is enough.
+- Some of the conversation may be missing. List a question as `unresolved`
+  only when the messages show it is still open, never only because its
+  answer is not among them.
 </grounding>
 
 ## Forget Episode Content
